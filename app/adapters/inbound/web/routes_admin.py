@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
+from pathlib import Path
 from typing import Any
 
 from blacksheep import Application, Request, Response
@@ -84,14 +87,73 @@ async def _load_budget_context(container: AppContainer) -> dict[str, Any]:
     }
 
 
+def _collect_runtime_ops_sync(db_path: Path, sessions_dir: Path) -> dict[str, Any]:
+    """Collect DB/session disk usage and live child subprocesses via psutil."""
+    from app.adapters.outbound.worktree_manager import _dir_size_bytes
+
+    db_bytes = 0
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(f"{db_path}{suffix}")
+        try:
+            if p.is_file():
+                db_bytes += p.stat().st_size
+        except OSError:
+            pass
+    sessions_bytes = _dir_size_bytes(sessions_dir) if sessions_dir.is_dir() else 0
+
+    subprocesses: list[dict[str, Any]] = []
+    try:
+        import psutil
+
+        now = time.time()
+        proc = psutil.Process()
+        for child in proc.children(recursive=True):
+            try:
+                with child.oneshot():
+                    cmdline = child.cmdline()
+                    mem = child.memory_info()
+                    ctime = child.create_time()
+                    subprocesses.append(
+                        {
+                            "pid": child.pid,
+                            "ppid": child.ppid(),
+                            "name": child.name(),
+                            "cmdline": " ".join(cmdline) if cmdline else child.name(),
+                            "status": child.status(),
+                            "rss_bytes": int(mem.rss),
+                            "uptime_seconds": max(0, int(now - ctime)),
+                        }
+                    )
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+    except Exception:
+        pass
+    subprocesses.sort(key=lambda s: s["pid"])
+    return {
+        "db_bytes": db_bytes,
+        "sessions_bytes": sessions_bytes,
+        "subprocesses": subprocesses,
+    }
+
+
 async def _load_operations_context(container: AppContainer) -> dict[str, Any]:
     sched = container.scheduler.get_status()
-    disk_wts = await container.worktree_manager.list_disk_worktrees()
-    all_tasks = {t.id: t for t in await container.storage.list_tasks(limit=500)}
+    disk_wts, runtime_ops, tasks_list = await asyncio.gather(
+        container.worktree_manager.list_disk_worktrees(),
+        asyncio.to_thread(
+            _collect_runtime_ops_sync,
+            container.config.workspace.db_path,
+            container.config.workspace.sessions_dir,
+        ),
+        container.storage.list_tasks(limit=500),
+    )
+    all_tasks = {t.id: t for t in tasks_list}
     running_set = set(sched["running_task_ids"])
     queued_set = set(sched["queued_task_ids"])
 
     worktrees: list[dict[str, Any]] = []
+    total_wt_bytes = 0
+    total_bld_bytes = 0
     for entry in disk_wts:
         tid = entry["task_id"]
         t = all_tasks.get(tid)
@@ -108,6 +170,8 @@ async def _load_operations_context(container: AppContainer) -> dict[str, Any]:
                 TaskStatus.PAUSED,
             })
         )
+        total_wt_bytes += int(entry.get("worktree_bytes", 0))
+        total_bld_bytes += int(entry.get("build_bytes", 0))
         worktrees.append(
             {
                 **entry,
@@ -119,10 +183,25 @@ async def _load_operations_context(container: AppContainer) -> dict[str, Any]:
             }
         )
 
+    disk_usage = {
+        "worktrees_bytes": total_wt_bytes,
+        "builds_bytes": total_bld_bytes,
+        "db_bytes": runtime_ops["db_bytes"],
+        "sessions_bytes": runtime_ops["sessions_bytes"],
+        "total_bytes": (
+            total_wt_bytes
+            + total_bld_bytes
+            + runtime_ops["db_bytes"]
+            + runtime_ops["sessions_bytes"]
+        ),
+    }
+
     return {
         "scheduler": sched,
         "build_locks": sched["build_locks"],
         "worktrees": worktrees,
+        "disk_usage": disk_usage,
+        "subprocesses": runtime_ops["subprocesses"],
     }
 
 

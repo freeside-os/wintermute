@@ -8,15 +8,22 @@
   <div class="wm-page-head">
     <div>
       <h1>Operations</h1>
-      <p>Scheduler concurrency, recipe build locks, and on-disk worktrees</p>
+      <p>Scheduler concurrency, recipe build locks, subprocesses, and on-disk storage</p>
+    </div>
+    <div class="wm-page-actions">
+      <button type="button" class="wm-btn-ghost wm-btn-sm" onclick="location.reload()">{{ ui.icon("refresh", 13) }} Refresh</button>
     </div>
   </div>
 
-  <div class="wm-stat-inline" aria-label="Scheduler utilization">
+  <div class="wm-stat-inline" aria-label="Scheduler and disk utilization">
     <span>Running <strong>{{ scheduler.running_count }} / {{ scheduler.max_concurrent_tasks }}</strong></span>
     <span>Queued <strong>{{ scheduler.queued_count }}</strong></span>
-    <span>Subagents per session <strong>{{ scheduler.max_concurrent_subagents_per_task }}</strong></span>
-    <span>Live SSE subscribers <strong>{{ scheduler.sse_subscribers }}</strong></span>
+    <span>Subagents / session <strong>{{ scheduler.max_concurrent_subagents_per_task }}</strong></span>
+    <span>SSE clients <strong>{{ scheduler.sse_subscribers }}</strong></span>
+    <span>Worktrees <strong>{{ disk_usage.worktrees_bytes | bytes_fmt }}</strong></span>
+    <span>Builds <strong>{{ disk_usage.builds_bytes | bytes_fmt }}</strong></span>
+    <span>DB + sessions <strong>{{ (disk_usage.db_bytes + disk_usage.sessions_bytes) | bytes_fmt }}</strong></span>
+    <span>Total disk <strong>{{ disk_usage.total_bytes | bytes_fmt }}</strong></span>
   </div>
 
   <section class="wm-card">
@@ -33,6 +40,41 @@
       </span>
       {% endfor %}
     </div>
+  </section>
+
+  <section class="wm-card wm-card-flush">
+    <div class="wm-card-head" style="padding-block-end: 0.75rem;">
+      <h2>Running subprocesses <span class="wm-count">{{ subprocesses | length }}</span></h2>
+      <span class="wm-faint wm-small">{% if subprocesses %}child processes of server{% else %}all idle{% endif %}</span>
+    </div>
+    {% if not subprocesses %}
+    <div class="wm-empty" style="padding: 1.4rem 1rem;">{{ ui.icon("terminal", 20) }}<span>No child subprocesses running.</span></div>
+    {% else %}
+    <div class="table-wrapper" style="border: 0; border-radius: 0;">
+      <table>
+        <thead>
+          <tr>
+            <th>PID</th>
+            <th>Command</th>
+            <th>Status</th>
+            <th class="wm-num">RSS</th>
+            <th class="wm-num">Uptime</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for p in subprocesses %}
+          <tr>
+            <td class="wm-mono">{{ p.pid }}</td>
+            <td class="wm-mono wm-small" title="{{ p.cmdline }}">{{ p.cmdline | compact(90) }}</td>
+            <td><span class="wm-status wm-tone-run"><span class="wm-dot"></span>{{ p.status }}</span></td>
+            <td class="wm-num wm-mono">{{ p.rss_bytes | bytes_fmt }}</td>
+            <td class="wm-num wm-mono wm-muted">{{ p.uptime_seconds }}s</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
   </section>
 
   <section class="wm-card wm-card-flush" x-data="{ busy: false }">
@@ -73,9 +115,10 @@
           </span>
         </div>
         <div class="wm-paths" style="flex: 0 1 36%;">
-          {% if wt.worktree_path %}<span title="{{ wt.worktree_path }}" data-copy="{{ wt.worktree_path }}" style="cursor: copy;">wt  {{ wt.worktree_path | short_path(3) }}</span>{% endif %}
-          {% if wt.build_path %}<span title="{{ wt.build_path }}" data-copy="{{ wt.build_path }}" style="cursor: copy;">bld {{ wt.build_path | short_path(3) }}</span>{% endif %}
+          {% if wt.worktree_path %}<span title="{{ wt.worktree_path }}" data-copy="{{ wt.worktree_path }}" style="cursor: copy;">wt  {{ wt.worktree_path | short_path(3) }} <span class="wm-faint">({{ wt.worktree_bytes | bytes_fmt }})</span></span>{% endif %}
+          {% if wt.build_path %}<span title="{{ wt.build_path }}" data-copy="{{ wt.build_path }}" style="cursor: copy;">bld {{ wt.build_path | short_path(3) }} <span class="wm-faint">({{ wt.build_bytes | bytes_fmt }})</span></span>{% endif %}
         </div>
+        <span class="wm-mono wm-small wm-muted" title="Combined worktree + build size">{{ wt.total_bytes | bytes_fmt }}</span>
         {% if wt.orphaned %}<span class="wm-status wm-tone-warn"><span class="wm-dot"></span>orphaned</span>{% else %}{{ ui.status(wt.session_status) }}{% endif %}
         <div style="inline-size: 5.5rem; text-align: end;">
           {% if wt.prunable %}

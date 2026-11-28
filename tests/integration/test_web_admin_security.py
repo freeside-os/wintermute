@@ -151,6 +151,10 @@ async def test_web_admin_budget_pricing_ops_platform_and_memory(tmp_path: Path) 
         ops_j = await (await client.get("/api/admin/operations")).json()
         assert any(lk["recipe"] == "pkg::build" for lk in ops_j["build_locks"])
         assert len(ops_j["worktrees"]) >= 2
+        assert "disk_usage" in ops_j
+        assert ops_j["disk_usage"]["total_bytes"] >= 0
+        assert isinstance(ops_j["subprocesses"], list)
+        assert all("total_bytes" in w and "worktree_bytes" in w for w in ops_j["worktrees"])
 
         # Pruning running worktree is refused (409)
         prune_busy = await client.post("/api/admin/worktrees/session_run_wt/prune", headers=csrf)

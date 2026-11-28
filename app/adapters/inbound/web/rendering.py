@@ -70,6 +70,20 @@ def _fmt_usd2(value: Any) -> str:
         return "$0.00"
 
 
+def _fmt_bytes(value: Any) -> str:
+    try:
+        n = float(value or 0)
+    except (TypeError, ValueError):
+        return "0 B"
+    if n < 1024:
+        return f"{int(n)} B"
+    for unit in ("KB", "MB", "GB", "TB"):
+        n /= 1024.0
+        if n < 1024.0 or unit == "TB":
+            return f"{n:.1f} {unit}" if n < 100 else f"{n:.0f} {unit}"
+    return "0 B"
+
+
 def _fmt_tokens_short(value: Any) -> str:
     try:
         n = int(value)
@@ -173,6 +187,7 @@ def build_jinja_env() -> Environment:
     env.filters["compact"] = _compact_text
     env.filters["tone"] = _status_tone
     env.filters["usd2"] = _fmt_usd2
+    env.filters["bytes_fmt"] = _fmt_bytes
     env.filters["tokens_short"] = _fmt_tokens_short
     env.filters["ago"] = _fmt_ago
     env.filters["event_cat"] = _event_category

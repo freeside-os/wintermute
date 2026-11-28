@@ -43,6 +43,81 @@ async def _run_cmd(
     )
 
 
+def _dir_size_bytes(path: Path) -> int:
+    """Recursively sum regular file sizes under *path* without following symlinks."""
+    total = 0
+    stack: list[Path] = [path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
+def _list_disk_worktrees_sync(
+    wt_base: Path,
+    ws_build: Path,
+    fallback_build: Path,
+    discover_fn: Any,
+) -> list[dict[str, Any]]:
+    entries: dict[str, dict[str, Any]] = {}
+    if wt_base.is_dir():
+        for child in sorted(wt_base.iterdir()):
+            if not child.is_dir():
+                continue
+            mat, _ = discover_fn(child)
+            wt_bytes = _dir_size_bytes(child)
+            entries[child.name] = {
+                "task_id": child.name,
+                "worktree_path": str(child),
+                "build_path": None,
+                "materialized_repos": sorted(mat),
+                "has_worktree": True,
+                "has_build_dir": False,
+                "worktree_bytes": wt_bytes,
+                "build_bytes": 0,
+                "total_bytes": wt_bytes,
+            }
+    for bbase in (ws_build, fallback_build):
+        if not bbase.is_dir():
+            continue
+        for child in sorted(bbase.iterdir()):
+            if not child.is_dir():
+                continue
+            bld_bytes = _dir_size_bytes(child)
+            rec = entries.setdefault(
+                child.name,
+                {
+                    "task_id": child.name,
+                    "worktree_path": None,
+                    "build_path": str(child),
+                    "materialized_repos": [],
+                    "has_worktree": False,
+                    "has_build_dir": True,
+                    "worktree_bytes": 0,
+                    "build_bytes": 0,
+                    "total_bytes": 0,
+                },
+            )
+            rec["build_path"] = str(child)
+            rec["has_build_dir"] = True
+            rec["build_bytes"] += bld_bytes
+            rec["total_bytes"] = rec["worktree_bytes"] + rec["build_bytes"]
+    return [entries[k] for k in sorted(entries)]
+
+
 @dataclass(slots=True)
 class WorktreeManagerAdapter(WorktreePort):
     config: WintermuteConfig
@@ -562,43 +637,15 @@ class WorktreeManagerAdapter(WorktreePort):
         return outcomes
 
     async def list_disk_worktrees(self) -> list[dict[str, Any]]:
-        entries: dict[str, dict[str, Any]] = {}
-        wt_base = self.config.workspace.worktrees_dir
-        if wt_base.is_dir():
-            for child in sorted(wt_base.iterdir()):
-                if not child.is_dir():
-                    continue
-                mat, _ = self._discover_materialized_repos(child)
-                entries[child.name] = {
-                    "task_id": child.name,
-                    "worktree_path": str(child),
-                    "build_path": None,
-                    "materialized_repos": sorted(mat),
-                    "has_worktree": True,
-                    "has_build_dir": False,
-                }
         ws_build = self.config.workspace.workspace_root / "build" / "workspace"
         fallback_build = self.config.workspace.worktrees_dir.parent / "builds"
-        for bbase in (ws_build, fallback_build):
-            if not bbase.is_dir():
-                continue
-            for child in sorted(bbase.iterdir()):
-                if not child.is_dir():
-                    continue
-                rec = entries.setdefault(
-                    child.name,
-                    {
-                        "task_id": child.name,
-                        "worktree_path": None,
-                        "build_path": str(child),
-                        "materialized_repos": [],
-                        "has_worktree": False,
-                        "has_build_dir": True,
-                    },
-                )
-                rec["build_path"] = str(child)
-                rec["has_build_dir"] = True
-        return [entries[k] for k in sorted(entries)]
+        return await asyncio.to_thread(
+            _list_disk_worktrees_sync,
+            self.config.workspace.worktrees_dir,
+            ws_build,
+            fallback_build,
+            self._discover_materialized_repos,
+        )
 
     async def cleanup_worktree(
         self, task_id: str, *, delete_branch: bool = True
