@@ -487,7 +487,7 @@ def cli(ctx: click.Context, workspace: str | None, config: str | None) -> None:
 
 
 async def _get_active_server_lease(container: AppContainer) -> dict[str, Any] | None:
-    """Return active `wintermute serve` lease metadata if its PID and heartbeat are live."""
+    """Return active `wintermute ui` lease metadata if its PID and heartbeat are live."""
     raw = await container.storage.get_setting("active_server_lease")
     if not raw:
         return None
@@ -1755,12 +1755,12 @@ def sessions_approve_cmd(
     asyncio.run(_run())
 
 
-@cli.command("serve")
+@cli.command("ui")
 @click.option("--host", default=None, help="Bind host (defaults to server.host in wintermute.toml).")
 @click.option("--port", type=int, default=None, help="Bind port (defaults to server.port in wintermute.toml).")
 @click.option("--token", default=None, help="Override WINTERMUTE_WEB_TOKEN for non-loopback binds.")
 @click.pass_context
-def serve_cmd(
+def ui_cmd(
     ctx: click.Context, host: str | None, port: int | None, token: str | None
 ) -> None:
     """Start the Wintermute Web Mission Control & Admin server."""

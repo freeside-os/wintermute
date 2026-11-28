@@ -17,7 +17,7 @@ wintermute/
 │   ├── application/               # Stage-gate pipeline engine, session scheduler, event bus, cost controller, knowledge service, routing, ports
 │   ├── adapters/
 │   │   ├── inbound/
-│   │   │   ├── cli/               # Click CLI & Rich REPL (`chat`, `exec`, `serve`, `sessions`, `budget`, `tools`, `pipelines`, `models`, `memory`)
+│   │   │   ├── cli/               # Click CLI & Rich REPL (`chat`, `exec`, `ui`, `sessions`, `budget`, `tools`, `pipelines`, `models`, `memory`)
 │   │   │   └── web/               # BlackSheep + Jinja2 + HTMX/Alpine/Pico Web Mission Control & Admin Console (`uvicorn`)
 │   │   └── outbound/              # Antigravity SDK harness, just AST synthesizer, SQLite FTS5/vec0, worktrees, pricing
 │   ├── bootstrap/                 # Hierarchical TOML loader, DI container, agent/skill frontmatter resolvers
@@ -78,9 +78,9 @@ just wintermute chat
 just wintermute exec "Patch CVE in zlib" --domain packages --target zlib
 
 # Start the Web Mission Control & Admin server (default: http://127.0.0.1:8420)
-just wintermute serve
+just wintermute ui
 # Optional non-loopback bind requires WINTERMUTE_WEB_TOKEN
-WINTERMUTE_WEB_TOKEN="change-me" just wintermute serve 0.0.0.0 8420
+WINTERMUTE_WEB_TOKEN="change-me" just wintermute ui 0.0.0.0 8420
 
 # Run unit & integration tests
 just wintermute test

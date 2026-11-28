@@ -13,7 +13,7 @@ Wintermute is built on the **Google Antigravity Python SDK** (`google-antigravit
 ```mermaid
 graph TD
     subgraph Inbound ["Inbound Adapters (CLI, REPL & Web Mission Control)"]
-        CLI["wintermute exec / serve / sessions / budget / tools / pipelines / models / memory"]
+        CLI["wintermute exec / ui / sessions / budget / tools / pipelines / models / memory"]
         REPL["wintermute chat (Interactive REPL + Slash Commands)"]
         UI["Rich Terminal Renderers (ui.py)"]
         WEB["Web Mission Control & Admin (BlackSheep + Jinja2 + HTMX/Alpine/Pico + SSE)"]
@@ -93,7 +93,7 @@ graph TD
 | [app/adapters/outbound/sqlite_storage.py](../app/adapters/outbound/sqlite_storage.py) | Outbound | Unified `aiosqlite` persistence (WAL mode) + hybrid `FTS5` BM25 and `sqlite-vec` (`vec0` / cosine) Reciprocal Rank Fusion (`k = 60`) search. |
 | [app/adapters/outbound/worktree_manager.py](../app/adapters/outbound/worktree_manager.py) | Outbound | Per-task workspace isolation under `.wintermute/worktrees/<task_id>` with lazy `git worktree add` per sub-repo, symlinked shared host tools (`sandbox-root.tgz`, `straylight`, `fstools`), and hardlinked pre-built `build/packages/*.tar.gz` for container-safe copy-on-write builds. |
 | [app/adapters/outbound/pricing_catalog.py](../app/adapters/outbound/pricing_catalog.py) | Outbound | Live pricing discovery from `models.dev` and LiteLLM JSON feeds with SQLite TTL caching, local zero-cost detection, and tier fallbacks. |
-| [app/adapters/inbound/cli/main.py](../app/adapters/inbound/cli/main.py) | Inbound | Click CLI commands (`chat`, `exec`, `serve`, `sessions`, `budget`, `tools`, `pipelines`, `models`, `memory`) and interactive REPL loop with `active_server_lease` visibility. |
+| [app/adapters/inbound/cli/main.py](../app/adapters/inbound/cli/main.py) | Inbound | Click CLI commands (`chat`, `exec`, `ui`, `sessions`, `budget`, `tools`, `pipelines`, `models`, `memory`) and interactive REPL loop with `active_server_lease` visibility. |
 | [app/adapters/inbound/cli/ui.py](../app/adapters/inbound/cli/ui.py) | Inbound | Pure Rich `Panel` and `Table` renderers for terminal output. |
 | [app/adapters/inbound/web/__init__.py](../app/adapters/inbound/web/__init__.py) | Inbound | BlackSheep + Uvicorn Web Mission Control & Admin server (`create_app`), Jinja2 + vendored Pico CSS / HTMX / Alpine.js UI, SSE `Last-Event-ID` streaming, CSRF/Bearer auth, and path canonicalization. |
 
