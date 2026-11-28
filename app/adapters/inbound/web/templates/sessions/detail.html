@@ -52,7 +52,7 @@
     </aside>
   </div>
 
-  <details class="wm-drawer" x-data="wmEventDrawer()" x-on:toggle="open = $el.open; $nextTick(() => scrollToEnd())">
+  <details class="wm-drawer" x-data="wmEventDrawer()" x-on:toggle="open = $el.open; if (open) $nextTick(() => scrollToTop())">
     <summary>
       {{ ui.icon("chevron-down", 14, "wm-chev") }}
       {{ ui.icon("terminal", 14) }}
@@ -74,7 +74,7 @@
         {% for seq, ev in events | reverse %}
         {% set cat = ev.event_type | event_cat %}
         <div class="wm-event-line wm-ev-{{ cat }}" data-cat="{{ cat }}">
-          <span class="wm-faint" title="{{ ev.timestamp }}">{{ (ev.timestamp | ts)[11:] }}</span>
+          <span class="wm-faint" title="{{ ev.timestamp }}" data-local-time="{{ ev.timestamp }}">{{ (ev.timestamp | ts)[11:] }}</span>
           <span class="wm-ev-type">{{ ev.event_type }}</span>
           <span>{{ ev.content | compact(400) }}</span>
         </div>

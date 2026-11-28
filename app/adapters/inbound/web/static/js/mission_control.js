@@ -11,6 +11,13 @@
     return match ? decodeURIComponent(match[1]) : "";
   }
 
+  function formatLocalTime(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso).replace("T", " ").slice(11, 19);
+    return d.toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  }
+
   function debounce(fn, ms) {
     let t = null;
     return function () {
@@ -209,7 +216,7 @@
     }
     const etype = parsed.event_type || "EVENT";
     const cat = eventCategory(etype);
-    const ts = String(parsed.timestamp || "").replace("T", " ").slice(11, 19);
+    const ts = formatLocalTime(parsed.timestamp);
     const content =
       parsed.content ||
       (parsed.payload && (parsed.payload.content || parsed.payload.summary || parsed.payload.tool)) ||
@@ -223,6 +230,7 @@
     line.dataset.cat = cat;
     const tsSpan = document.createElement("span");
     tsSpan.className = "wm-faint";
+    if (parsed.timestamp) tsSpan.title = parsed.timestamp;
     tsSpan.textContent = ts;
     const typeSpan = document.createElement("span");
     typeSpan.className = "wm-ev-type";
@@ -320,9 +328,9 @@
         classes() {
           return Object.keys(this.hidden).filter((k) => this.hidden[k]).map((k) => "hide-" + k).join(" ");
         },
-        scrollToEnd() {
+        scrollToTop() {
           const s = this.$el.querySelector(".wm-events-stream");
-          if (s) s.scrollTop = s.scrollHeight;
+          if (s) s.scrollTop = 0;
         },
       };
     });
@@ -762,6 +770,10 @@
   };
 
   document.addEventListener("DOMContentLoaded", function () {
+    document.querySelectorAll("[data-local-time]").forEach(function (el) {
+      const formatted = formatLocalTime(el.getAttribute("data-local-time"));
+      if (formatted) el.textContent = formatted;
+    });
     Palette.setup();
     DiffReview.setup();
     // /sessions?new=1 opens the New Session dialog directly.
