@@ -1187,6 +1187,16 @@ table.wm-table tbody tr:hover td {
   background: var(--wm-surface-2);
 }
 
+.table-wrapper tbody tr.is-running td,
+table.wm-table tbody tr.is-running td {
+  background: color-mix(in srgb, var(--wm-run) 9%, transparent);
+}
+
+.table-wrapper tbody tr.is-running:hover td,
+table.wm-table tbody tr.is-running:hover td {
+  background: color-mix(in srgb, var(--wm-run) 14%, transparent);
+}
+
 td.wm-num,
 td.wm-mono {
   font-size: 0.78rem;
@@ -1198,6 +1208,10 @@ tr[data-href] {
 
 tr.wm-row-tone td:first-child {
   box-shadow: inset 2px 0 0 var(--tone, transparent);
+}
+
+tr.wm-row-tone.is-running td:first-child {
+  box-shadow: inset 3px 0 0 var(--wm-run);
 }
 
 .wm-title-cell {

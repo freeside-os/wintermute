@@ -63,12 +63,14 @@
         </thead>
         <tbody>
           {% for p in subprocesses %}
-          <tr>
+          {% set tone = p.status | tone %}
+          {% set is_running = (p.status | lower) == "running" %}
+          <tr{% if is_running %} class="wm-row-tone wm-tone-run is-running"{% endif %}>
             <td class="wm-mono">{{ p.pid }}</td>
             <td class="wm-mono wm-small" title="{{ p.cmdline }}" data-copy="{{ p.cmdline }}" style="cursor: copy;">
               <strong>{{ p.name }}</strong> <span class="wm-faint">{{ p.cmdline | compact(80) }}</span>
             </td>
-            <td><span class="wm-status wm-tone-run"><span class="wm-dot"></span>{{ p.status }}</span></td>
+            <td><span class="wm-status wm-tone-{{ tone }}"><span class="wm-dot"></span>{{ p.status }}</span></td>
             <td class="wm-num wm-mono">{{ p.rss_bytes | bytes_fmt }}</td>
             <td class="wm-num wm-mono wm-muted">{{ p.uptime_seconds }}s</td>
           </tr>
