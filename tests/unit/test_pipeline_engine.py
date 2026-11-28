@@ -31,9 +31,7 @@ async def _setup_engine(tmp_path: Path, turn_runner, command_runner):
     pricing = PricingCatalogAdapter(config=cfg, storage=storage)
     cost = CostController(config=cfg, storage=storage, pricing_catalog=pricing)
     knowledge = KnowledgeService(config=cfg, storage=storage)
-    worktree = WorktreeManagerAdapter(
-        config=cfg, btrfs_detector=lambda _: False
-    )
+    worktree = WorktreeManagerAdapter(config=cfg)
 
     fake_dump = {
         "recipes": {},
@@ -312,3 +310,98 @@ async def test_hybrid_skill_binding_and_stage_prompt_injection(tmp_path: Path):
     reloaded = await storage.get_work_unit("wu_upg")
     assert reloaded is not None
     assert reloaded.skills == ["packages-upgrade"]
+
+
+@pytest.mark.asyncio
+async def test_stop_gate_caps_continuations_when_no_files_modified(tmp_path: Path):
+    gate_decisions: list[tuple[bool, str]] = []
+
+    async def fake_turn_runner(ctx):
+        stop_gate = ctx["stop_gate"]
+        assert stop_gate is not None
+        gate_decisions.append(await stop_gate("asking a question", 0))
+        gate_decisions.append(await stop_gate("still no edits", 1))
+        return StageTurnResult(
+            response_text="still no edits",
+            usage=TokenUsage(prompt_tokens=50, candidate_tokens=10, total_tokens=60),
+            files_modified=False,
+        )
+
+    async def fake_cmd(cmd, cwd):
+        return 0, "ok", ""
+
+    _, storage, _, _, engine = await _setup_engine(tmp_path, fake_turn_runner, fake_cmd)
+    task = Task(
+        id="task_stop_cap",
+        title="Stop cap",
+        prompt="Package zlib",
+        status=TaskStatus.RUNNING,
+    )
+    await storage.upsert_task(task)
+    wu = WorkUnit(
+        id="wu_stop_cap",
+        task_id="task_stop_cap",
+        title="Package zlib",
+        domain="packages",
+        pipeline_template="package_lifecycle",
+        target="zlib",
+    )
+
+    result = await engine.execute_work_unit(task, wu)
+    assert result.completed is False
+    assert result.escalated_to_tech_lead is True
+    assert gate_decisions[0][0] is False
+    assert "escalate_to_tech_lead" in gate_decisions[0][1]
+    assert gate_decisions[1] == (True, "")
+
+
+@pytest.mark.asyncio
+async def test_stage_agent_escalate_to_tech_lead_tool_bypasses_stop_gate(tmp_path: Path):
+    gate_decision: list[tuple[bool, str]] = []
+
+    async def fake_turn_runner(ctx):
+        escalate_tool = next(
+            t for t in ctx["tools"] if getattr(t, "__name__", "") == "escalate_to_tech_lead"
+        )
+        await escalate_tool(
+            brief="Missing upstream tarball URL: Which mirror should zlib 1.3.1 use?",
+            domain="packages",
+            target="zlib",
+        )
+        stop_gate = ctx["stop_gate"]
+        assert stop_gate is not None
+        gate_decision.append(await stop_gate("Escalated.", 0))
+        return StageTurnResult(
+            response_text="Escalated.",
+            usage=TokenUsage(prompt_tokens=50, candidate_tokens=10, total_tokens=60),
+            files_modified=False,
+        )
+
+    async def fake_cmd(cmd, cwd):
+        return 0, "ok", ""
+
+    _, storage, _, _, engine = await _setup_engine(tmp_path, fake_turn_runner, fake_cmd)
+    task = Task(
+        id="task_esc",
+        title="Escalate",
+        prompt="Package zlib",
+        status=TaskStatus.RUNNING,
+    )
+    await storage.upsert_task(task)
+    wu = WorkUnit(
+        id="wu_esc",
+        task_id="task_esc",
+        title="Package zlib",
+        domain="packages",
+        pipeline_template="package_lifecycle",
+        target="zlib",
+    )
+
+    result = await engine.execute_work_unit(task, wu)
+    assert gate_decision == [(True, "")]
+    assert result.completed is False
+    assert result.escalated_to_tech_lead is True
+    assert "Missing upstream tarball URL" in result.escalation_reason
+    assert "Which mirror should zlib 1.3.1 use?" in result.escalation_reason
+    assert wu.status == "ESCALATED"
+

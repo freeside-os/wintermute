@@ -10,11 +10,15 @@ Wintermute is the autonomous AI engineering platform and orchestrator for Freesi
 wintermute/
 ├── agents/                        # Role definitions (YAML frontmatter + instructions)
 ├── skills/                        # Domain & workflow skills (*/SKILL.md)
+├── docs/
+│   └── architecture.md            # Developer guide, extension recipes & ER/table schema
 ├── app/
 │   ├── domain/                    # Core entities, WorkUnit pipelines, token cost math
-│   ├── application/               # Stage-gate pipeline engine, cost controller, knowledge service, single-agent routing, ports
+│   ├── application/               # Stage-gate pipeline engine, session scheduler, event bus, cost controller, knowledge service, routing, ports
 │   ├── adapters/
-│   │   ├── inbound/cli/           # Click CLI & Rich REPL (`chat`, `exec`, `tools`, `pipelines`, `models`, `memory`)
+│   │   ├── inbound/
+│   │   │   ├── cli/               # Click CLI & Rich REPL (`chat`, `exec`, `serve`, `sessions`, `budget`, `tools`, `pipelines`, `models`, `memory`)
+│   │   │   └── web/               # BlackSheep + Jinja2 + HTMX/Alpine/Pico Web Mission Control & Admin Console (`uvicorn`)
 │   │   └── outbound/              # Antigravity SDK harness, just AST synthesizer, SQLite FTS5/vec0, worktrees, pricing
 │   ├── bootstrap/                 # Hierarchical TOML loader, DI container, agent/skill frontmatter resolvers
 │   └── cli.py                     # CLI console entrypoint (`wintermute`)
@@ -26,12 +30,14 @@ wintermute/
 └── justfile                       # Task runner recipes (`just wintermute ...`)
 ```
 
+> **Developer & Architecture Guide:** See [docs/architecture.md](docs/architecture.md) for the complete system architecture, step-by-step guides on adding new agents, skills, tools, and pipelines, and the full SQLite Entity-Relationship (ER) schema.
+
 ---
 
 ## Agent Definitions (`agents/*.md`) & Runtime Config
 
 - **Agent Definitions ([agents/](agents)):** Each role (`coordinator`, `tech_lead`, `senior_coder`, `junior_coder`, `troubleshooter`, `researcher`, `reviewer`, `doc_writer`) is defined in `wintermute/agents/<role>.md` with YAML frontmatter controlling `name`, `description`, `read_only`, `thinking_level`, `compaction_token_threshold`, `skills`, `allowed_subagents`, `allowed_tools` (`@domain`, `@read_only`, exact names, globs), and `denied_tools`, followed by the role's markdown system instructions (auto-resolved; omitted if absent so the SDK default applies). Local overrides can be placed in `.wintermute/agents/<role>.md`.
-- **Runtime Config ([wintermute.toml](wintermute.toml)):** Owns workspace paths, pluggable stage-gate pipelines (`tdd_coding`, `package_lifecycle`, `standard_change`, `investigation_audit`), domain defaults (`[pipeline.domain_defaults]`, `[pipeline.domain_test_targets]`), build lock semaphores, cost budgets, model profiles, and per-role runtime settings (`model`, `thinking_level`, `compaction_token_threshold`, `max_model_calls`, `max_tool_calls`, `max_total_tokens`). Repository-local overrides go in `.wintermute/config.toml`.
+- **Runtime Config ([wintermute.toml](wintermute.toml)):** Owns workspace paths, pluggable stage-gate pipelines (`tdd_coding`, `package_lifecycle`, `standard_change`, `investigation_audit`), domain defaults (`[pipeline.domain_defaults]`, `[pipeline.domain_test_targets]`), build lock semaphores, cost budgets, OpenTelemetry OTLP export (`[telemetry]`, defaulting to `otlp.duck-hamlet.ts.net`), model profiles, and per-role runtime settings (`model`, `thinking_level`, `compaction_token_threshold`, `max_model_calls`, `max_tool_calls`, `max_total_tokens`). Repository-local overrides go in `.wintermute/config.toml`.
 
 ---
 
@@ -59,15 +65,22 @@ Wintermute relies on the **Google Antigravity SDK** (`google-antigravity`):
 From the Freeside workspace root:
 
 ```bash
-# Inspect pipelines, models, tools, or memory
+# Inspect pipelines, models, tools, budget, or memory
 just wintermute pipelines
 just wintermute models
 just wintermute tools --role senior_coder --domain packages
+just wintermute budget
+just wintermute budget reset
 just wintermute memory list
 
 # Run interactive REPL or one-shot prompt execution
 just wintermute chat
 just wintermute exec "Patch CVE in zlib" --domain packages --target zlib
+
+# Start the Web Mission Control & Admin server (default: http://127.0.0.1:8420)
+just wintermute serve
+# Optional non-loopback bind requires WINTERMUTE_WEB_TOKEN
+WINTERMUTE_WEB_TOKEN="change-me" just wintermute serve 0.0.0.0 8420
 
 # Run unit & integration tests
 just wintermute test

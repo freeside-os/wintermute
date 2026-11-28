@@ -1,0 +1,126 @@
+{% extends "base.html" %}
+{% import "partials/_ui.html" as ui %}
+{% block title %}{{ task.title }} — Wintermute{% endblock %}
+{% block main_class %}wm-main-session{% endblock %}
+{% block content %}
+{%- set default_diff_open = task.status.value == "READY_FOR_REVIEW" -%}
+<div class="wm-session" style="display: contents;"
+     x-data="wmSession({ taskId: '{{ task.id }}', defaultWu: '{{ default_wu }}', defaultDiffOpen: {{ 'true' if default_diff_open else 'false' }} })"
+     x-on:keydown.escape.window="if (diffOpen && !['TEXTAREA', 'INPUT'].includes(document.activeElement?.tagName)) diffOpen = false">
+
+  {% include "partials/session_header.html" %}
+
+  <div class="wm-session-body">
+    <aside class="wm-pane" aria-label="Work units">
+      <div class="wm-pane-head">
+        <h2>Work units <span class="wm-count">{{ work_units | length }}</span></h2>
+      </div>
+      {% include "partials/wu_list.html" %}
+    </aside>
+
+    <section class="wm-pane wm-pane-center" aria-label="Work unit details">
+      <div class="wm-pane-head">
+        <h2>{{ ui.icon("activity", 13) }} Work unit</h2>
+      </div>
+      <div class="wm-pane-body">
+        {% include "partials/wu_details.html" %}
+      </div>
+    </section>
+
+    <aside class="wm-pane wm-pane-chat" aria-label="Conversation">
+      <div class="wm-pane-head" style="background: var(--wm-surface);">
+        <h2>{{ ui.icon("message", 13) }} Conversation</h2>
+      </div>
+      {% include "partials/session_chat.html" %}
+    </aside>
+
+    <div class="wm-diff-backdrop" x-show="diffOpen" {% if not default_diff_open %}x-cloak{% endif %}
+         x-on:click="diffOpen = false" aria-hidden="true"></div>
+    <aside id="wm-diff-drawer" class="wm-diff-drawer" aria-label="Diff and review"
+           x-show="diffOpen" {% if not default_diff_open %}x-cloak{% endif %}>
+      <div class="wm-pane-head wm-diff-drawer-head">
+        <h2>
+          {{ ui.icon("git", 13) }} Diff &amp; review
+          {% if diff_changes %}<span class="wm-count wm-tone-warn">{{ diff_changes }}</span>{% endif %}
+        </h2>
+        <button type="button" class="wm-btn-ghost wm-btn-icon wm-btn-sm"
+                x-on:click="diffOpen = false" aria-label="Close diff panel" title="Close (Esc)">{{ ui.icon("x", 14) }}</button>
+      </div>
+      <div class="wm-pane-body">
+        {% include "partials/diff_panel.html" %}
+      </div>
+    </aside>
+  </div>
+
+  <details class="wm-drawer" x-data="wmEventDrawer()" x-on:toggle="open = $el.open; $nextTick(() => scrollToEnd())">
+    <summary>
+      {{ ui.icon("chevron-down", 14, "wm-chev") }}
+      {{ ui.icon("terminal", 14) }}
+      <span>Event stream</span>
+      <span class="wm-count" x-text="total">{{ events | length }}</span>
+      <span class="wm-count wm-tone-err" x-show="errors > 0" x-text="errors + ' errors'" x-cloak></span>
+      <span class="wm-drawer-filters" x-on:click.stop.prevent>
+        <template x-for="c in cats" :key="c.id">
+          <button type="button" class="wm-filter-chip" :class="'wm-ev-' + c.id" :aria-pressed="!hidden[c.id]" x-on:click="toggle(c.id)">
+            <span class="wm-dot" style="background: var(--ev);"></span><span x-text="c.label"></span>
+          </button>
+        </template>
+      </span>
+    </summary>
+    <div class="wm-events-stream" :class="classes()"
+         hx-ext="sse" sse-connect="/api/sessions/{{ task.id }}/events?since={{ last_seq }}">
+      <div style="display: none;" sse-swap="wintermute"></div>
+      <div id="wm-event-stream">
+        {% for seq, ev in events | reverse %}
+        {% set cat = ev.event_type | event_cat %}
+        <div class="wm-event-line wm-ev-{{ cat }}" data-cat="{{ cat }}">
+          <span class="wm-faint" title="{{ ev.timestamp }}">{{ (ev.timestamp | ts)[11:] }}</span>
+          <span class="wm-ev-type">{{ ev.event_type }}</span>
+          <span>{{ ev.content | compact(400) }}</span>
+        </div>
+        {% endfor %}
+      </div>
+    </div>
+  </details>
+</div>
+
+<dialog id="rename-session-dialog" aria-labelledby="rename-session-title">
+  <article>
+    <header>
+      <h2 id="rename-session-title">Rename session</h2>
+      <button type="button" class="wm-btn-ghost wm-btn-icon wm-btn-sm" command="close" commandfor="rename-session-dialog" aria-label="Close">{{ ui.icon("x", 14) }}</button>
+    </header>
+    <form method="POST" action="/api/sessions/{{ task.id }}/rename"
+          hx-post="/api/sessions/{{ task.id }}/rename" hx-target="#session-header" hx-swap="outerHTML"
+          hx-on::after-request="if (event.detail.successful) this.closest('dialog').close()">
+      <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+      <label for="rename-title">Title</label>
+      <input id="rename-title" name="title" type="text" value="{{ task.title }}" required autofocus>
+      <footer>
+        <button type="button" class="wm-btn-ghost" command="close" commandfor="rename-session-dialog">Cancel</button>
+        <button type="submit">Save</button>
+      </footer>
+    </form>
+  </article>
+</dialog>
+
+<dialog id="delete-session-dialog" aria-labelledby="delete-session-title">
+  <article>
+    <header>
+      <h2 id="delete-session-title">Delete session?</h2>
+    </header>
+    <p class="wm-small">Permanently deletes <span class="wm-mono">{{ task.id }}</span> — its messages, work units, and events.</p>
+    <form method="POST" action="/api/sessions/{{ task.id }}/delete" hx-post="/api/sessions/{{ task.id }}/delete">
+      <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+      <label for="del-cleanup-wt">
+        <input id="del-cleanup-wt" name="cleanup_worktree" type="checkbox" value="true" checked>
+        Also remove the git worktree &amp; build directory
+      </label>
+      <footer>
+        <button type="button" class="wm-btn-ghost" command="close" commandfor="delete-session-dialog" autofocus>Keep session</button>
+        <button type="submit" class="wm-btn-danger">Delete session</button>
+      </footer>
+    </form>
+  </article>
+</dialog>
+{% endblock %}

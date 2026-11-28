@@ -1,0 +1,70 @@
+{% import "partials/_ui.html" as ui %}
+<div id="wu-details" {% if wu_oob %}hx-swap-oob="true"{% endif %}>
+  {% if not work_units %}
+  <div class="wm-empty">
+    {{ ui.icon("activity", 22) }}
+    <span>No work units yet. The coordinator dispatches them as the session plans its work.</span>
+  </div>
+  {% endif %}
+  {% for wu in work_units %}
+  {% set tone = wu.status | tone %}
+  <article x-show="sel === '{{ wu.id }}'" x-cloak aria-label="Work unit {{ wu.id }}">
+    <div class="wm-wu-head">
+      <div class="wm-grow">
+        <h2>{{ wu.target or wu.title or "general" }} <span class="wm-faint" style="font-weight: 400;">· {{ wu.domain }}</span></h2>
+        <div class="wm-kv">
+          {{ ui.status(wu.status) }}
+          <span>Stage <strong>{{ wu.progress_done }}/{{ wu.progress_total }}</strong></span>
+          <span>Cost <strong>{{ wu.usd_cost | usd }}</strong></span>
+          <span>Tokens <strong>{{ wu.total_tokens | tokens_short }}</strong></span>
+          {% if wu.commit_sha %}<span>Commit <strong class="wm-mono">{{ wu.commit_sha[:8] }}</strong></span>{% endif %}
+          {{ ui.id_chip(wu.id) }}
+        </div>
+      </div>
+      {% set session_active = is_running or is_queued %}
+      {% set wu_active = session_active or (wu.status == "RUNNING" and task.status.value == "RUNNING") %}
+      {% if not session_active %}
+      <div class="wm-page-actions">
+        {% set needs_action = wu.status in ["ESCALATED", "FAILED"] %}
+        {% if not wu_active and wu.status != "COMPLETED" %}
+        <button type="button" class="{% if not needs_action %}wm-btn-ghost {% endif %}wm-btn-sm"
+                hx-post="/api/work-units/{{ wu.id }}/resume" hx-target="#work-units-panel" hx-swap="outerHTML"
+                title="Resume from the current stage">{{ ui.icon("play", 13) }} Resume stage</button>
+        {% endif %}
+        <button type="button" class="wm-btn-ghost wm-btn-sm" hx-confirm="Restart this work unit from the first stage?"
+                hx-post="/api/work-units/{{ wu.id }}/retry" hx-target="#work-units-panel" hx-swap="outerHTML"
+                title="Restart from stage 0">{{ ui.icon("retry", 13) }} Retry</button>
+      </div>
+      {% endif %}
+    </div>
+
+    {% if wu.summary %}
+    <p class="wm-section-label">{% if wu.status in ["ESCALATED", "FAILED"] %}Why it stopped{% else %}Latest summary{% endif %}</p>
+    <div class="wm-summary wm-md wm-tone-{{ tone }}">{{ wu.summary | md }}</div>
+    {% endif %}
+
+    <p class="wm-section-label">Pipeline</p>
+    <ol class="wm-timeline">
+      {% for st_name in wu.stages %}
+      {% set i = loop.index0 %}
+      {% set state = "is-active" if st_name == wu.current_stage_name and wu.status == "RUNNING"
+         else ("is-fail" if st_name == wu.current_stage_name and wu.status in ["FAILED", "ESCALATED"]
+         else ("is-done" if i < wu.progress_done else ("is-current" if st_name == wu.current_stage_name else "is-pending"))) %}
+      <li class="{{ state }}">
+        <span class="wm-tl-dot"></span>
+        <span class="wm-mono">{{ st_name }}</span>
+        <span class="wm-tl-meta">
+          {% if wu.gate_attempts.get(st_name) %}{{ wu.gate_attempts[st_name] }} retr{{ "y" if wu.gate_attempts[st_name] == 1 else "ies" }} · {% endif %}
+          {{ {"is-active": "running", "is-fail": wu.status | lower, "is-done": "done", "is-current": "next", "is-pending": ""}[state] }}
+        </span>
+      </li>
+      {% endfor %}
+    </ol>
+
+    <details class="wm-disclosure" x-on:toggle="if ($el.open) loadLogs('{{ wu.id }}')">
+      <summary>{{ ui.icon("terminal", 14) }} Logs {{ ui.icon("chevron-down", 14, "wm-chev") }}</summary>
+      <pre class="wm-pre" style="margin-block-start: 0.5rem;" x-text="logs['{{ wu.id }}'] || 'Loading…'"></pre>
+    </details>
+  </article>
+  {% endfor %}
+</div>

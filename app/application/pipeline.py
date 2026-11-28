@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import os
 import re
 import time
@@ -20,6 +22,11 @@ from app.application.ports import (
     WorktreePort,
 )
 from app.bootstrap.config import WintermuteConfig
+from app.bootstrap.telemetry import (
+    get_tracer,
+    record_span_exception,
+    wintermute_metrics,
+)
 from app.domain.models import (
     AgentRole,
     PipelineTemplate,
@@ -133,6 +140,33 @@ class WorkUnitPipelineEngine:
         if event_callback is not None:
             event_callback(event_type, {"content": content, **payload})
 
+    async def _get_latest_mtime(
+        self, task_id: str, *, domain: str | None = None, target: str | None = None
+    ) -> float:
+        sig = inspect.signature(self.worktree.get_latest_mtime)
+        if "target" in sig.parameters:
+            return await self.worktree.get_latest_mtime(
+                task_id, domain=domain, target=target
+            )
+        return await self.worktree.get_latest_mtime(task_id, domain=domain)
+
+    async def _commit_changes(
+        self,
+        task_id: str,
+        message: str,
+        *,
+        sub_repos: list[str] | None = None,
+        target: str | None = None,
+    ) -> str | None:
+        sig = inspect.signature(self.worktree.commit_changes)
+        if "target" in sig.parameters:
+            return await self.worktree.commit_changes(
+                task_id, message, sub_repos=sub_repos, target=target
+            )
+        return await self.worktree.commit_changes(
+            task_id, message, sub_repos=sub_repos
+        )
+
     async def _build_stage_prompt(
         self,
         *,
@@ -222,27 +256,57 @@ class WorkUnitPipelineEngine:
         event_callback: EventCallback | None = None,
         interaction_callback: InteractionCallback | None = None,
     ) -> PipelineRunResult:
-        try:
-            return await self._execute_work_unit_impl(
-                task,
-                work_unit,
-                model_override=model_override,
-                use_worktree=use_worktree,
-                event_callback=event_callback,
-                interaction_callback=interaction_callback,
-            )
-        except Exception as exc:
-            work_unit.status = "FAILED"
-            work_unit.summary = str(exc)[:1000]
-            await self.storage.upsert_work_unit(work_unit)
-            await self._emit(
-                task.id,
-                "WORK_UNIT_FAILED",
-                f"[{work_unit.id}] Failed: {exc}",
-                {"work_unit_id": work_unit.id, "error": str(exc)},
-                event_callback=event_callback,
-            )
-            raise
+        tracer = get_tracer()
+        with tracer.start_as_current_span("wintermute.work_unit") as span:
+            span.set_attribute("wintermute.task_id", task.id)
+            span.set_attribute("wintermute.work_unit_id", work_unit.id)
+            span.set_attribute("wintermute.domain", work_unit.domain)
+            if work_unit.target:
+                span.set_attribute("wintermute.target", work_unit.target)
+            span.set_attribute("wintermute.complexity", work_unit.complexity)
+            if work_unit.skills:
+                span.set_attribute("wintermute.skills", ",".join(work_unit.skills))
+            try:
+                result = await self._execute_work_unit_impl(
+                    task,
+                    work_unit,
+                    model_override=model_override,
+                    use_worktree=use_worktree,
+                    event_callback=event_callback,
+                    interaction_callback=interaction_callback,
+                )
+                span.set_attribute("wintermute.pipeline", work_unit.pipeline_template)
+                span.set_attribute("wintermute.work_unit.status", work_unit.status)
+                wintermute_metrics.record_work_unit(
+                    status=work_unit.status,
+                    domain=work_unit.domain,
+                    pipeline=work_unit.pipeline_template,
+                )
+                return result
+            except asyncio.CancelledError:
+                work_unit.status = (
+                    "CANCELLED" if task.status == TaskStatus.CANCELLED else "PAUSED"
+                )
+                await self.storage.upsert_work_unit(work_unit)
+                raise
+            except Exception as exc:
+                record_span_exception(span, exc)
+                work_unit.status = "FAILED"
+                work_unit.summary = str(exc)[:1000]
+                await self.storage.upsert_work_unit(work_unit)
+                wintermute_metrics.record_work_unit(
+                    status="FAILED",
+                    domain=work_unit.domain,
+                    pipeline=work_unit.pipeline_template,
+                )
+                await self._emit(
+                    task.id,
+                    "WORK_UNIT_FAILED",
+                    f"[{work_unit.id}] Failed: {exc}",
+                    {"work_unit_id": work_unit.id, "error": str(exc)},
+                    event_callback=event_callback,
+                )
+                raise
 
     async def _execute_work_unit_impl(
         self,
@@ -255,6 +319,7 @@ class WorkUnitPipelineEngine:
         interaction_callback: InteractionCallback | None = None,
     ) -> PipelineRunResult:
         template = self.resolve_template(work_unit)
+        tracer = get_tracer()
         work_unit.pipeline_template = template.name
         work_unit.status = "RUNNING"
         wt_kwargs: dict[str, Any] = {}
@@ -347,10 +412,37 @@ class WorkUnitPipelineEngine:
                 role_cfg = self.config.agents[role.value]
                 model_profile = self.config.models[model_override or role_cfg.model]
                 effective_read_only = stage.read_only or role_cfg.read_only
+                if (
+                    not effective_read_only
+                    and work_unit.domain in self.config.workspace.sub_repos
+                    and hasattr(self.worktree, "ensure_materialized")
+                ):
+                    await self.worktree.ensure_materialized(task.id, [work_unit.domain])
+
+                escalation_state: dict[str, str] = {}
+
+                async def _on_stage_escalate(
+                    brief: str,
+                    domain: str = "",
+                    target: str = "",
+                    *,
+                    _esc_state: dict[str, str] = escalation_state,
+                ) -> str:
+                    _esc_state["brief"] = brief.strip()
+                    _esc_state["domain"] = domain.strip()
+                    _esc_state["target"] = target.strip()
+                    return (
+                        "Escalation recorded. Stop now and briefly summarize the "
+                        "blocker or question for the Tech Lead."
+                    )
 
                 tools = list(
                     self.just_tools.get_tools_for(
-                        role, domain=work_unit.domain, task_id=task.id
+                        role,
+                        domain=work_unit.domain,
+                        task_id=task.id,
+                        escalate_callback=_on_stage_escalate,
+                        event_callback=event_callback,
                     )
                 )
                 if self.knowledge is not None:
@@ -373,9 +465,16 @@ class WorkUnitPipelineEngine:
                     stage=stage,
                     last_failure_output=last_failure_output,
                 )
+                if role_cfg.is_tool_allowed("escalate_to_tech_lead"):
+                    prompt = (
+                        f"{prompt}\n\n"
+                        "If no file changes are needed (e.g. target is already up-to-date and passes verification), "
+                        "or if you are blocked or need clarification from the Tech Lead, call "
+                        "`escalate_to_tech_lead(brief=...)` instead of making dummy edits or stopping with a question."
+                    )
 
-                before_mtime = await self.worktree.get_latest_mtime(
-                    task.id, domain=work_unit.domain
+                before_mtime = await self._get_latest_mtime(
+                    task.id, domain=work_unit.domain, target=work_unit.target
                 )
 
                 async def _stop_gate(
@@ -385,17 +484,20 @@ class WorkUnitPipelineEngine:
                     req_edits: bool = stage.require_file_edits,
                     stage_name: str = stage.name,
                     baseline_mtime: float = before_mtime,
+                    esc_state: dict[str, str] = escalation_state,
                 ) -> tuple[bool, str]:
-                    if not req_edits:
+                    if not req_edits or esc_state:
                         return True, ""
-                    current_mtime = await self.worktree.get_latest_mtime(
-                        task.id, domain=work_unit.domain
+                    if continuation_count >= 1:
+                        return True, ""
+                    current_mtime = await self._get_latest_mtime(
+                        task.id, domain=work_unit.domain, target=work_unit.target
                     )
                     if current_mtime > baseline_mtime:
                         return True, ""
                     reason = (
                         f"Stage '{stage_name}' requires creating or editing files "
-                        "in the worktree before stopping."
+                        "in the worktree before stopping (or call `escalate_to_tech_lead` if no changes are needed or if blocked)."
                     )
                     await self._emit(
                         task.id,
@@ -407,26 +509,44 @@ class WorkUnitPipelineEngine:
                     return False, reason
 
                 run_id = new_id("run")
-                turn = await self.harness.run_stage_turn(
-                    task=task,
-                    work_unit=work_unit,
-                    role=role,
-                    prompt=prompt,
-                    tools=tools,
-                    worktree_path=wt_info.root_path,
-                    read_only=effective_read_only,
-                    stop_gate=_stop_gate if stage.require_file_edits else None,
-                    model_override=model_override,
-                    conversation_id=None,
-                    pre_write_callback=(
-                        None if effective_read_only else _pre_write_materialize
-                    ),
-                    interaction_callback=interaction_callback,
-                    event_callback=event_callback,
-                )
+                run_started_at = utcnow_iso()
+                with tracer.start_as_current_span("wintermute.stage") as stage_span:
+                    stage_span.set_attribute("wintermute.task_id", task.id)
+                    stage_span.set_attribute("wintermute.work_unit_id", work_unit.id)
+                    stage_span.set_attribute("wintermute.stage", stage.name)
+                    stage_span.set_attribute("wintermute.stage.kind", stage.kind.value)
+                    stage_span.set_attribute("wintermute.role", role.value)
+                    stage_span.set_attribute("wintermute.domain", work_unit.domain)
+                    stage_t0 = time.perf_counter()
+                    turn = await self.harness.run_stage_turn(
+                        task=task,
+                        work_unit=work_unit,
+                        role=role,
+                        prompt=prompt,
+                        tools=tools,
+                        worktree_path=wt_info.root_path,
+                        read_only=effective_read_only,
+                        stop_gate=_stop_gate if stage.require_file_edits else None,
+                        model_override=model_override,
+                        conversation_id=None,
+                        pre_write_callback=(
+                            None if effective_read_only else _pre_write_materialize
+                        ),
+                        interaction_callback=interaction_callback,
+                        event_callback=event_callback,
+                    )
+                    stage_ms = (time.perf_counter() - stage_t0) * 1000.0
+                    stage_outcome = "escalated" if escalation_state else "ok"
+                    wintermute_metrics.record_stage(
+                        stage=stage.name,
+                        kind=stage.kind.value,
+                        domain=work_unit.domain,
+                        outcome=stage_outcome,
+                        duration_ms=stage_ms,
+                    )
 
-                after_mtime = await self.worktree.get_latest_mtime(
-                    task.id, domain=work_unit.domain
+                after_mtime = await self._get_latest_mtime(
+                    task.id, domain=work_unit.domain, target=work_unit.target
                 )
                 files_modified = turn.files_modified or (after_mtime > before_mtime)
                 if files_modified:
@@ -442,6 +562,17 @@ class WorkUnitPipelineEngine:
                     usage=turn.usage,
                     subagent_run_id=run_id,
                 )
+                if event_callback is not None:
+                    event_callback(
+                        "COST_TICK",
+                        {
+                            "work_unit_id": work_unit.id,
+                            "role": role.value,
+                            "model_id": model_profile.model,
+                            "usd_cost": entry.usd_cost,
+                            "total_tokens": turn.usage.total_tokens,
+                        },
+                    )
                 await self.storage.upsert_subagent_run(
                     SubagentRun(
                         id=run_id,
@@ -459,6 +590,7 @@ class WorkUnitPipelineEngine:
                         thoughts_tokens=turn.usage.thoughts_tokens,
                         total_tokens=turn.usage.total_tokens,
                         usd_cost=entry.usd_cost,
+                        started_at=run_started_at,
                         completed_at=utcnow_iso(),
                     )
                 )
@@ -470,6 +602,18 @@ class WorkUnitPipelineEngine:
                         escalated_to_tech_lead=False,
                         escalation_reason=post_verdict.reason,
                         stage_history=stage_history,
+                    )
+
+                if escalation_state:
+                    detail = escalation_state.get("brief") or (
+                        f"Stage '{stage.name}' escalated to Tech Lead."
+                    )
+                    return await self._escalate(
+                        task,
+                        work_unit,
+                        stage_history,
+                        detail,
+                        event_callback=event_callback,
                     )
 
                 if stage.require_file_edits and not files_modified:
@@ -517,17 +661,36 @@ class WorkUnitPipelineEngine:
                 validators = self.resolve_validators(stage, work_unit)
                 all_passed = True
                 combined_outputs: list[str] = []
-                for validator in validators:
-                    ok, output = await self.just_tools.run_validator(
-                        validator,
-                        task_id=task.id,
+                with tracer.start_as_current_span("wintermute.stage") as gate_span:
+                    gate_span.set_attribute("wintermute.task_id", task.id)
+                    gate_span.set_attribute("wintermute.work_unit_id", work_unit.id)
+                    gate_span.set_attribute("wintermute.stage", stage.name)
+                    gate_span.set_attribute("wintermute.stage.kind", stage.kind.value)
+                    gate_span.set_attribute("wintermute.domain", work_unit.domain)
+                    gate_span.set_attribute("wintermute.validators", ",".join(validators))
+                    gate_t0 = time.perf_counter()
+                    for validator in validators:
+                        ok, output = await self.just_tools.run_validator(
+                            validator,
+                            task_id=task.id,
+                            domain=work_unit.domain,
+                            target=work_unit.target,
+                        )
+                        wintermute_metrics.record_gate(
+                            stage=stage.name, validator=validator, passed=ok
+                        )
+                        combined_outputs.append(f"$ just {validator}\n{output}".strip())
+                        if not ok:
+                            all_passed = False
+                            break
+                    gate_span.set_attribute("wintermute.gate.passed", all_passed)
+                    wintermute_metrics.record_stage(
+                        stage=stage.name,
+                        kind=stage.kind.value,
                         domain=work_unit.domain,
-                        target=work_unit.target,
+                        outcome="passed" if all_passed else "failed",
+                        duration_ms=(time.perf_counter() - gate_t0) * 1000.0,
                     )
-                    combined_outputs.append(f"$ just {validator}\n{output}".strip())
-                    if not ok:
-                        all_passed = False
-                        break
 
                 gate_report = "\n\n".join(combined_outputs)
                 if all_passed:
@@ -582,51 +745,77 @@ class WorkUnitPipelineEngine:
                 continue
 
             if stage.kind == StageKind.COMMIT:
-                if work_unit.last_file_modified_at > work_unit.last_gate_passed_at:
-                    return await self._escalate(
-                        task,
-                        work_unit,
-                        stage_history,
-                        (
-                            f"Refusing to commit '{work_unit.id}': files were modified after "
-                            "the last passing validation gate."
-                        ),
+                with tracer.start_as_current_span("wintermute.stage") as commit_span:
+                    commit_span.set_attribute("wintermute.task_id", task.id)
+                    commit_span.set_attribute("wintermute.work_unit_id", work_unit.id)
+                    commit_span.set_attribute("wintermute.stage", stage.name)
+                    commit_span.set_attribute("wintermute.stage.kind", stage.kind.value)
+                    commit_span.set_attribute("wintermute.domain", work_unit.domain)
+                    commit_t0 = time.perf_counter()
+                    if work_unit.last_file_modified_at > work_unit.last_gate_passed_at:
+                        wintermute_metrics.record_stage(
+                            stage=stage.name,
+                            kind=stage.kind.value,
+                            domain=work_unit.domain,
+                            outcome="rejected",
+                            duration_ms=(time.perf_counter() - commit_t0) * 1000.0,
+                        )
+                        return await self._escalate(
+                            task,
+                            work_unit,
+                            stage_history,
+                            (
+                                f"Refusing to commit '{work_unit.id}': files were modified after "
+                                "the last passing validation gate."
+                            ),
+                            event_callback=event_callback,
+                        )
+                    sub_repos = (
+                        [work_unit.domain]
+                        if work_unit.domain in self.config.workspace.sub_repos
+                        else None
+                    )
+                    commit_msg = f"wintermute({work_unit.domain}): {work_unit.title}"
+                    commit_sha = await self._commit_changes(
+                        task.id,
+                        commit_msg,
+                        sub_repos=sub_repos,
+                        target=work_unit.target,
+                    )
+                    work_unit.commit_sha = commit_sha
+                    work_unit.status = "COMPLETED"
+                    await self.storage.upsert_work_unit(work_unit)
+                    if commit_sha:
+                        commit_span.set_attribute("worktree.commit_sha", commit_sha)
+                    wintermute_metrics.record_stage(
+                        stage=stage.name,
+                        kind=stage.kind.value,
+                        domain=work_unit.domain,
+                        outcome="ok",
+                        duration_ms=(time.perf_counter() - commit_t0) * 1000.0,
+                    )
+                    await self._emit(
+                        task.id,
+                        "WORK_UNIT_COMMITTED",
+                        f"[{work_unit.id}] Committed changes ({commit_sha or 'no-op'})",
+                        {"work_unit_id": work_unit.id, "commit_sha": commit_sha},
                         event_callback=event_callback,
                     )
-                sub_repos = (
-                    [work_unit.domain]
-                    if work_unit.domain in self.config.workspace.sub_repos
-                    else None
-                )
-                commit_msg = f"wintermute({work_unit.domain}): {work_unit.title}"
-                commit_sha = await self.worktree.commit_changes(
-                    task.id, commit_msg, sub_repos=sub_repos
-                )
-                work_unit.commit_sha = commit_sha
-                work_unit.status = "COMPLETED"
-                await self.storage.upsert_work_unit(work_unit)
-                await self._emit(
-                    task.id,
-                    "WORK_UNIT_COMMITTED",
-                    f"[{work_unit.id}] Committed changes ({commit_sha or 'no-op'})",
-                    {"work_unit_id": work_unit.id, "commit_sha": commit_sha},
-                    event_callback=event_callback,
-                )
 
-                if stage.capture_knowledge and self.knowledge is not None and (
-                    last_failure_output or work_unit.summary
-                ):
-                    await self.knowledge.record_note(
-                        domain=work_unit.domain,
-                        target=work_unit.target or work_unit.title,
-                        issue=last_failure_output[:400] or f"Completed {work_unit.title}",
-                        resolution=work_unit.summary[:600] or commit_msg,
-                        outcome="success",
-                        capture_type="automatic",
-                    )
+                    if stage.capture_knowledge and self.knowledge is not None and (
+                        last_failure_output or work_unit.summary
+                    ):
+                        await self.knowledge.record_note(
+                            domain=work_unit.domain,
+                            target=work_unit.target or work_unit.title,
+                            issue=last_failure_output[:400] or f"Completed {work_unit.title}",
+                            resolution=work_unit.summary[:600] or commit_msg,
+                            outcome="success",
+                            capture_type="automatic",
+                        )
 
-                idx += 1
-                continue
+                    idx += 1
+                    continue
 
         work_unit.status = "COMPLETED"
         await self.storage.upsert_work_unit(work_unit)

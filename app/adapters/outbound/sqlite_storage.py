@@ -2,21 +2,29 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import re
+import sqlite3
 import struct
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any, TypeVar
 
 import aiosqlite
+from opentelemetry import trace
 
-from app.application.knowledge_service import compute_deterministic_embedding
 from app.application.ports import StoragePort
-from app.domain.cost import CostLedgerEntry, ModelPricing, TokenUsage
+from app.domain.cost import (
+    CostLedgerEntry,
+    ModelPricing,
+    TokenUsage,
+    compute_deterministic_embedding,
+)
 from app.domain.models import (
     AgentRole,
     KnowledgeEntry,
@@ -26,8 +34,11 @@ from app.domain.models import (
     TaskMessage,
     TaskStatus,
     WorkUnit,
+    new_id,
     utcnow_iso,
 )
+
+_T = TypeVar("_T")
 
 _FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9_./:-]+")
 
@@ -72,16 +83,44 @@ class SQLiteStorageAdapter(StoragePort):
     db_path: Path
     embedding_dimensions: int = 768
     _vec_enabled: bool = False
+    on_event_persisted: Callable[[int, TaskEvent], None] | None = None
+    _write_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
 
     @asynccontextmanager
     async def _connect(self) -> AsyncIterator[aiosqlite.Connection]:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        async with aiosqlite.connect(str(self.db_path), timeout=10.0) as conn:
+        async with aiosqlite.connect(str(self.db_path), timeout=15.0) as conn:
             conn.row_factory = aiosqlite.Row
-            await conn.execute("PRAGMA busy_timeout=5000;")
+            await conn.execute("PRAGMA busy_timeout=10000;")
+            await conn.execute("PRAGMA synchronous=NORMAL;")
             await conn.execute("PRAGMA foreign_keys=ON;")
             await self._try_load_sqlite_vec(conn)
             yield conn
+
+    async def _run_write(self, fn: Callable[[aiosqlite.Connection], Awaitable[_T]]) -> _T:
+        async with self._write_lock:
+            last_exc: Exception | None = None
+            for attempt in range(5):
+                try:
+                    async with self._connect() as conn:
+                        await conn.execute("BEGIN IMMEDIATE;")
+                        try:
+                            result = await fn(conn)
+                            await conn.commit()
+                            return result
+                        except Exception:
+                            await conn.rollback()
+                            raise
+                except sqlite3.OperationalError as exc:
+                    last_exc = exc
+                    msg = str(exc).lower()
+                    if ("locked" in msg or "busy" in msg) and attempt < 4:
+                        await asyncio.sleep(0.05 * (attempt + 1))
+                        continue
+                    raise
+            if last_exc is not None:
+                raise last_exc
+            raise RuntimeError("Write transaction failed unexpectedly")
 
     async def _try_load_sqlite_vec(self, conn: aiosqlite.Connection) -> None:
         try:
@@ -116,6 +155,7 @@ class SQLiteStorageAdapter(StoragePort):
                     touched_repos_json TEXT NOT NULL DEFAULT '[]',
                     max_usd REAL,
                     extra_usd_granted REAL NOT NULL DEFAULT 0.0,
+                    review_gate INTEGER NOT NULL DEFAULT 0,
                     pending_question TEXT,
                     review_summary TEXT,
                     error_message TEXT,
@@ -264,6 +304,12 @@ class SQLiteStorageAdapter(StoragePort):
                 await conn.execute(
                     "ALTER TABLE work_units ADD COLUMN skills_json TEXT NOT NULL DEFAULT '[]'"
                 )
+            t_cursor = await conn.execute("PRAGMA table_info(tasks)")
+            t_cols = {row[1] for row in await t_cursor.fetchall()}
+            if "review_gate" not in t_cols:
+                await conn.execute(
+                    "ALTER TABLE tasks ADD COLUMN review_gate INTEGER NOT NULL DEFAULT 0"
+                )
             await conn.execute(
                 """
                 INSERT OR IGNORE INTO monthly_spend (
@@ -288,6 +334,7 @@ class SQLiteStorageAdapter(StoragePort):
             await conn.commit()
 
     def _row_to_task(self, row: aiosqlite.Row) -> Task:
+        raw_keys = row.keys()
         return Task(
             id=row["id"],
             title=row["title"],
@@ -303,6 +350,7 @@ class SQLiteStorageAdapter(StoragePort):
             touched_repos=json.loads(row["touched_repos_json"]),
             max_usd=row["max_usd"],
             extra_usd_granted=float(row["extra_usd_granted"]),
+            review_gate=bool(row["review_gate"]) if "review_gate" in raw_keys else False,
             pending_question=row["pending_question"],
             review_summary=row["review_summary"],
             error_message=row["error_message"],
@@ -311,15 +359,15 @@ class SQLiteStorageAdapter(StoragePort):
         )
 
     async def upsert_task(self, task: Task) -> None:
-        async with self._connect() as conn:
+        async def _op(conn: aiosqlite.Connection) -> None:
             await conn.execute(
                 """
                 INSERT INTO tasks (
                     id, title, prompt, status, mode, domain, target, pipeline_template,
                     conversation_id, worktree_path, branch_name, touched_repos_json,
-                    max_usd, extra_usd_granted, pending_question, review_summary,
+                    max_usd, extra_usd_granted, review_gate, pending_question, review_summary,
                     error_message, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     title=excluded.title,
                     prompt=excluded.prompt,
@@ -334,6 +382,7 @@ class SQLiteStorageAdapter(StoragePort):
                     touched_repos_json=excluded.touched_repos_json,
                     max_usd=excluded.max_usd,
                     extra_usd_granted=excluded.extra_usd_granted,
+                    review_gate=excluded.review_gate,
                     pending_question=excluded.pending_question,
                     review_summary=excluded.review_summary,
                     error_message=excluded.error_message,
@@ -354,6 +403,7 @@ class SQLiteStorageAdapter(StoragePort):
                     json.dumps(task.touched_repos),
                     task.max_usd,
                     task.extra_usd_granted,
+                    int(bool(task.review_gate)),
                     task.pending_question,
                     task.review_summary,
                     task.error_message,
@@ -361,7 +411,8 @@ class SQLiteStorageAdapter(StoragePort):
                     task.updated_at,
                 ),
             )
-            await conn.commit()
+
+        await self._run_write(_op)
 
     async def get_task(self, task_id: str) -> Task | None:
         async with self._connect() as conn:
@@ -370,7 +421,13 @@ class SQLiteStorageAdapter(StoragePort):
             return self._row_to_task(row) if row else None
 
     async def list_tasks(
-        self, status: TaskStatus | None = None, *, limit: int | None = None
+        self,
+        status: TaskStatus | None = None,
+        *,
+        limit: int | None = None,
+        search: str | None = None,
+        domain: str | None = None,
+        mode: str | None = None,
     ) -> list[Task]:
         async with self._connect() as conn:
             clauses: list[str] = []
@@ -378,6 +435,18 @@ class SQLiteStorageAdapter(StoragePort):
             if status is not None:
                 clauses.append("status = ?")
                 params.append(status.value)
+            if domain:
+                clauses.append("domain = ?")
+                params.append(domain)
+            if mode:
+                clauses.append("mode = ?")
+                params.append(mode)
+            if search and search.strip():
+                like = f"%{search.strip()}%"
+                clauses.append(
+                    "(id LIKE ? OR title LIKE ? OR prompt LIKE ? OR COALESCE(target, '') LIKE ?)"
+                )
+                params.extend([like, like, like, like])
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             limit_sql = ""
             if limit is not None:
@@ -391,10 +460,11 @@ class SQLiteStorageAdapter(StoragePort):
             return [self._row_to_task(r) for r in rows]
 
     async def delete_task(self, task_id: str) -> bool:
-        async with self._connect() as conn:
+        async def _op(conn: aiosqlite.Connection) -> bool:
             cursor = await conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
-            await conn.commit()
             return cursor.rowcount > 0
+
+        return await self._run_write(_op)
 
     async def get_setting(self, key: str) -> str | None:
         async with self._connect() as conn:
@@ -405,7 +475,7 @@ class SQLiteStorageAdapter(StoragePort):
             return str(row["value"]) if row else None
 
     async def set_setting(self, key: str, value: str) -> None:
-        async with self._connect() as conn:
+        async def _op(conn: aiosqlite.Connection) -> None:
             await conn.execute(
                 """
                 INSERT INTO runtime_settings (key, value, updated_at)
@@ -416,10 +486,11 @@ class SQLiteStorageAdapter(StoragePort):
                 """,
                 (key, value, utcnow_iso()),
             )
-            await conn.commit()
+
+        await self._run_write(_op)
 
     async def append_task_message(self, message: TaskMessage) -> None:
-        async with self._connect() as conn:
+        async def _op(conn: aiosqlite.Connection) -> None:
             await conn.execute(
                 """
                 INSERT INTO task_messages (id, task_id, sender, content, created_at)
@@ -433,7 +504,8 @@ class SQLiteStorageAdapter(StoragePort):
                     message.created_at,
                 ),
             )
-            await conn.commit()
+
+        await self._run_write(_op)
 
     async def list_task_messages(
         self, task_id: str, limit: int = 200
@@ -513,7 +585,7 @@ class SQLiteStorageAdapter(StoragePort):
         )
 
     async def upsert_work_unit(self, work_unit: WorkUnit) -> None:
-        async with self._connect() as conn:
+        async def _op(conn: aiosqlite.Connection) -> None:
             await conn.execute(
                 """
                 INSERT INTO work_units (
@@ -558,7 +630,8 @@ class SQLiteStorageAdapter(StoragePort):
                     work_unit.summary,
                 ),
             )
-            await conn.commit()
+
+        await self._run_write(_op)
 
     async def get_work_unit(self, work_unit_id: str) -> WorkUnit | None:
         async with self._connect() as conn:
@@ -577,7 +650,7 @@ class SQLiteStorageAdapter(StoragePort):
             return [self._row_to_work_unit(r) for r in await cursor.fetchall()]
 
     async def upsert_subagent_run(self, run: SubagentRun) -> None:
-        async with self._connect() as conn:
+        async def _op(conn: aiosqlite.Connection) -> None:
             await conn.execute(
                 """
                 INSERT INTO subagent_runs (
@@ -616,7 +689,8 @@ class SQLiteStorageAdapter(StoragePort):
                     run.completed_at,
                 ),
             )
-            await conn.commit()
+
+        await self._run_write(_op)
 
     async def list_subagent_runs(self, task_id: str) -> list[SubagentRun]:
         async with self._connect() as conn:
@@ -648,9 +722,9 @@ class SQLiteStorageAdapter(StoragePort):
                 for r in rows
             ]
 
-    async def append_event(self, event: TaskEvent) -> None:
-        async with self._connect() as conn:
-            await conn.execute(
+    async def append_event(self, event: TaskEvent) -> int:
+        async def _op(conn: aiosqlite.Connection) -> int:
+            cur = await conn.execute(
                 """
                 INSERT INTO task_events (id, task_id, source, event_type, content, metadata_json, timestamp)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -665,7 +739,12 @@ class SQLiteStorageAdapter(StoragePort):
                     event.timestamp,
                 ),
             )
-            await conn.commit()
+            return int(cur.lastrowid or 0)
+
+        seq = await self._run_write(_op)
+        if self.on_event_persisted is not None:
+            self.on_event_persisted(seq, event)
+        return seq
 
     async def list_events(self, task_id: str, limit: int = 200) -> list[TaskEvent]:
         async with self._connect() as conn:
@@ -687,8 +766,51 @@ class SQLiteStorageAdapter(StoragePort):
                 for r in rows
             ]
 
-    async def record_cost_entry(self, entry: CostLedgerEntry) -> None:
+    async def list_events_since(
+        self,
+        task_id: str | None = None,
+        *,
+        after_seq: int = 0,
+        limit: int = 200,
+    ) -> list[tuple[int, TaskEvent]]:
         async with self._connect() as conn:
+            if task_id:
+                cursor = await conn.execute(
+                    """
+                    SELECT rowid AS _seq, * FROM task_events
+                    WHERE task_id = ? AND rowid > ?
+                    ORDER BY rowid ASC LIMIT ?
+                    """,
+                    (task_id, after_seq, limit),
+                )
+            else:
+                cursor = await conn.execute(
+                    """
+                    SELECT rowid AS _seq, * FROM task_events
+                    WHERE rowid > ?
+                    ORDER BY rowid ASC LIMIT ?
+                    """,
+                    (after_seq, limit),
+                )
+            rows = await cursor.fetchall()
+            return [
+                (
+                    int(r["_seq"]),
+                    TaskEvent(
+                        id=r["id"],
+                        task_id=r["task_id"],
+                        source=r["source"],
+                        event_type=r["event_type"],
+                        content=r["content"],
+                        metadata=json.loads(r["metadata_json"]),
+                        timestamp=r["timestamp"],
+                    ),
+                )
+                for r in rows
+            ]
+
+    async def record_cost_entry(self, entry: CostLedgerEntry) -> None:
+        async def _op(conn: aiosqlite.Connection) -> None:
             await conn.execute(
                 """
                 INSERT INTO cost_ledger (
@@ -739,7 +861,118 @@ class SQLiteStorageAdapter(StoragePort):
                     utcnow_iso(),
                 ),
             )
-            await conn.commit()
+
+        await self._run_write(_op)
+
+    async def list_cost_ledger(
+        self, *, task_id: str | None = None, limit: int = 100
+    ) -> list[CostLedgerEntry]:
+        async with self._connect() as conn:
+            if task_id:
+                cursor = await conn.execute(
+                    """
+                    SELECT * FROM cost_ledger
+                    WHERE task_id = ?
+                    ORDER BY timestamp DESC, rowid DESC LIMIT ?
+                    """,
+                    (task_id, limit),
+                )
+            else:
+                cursor = await conn.execute(
+                    """
+                    SELECT * FROM cost_ledger
+                    ORDER BY timestamp DESC, rowid DESC LIMIT ?
+                    """,
+                    (limit,),
+                )
+            rows = await cursor.fetchall()
+            return [
+                CostLedgerEntry(
+                    id=r["id"],
+                    task_id=r["task_id"],
+                    subagent_run_id=r["subagent_run_id"],
+                    role=r["role"],
+                    model_id=r["model_id"],
+                    usage=TokenUsage(
+                        prompt_tokens=int(r["prompt_tokens"]),
+                        cached_tokens=int(r["cached_tokens"]),
+                        candidate_tokens=int(r["candidate_tokens"]),
+                        thoughts_tokens=int(r["thoughts_tokens"]),
+                        total_tokens=int(r["total_tokens"]),
+                    ),
+                    usd_cost=float(r["usd_cost"]),
+                    timestamp=r["timestamp"],
+                )
+                for r in rows
+            ]
+
+    async def get_cost_breakdowns(self) -> dict[str, Any]:
+        async with self._connect() as conn:
+            cur_role = await conn.execute(
+                """
+                SELECT role, COUNT(*) AS turns, COALESCE(SUM(total_tokens), 0) AS tokens,
+                       COALESCE(SUM(usd_cost), 0.0) AS usd
+                FROM cost_ledger
+                GROUP BY role
+                ORDER BY usd DESC
+                """
+            )
+            by_role = [
+                {
+                    "role": r["role"],
+                    "turns": int(r["turns"]),
+                    "total_tokens": int(r["tokens"]),
+                    "usd_cost": float(r["usd"]),
+                }
+                for r in await cur_role.fetchall()
+            ]
+            cur_model = await conn.execute(
+                """
+                SELECT model_id, COUNT(*) AS turns, COALESCE(SUM(total_tokens), 0) AS tokens,
+                       COALESCE(SUM(usd_cost), 0.0) AS usd
+                FROM cost_ledger
+                GROUP BY model_id
+                ORDER BY usd DESC
+                """
+            )
+            by_model = [
+                {
+                    "model_id": r["model_id"],
+                    "turns": int(r["turns"]),
+                    "total_tokens": int(r["tokens"]),
+                    "usd_cost": float(r["usd"]),
+                }
+                for r in await cur_model.fetchall()
+            ]
+            cur_sess = await conn.execute(
+                """
+                SELECT c.task_id, COALESCE(t.title, c.task_id) AS title,
+                       COALESCE(t.status, 'DELETED') AS status,
+                       COUNT(*) AS turns, COALESCE(SUM(c.total_tokens), 0) AS tokens,
+                       COALESCE(SUM(c.usd_cost), 0.0) AS usd
+                FROM cost_ledger c
+                LEFT JOIN tasks t ON t.id = c.task_id
+                GROUP BY c.task_id
+                ORDER BY usd DESC
+                LIMIT 50
+                """
+            )
+            by_session = [
+                {
+                    "task_id": r["task_id"],
+                    "title": r["title"],
+                    "status": r["status"],
+                    "turns": int(r["turns"]),
+                    "total_tokens": int(r["tokens"]),
+                    "usd_cost": float(r["usd"]),
+                }
+                for r in await cur_sess.fetchall()
+            ]
+            return {
+                "by_role": by_role,
+                "by_model": by_model,
+                "by_session": by_session,
+            }
 
     async def get_task_usd_spent(self, task_id: str) -> float:
         async with self._connect() as conn:
@@ -881,6 +1114,74 @@ class SQLiteStorageAdapter(StoragePort):
                 for row in rows
             ]
 
+    async def reset_current_month_budget(
+        self, month_prefix: str | None = None
+    ) -> dict[str, int | float | str]:
+        prefix = (month_prefix or utcnow_iso())[:7]
+        now = utcnow_iso()
+
+        async def _op(conn: aiosqlite.Connection) -> dict[str, int | float | str]:
+            cur_ledger = await conn.execute(
+                "DELETE FROM cost_ledger WHERE substr(timestamp, 1, 7) = ?",
+                (prefix,),
+            )
+            deleted_ledger_entries = max(0, cur_ledger.rowcount)
+
+            await conn.execute(
+                "DELETE FROM monthly_spend WHERE month = ?",
+                (prefix,),
+            )
+
+            await conn.execute(
+                """
+                UPDATE subagent_runs
+                SET usd_cost = 0.0
+                WHERE substr(started_at, 1, 7) = ? AND usd_cost != 0.0
+                """,
+                (prefix,),
+            )
+
+            cur_tasks = await conn.execute(
+                """
+                UPDATE tasks
+                SET extra_usd_granted = 0.0,
+                    max_usd = NULL,
+                    status = CASE
+                        WHEN status = 'PAUSED_BUDGET' THEN 'RUNNING'
+                        ELSE status
+                    END,
+                    error_message = CASE
+                        WHEN status = 'PAUSED_BUDGET' THEN NULL
+                        ELSE error_message
+                    END,
+                    updated_at = ?
+                WHERE extra_usd_granted != 0.0
+                   OR max_usd IS NOT NULL
+                   OR status = 'PAUSED_BUDGET'
+                """,
+                (now,),
+            )
+            reset_tasks = max(0, cur_tasks.rowcount)
+
+            await conn.execute(
+                """
+                UPDATE work_units
+                SET status = 'PENDING'
+                WHERE status IN ('BLOCKED_BUDGET', 'PAUSED_BUDGET')
+                """
+            )
+
+            await conn.execute(
+                "DELETE FROM runtime_settings WHERE key IN ('max_daily_usd', 'max_monthly_usd')"
+            )
+            return {
+                "month": prefix,
+                "deleted_ledger_entries": deleted_ledger_entries,
+                "reset_tasks": reset_tasks,
+            }
+
+        return await self._run_write(_op)
+
     async def get_cached_pricing(
         self, model_id: str, *, max_age_hours: int = 24
     ) -> ModelPricing | None:
@@ -907,7 +1208,7 @@ class SQLiteStorageAdapter(StoragePort):
             )
 
     async def upsert_cached_pricing(self, pricing: ModelPricing) -> None:
-        async with self._connect() as conn:
+        async def _op(conn: aiosqlite.Connection) -> None:
             await conn.execute(
                 """
                 INSERT INTO model_pricing_cache (
@@ -932,7 +1233,27 @@ class SQLiteStorageAdapter(StoragePort):
                     pricing.fetched_at,
                 ),
             )
-            await conn.commit()
+
+        await self._run_write(_op)
+
+    async def list_cached_pricing(self) -> list[ModelPricing]:
+        async with self._connect() as conn:
+            cursor = await conn.execute(
+                "SELECT * FROM model_pricing_cache ORDER BY model_id ASC"
+            )
+            rows = await cursor.fetchall()
+            return [
+                ModelPricing(
+                    model_id=r["model_id"],
+                    input_cost_per_1m=float(r["input_cost_per_1m"]),
+                    cached_input_cost_per_1m=float(r["cached_input_cost_per_1m"]),
+                    output_cost_per_1m=float(r["output_cost_per_1m"]),
+                    thinking_cost_per_1m=float(r["thinking_cost_per_1m"]),
+                    source=r["source"],
+                    fetched_at=r["fetched_at"],
+                )
+                for r in rows
+            ]
 
     def _row_to_knowledge(self, row: aiosqlite.Row) -> KnowledgeEntry:
         emb_raw = json.loads(row["embedding_json"]) if row["embedding_json"] else []
@@ -953,7 +1274,8 @@ class SQLiteStorageAdapter(StoragePort):
             f"{entry.domain} {entry.target} {entry.issue}\n{entry.resolution}",
             dimensions=self.embedding_dimensions,
         )
-        async with self._connect() as conn:
+
+        async def _op(conn: aiosqlite.Connection) -> None:
             await conn.execute(
                 """
                 INSERT INTO knowledge_entries (
@@ -996,10 +1318,16 @@ class SQLiteStorageAdapter(StoragePort):
                     "INSERT INTO knowledge_vec (entry_id, embedding) VALUES (?, ?)",
                     (entry.id, _pack_f32(embedding)),
                 )
-            await conn.commit()
+
+        await self._run_write(_op)
 
     async def list_knowledge(
-        self, *, domain: str | None = None, target: str | None = None, limit: int = 50
+        self,
+        *,
+        domain: str | None = None,
+        target: str | None = None,
+        outcome: str | None = None,
+        limit: int = 50,
     ) -> list[KnowledgeEntry]:
         clauses: list[str] = []
         params: list[object] = []
@@ -1009,6 +1337,9 @@ class SQLiteStorageAdapter(StoragePort):
         if target:
             clauses.append("target = ?")
             params.append(target)
+        if outcome:
+            clauses.append("outcome = ?")
+            params.append(outcome)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(limit)
         async with self._connect() as conn:
@@ -1017,6 +1348,22 @@ class SQLiteStorageAdapter(StoragePort):
                 tuple(params),
             )
             return [self._row_to_knowledge(r) for r in await cursor.fetchall()]
+
+    async def delete_knowledge(self, entry_id: str) -> bool:
+        async def _op(conn: aiosqlite.Connection) -> bool:
+            await conn.execute(
+                "DELETE FROM knowledge_fts WHERE entry_id = ?", (entry_id,)
+            )
+            if self._vec_enabled:
+                await conn.execute(
+                    "DELETE FROM knowledge_vec WHERE entry_id = ?", (entry_id,)
+                )
+            cur = await conn.execute(
+                "DELETE FROM knowledge_entries WHERE id = ?", (entry_id,)
+            )
+            return cur.rowcount > 0
+
+        return await self._run_write(_op)
 
     async def replace_target_knowledge(
         self, domain: str, target: str, consolidated: KnowledgeEntry
@@ -1167,6 +1514,15 @@ class SQLiteStorageAdapter(StoragePort):
                 scored_vecs.sort(reverse=True)
                 for rank_idx, (_, eid) in enumerate(scored_vecs, start=1):
                     vec_ranks[eid] = rank_idx
+                vec_backend = "python_cosine"
+            else:
+                vec_backend = "sqlite_vec"
+
+            cur_span = trace.get_current_span()
+            if cur_span.is_recording():
+                cur_span.set_attribute("kb.search_backend", f"fts5+{vec_backend}")
+                cur_span.set_attribute("kb.fts_candidates", len(bm25_ranks))
+                cur_span.set_attribute("kb.vec_candidates", len(vec_ranks))
 
             lowered_q = query.lower().strip()
             fused: list[tuple[float, str]] = []
@@ -1186,3 +1542,57 @@ class SQLiteStorageAdapter(StoragePort):
 
             fused.sort(reverse=True)
             return [entries[eid] for _, eid in fused[:limit]]
+
+    async def checkpoint_wal(self) -> None:
+        async with self._connect() as conn:
+            await conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+
+    async def reconcile_orphaned_state(self) -> tuple[list[Task], int]:
+        """Mark stale RUNNING tasks and SubagentRuns from an unclean exit as PAUSED/INTERRUPTED."""
+
+        async def _op(conn: aiosqlite.Connection) -> tuple[list[Task], int]:
+            now = utcnow_iso()
+            cur_tasks = await conn.execute(
+                "SELECT * FROM tasks WHERE status = ?",
+                (TaskStatus.RUNNING.value,),
+            )
+            stale_tasks = [self._row_to_task(r) for r in await cur_tasks.fetchall()]
+            for task in stale_tasks:
+                task.status = TaskStatus.PAUSED
+                task.updated_at = now
+                await conn.execute(
+                    "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?",
+                    (TaskStatus.PAUSED.value, now, task.id),
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO task_events (id, task_id, source, event_type, content, metadata_json, timestamp)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_id("evt"),
+                        task.id,
+                        "scheduler",
+                        "STARTUP_RECONCILED",
+                        "Session was left RUNNING from an unclean exit and transitioned to PAUSED.",
+                        json.dumps({"previous_status": "RUNNING", "new_status": "PAUSED"}),
+                        now,
+                    ),
+                )
+                await conn.execute(
+                    "UPDATE work_units SET status = 'PENDING' WHERE task_id = ? AND status = 'RUNNING'",
+                    (task.id,),
+                )
+
+            cur_runs = await conn.execute(
+                """
+                UPDATE subagent_runs
+                SET status = 'INTERRUPTED', completed_at = COALESCE(completed_at, ?)
+                WHERE status = 'RUNNING'
+                """,
+                (now,),
+            )
+            interrupted_runs = max(0, cur_runs.rowcount)
+            return stale_tasks, interrupted_runs
+
+        return await self._run_write(_op)

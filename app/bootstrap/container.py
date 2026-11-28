@@ -11,14 +11,18 @@ from app.adapters.outbound.just_synthesizer import (
     DumpProvider,
     JustToolSynthesizer,
 )
+from app.adapters.outbound.network_client import NetworkEgressClient
 from app.adapters.outbound.pricing_catalog import FeedFetcher, PricingCatalogAdapter
 from app.adapters.outbound.sqlite_storage import SQLiteStorageAdapter
 from app.adapters.outbound.worktree_manager import WorktreeManagerAdapter
 from app.application.cost_service import CostController
+from app.application.event_bus import EventBus
 from app.application.knowledge_service import KnowledgeService
 from app.application.pipeline import WorkUnitPipelineEngine
+from app.application.scheduler import SessionScheduler
 from app.application.single_agent_service import SingleAgentService
 from app.bootstrap.config import WintermuteConfig, load_config
+from app.bootstrap.telemetry import TelemetryRuntime, initialize_telemetry
 
 
 @dataclass(slots=True)
@@ -36,16 +40,27 @@ class AppContainer:
     harness: AntigravityHarnessAdapter
     pipeline_engine: WorkUnitPipelineEngine
     single_agent_service: SingleAgentService
+    event_bus: EventBus
+    scheduler: SessionScheduler
+    network_client: NetworkEgressClient | None = None
+    telemetry: TelemetryRuntime | None = None
     _initialized: bool = False
 
     async def initialize(self, *, sync_pricing: bool = True) -> None:
         if self._initialized:
             return
+        if self.telemetry is None:
+            self.telemetry = initialize_telemetry(self.config.telemetry)
         await self.storage.initialize()
         await self.cost_controller.sync_daily_limit_from_storage()
         if sync_pricing:
             await self.pricing_catalog.sync_catalog(force=False)
         self._initialized = True
+
+    def shutdown(self) -> None:
+        """Flush and shut down OpenTelemetry exporters and runtime hooks."""
+        if self.telemetry is not None:
+            self.telemetry.shutdown()
 
 
 def build_container(
@@ -63,9 +78,17 @@ def build_container(
         workspace_root=workspace_root,
         default_toml_path=config_path,
     )
+    event_bus = EventBus()
     storage = SQLiteStorageAdapter(
         db_path=resolved_config.workspace.db_path,
         embedding_dimensions=resolved_config.memory.embedding_dimensions,
+        on_event_persisted=lambda seq, evt: event_bus.publish(
+            evt.task_id,
+            evt.event_type,
+            {"content": evt.content, **evt.metadata},
+            seq=seq,
+            timestamp=evt.timestamp,
+        ),
     )
     pricing_catalog = PricingCatalogAdapter(
         config=resolved_config,
@@ -82,11 +105,16 @@ def build_container(
         storage=storage,
     )
     worktree_manager = WorktreeManagerAdapter(config=resolved_config)
+    network_client = NetworkEgressClient(
+        config=resolved_config,
+        storage=storage,
+    )
     just_tools = JustToolSynthesizer(
         config=resolved_config,
         worktree=worktree_manager,
         dump_provider=dump_provider,
         command_runner=command_runner,
+        network_client=network_client,
     )
     harness = AntigravityHarnessAdapter(
         config=resolved_config,
@@ -108,6 +136,17 @@ def build_container(
         harness=harness,
         just_tools=just_tools,
         pipeline_engine=pipeline_engine,
+        worktree=worktree_manager,
+    )
+    scheduler = SessionScheduler(
+        config=resolved_config,
+        storage=storage,
+        single_agent_service=single_agent_service,
+        cost_controller=cost_controller,
+        harness=harness,
+        worktree=worktree_manager,
+        just_tools=just_tools,
+        event_bus=event_bus,
     )
     return AppContainer(
         config=resolved_config,
@@ -121,5 +160,8 @@ def build_container(
         harness=harness,
         pipeline_engine=pipeline_engine,
         single_agent_service=single_agent_service,
+        event_bus=event_bus,
+        scheduler=scheduler,
+        network_client=network_client,
     )
 

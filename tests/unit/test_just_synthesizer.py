@@ -71,9 +71,28 @@ def test_just_ast_synthesis_and_role_domain_scoping(tmp_path: Path):
     assert recipes["pkg::verify"].read_only is True
     assert recipes["pkg::build"].read_only is False
 
-    # Researcher only sees read-only tools
+    # Researcher only sees read-only tools + escalation tool + http_fetch
     researcher_names = {t.__name__ for t in synth.get_tools_for(AgentRole.RESEARCHER)}
-    assert researcher_names == {"just_pkg_verify", "just_git_status"}
+    assert researcher_names == {
+        "just_pkg_verify",
+        "just_git_status",
+        "escalate_to_tech_lead",
+        "http_fetch",
+    }
+
+    # Role web/http_fetch permission checks:
+    # tech_lead and junior_coder allow search_web, read_url_content, and http_fetch;
+    # coordinator denies all three.
+    assert "http_fetch" in {t.__name__ for t in synth.get_tools_for(AgentRole.TECH_LEAD)}
+    assert "http_fetch" in {t.__name__ for t in synth.get_tools_for(AgentRole.JUNIOR_CODER, domain="packages")}
+    assert "http_fetch" not in {t.__name__ for t in synth.get_tools_for(AgentRole.COORDINATOR)}
+    assert cfg.agents["tech_lead"].is_tool_allowed("search_web")
+    assert cfg.agents["tech_lead"].is_tool_allowed("read_url_content")
+    assert cfg.agents["junior_coder"].is_tool_allowed("search_web")
+    assert cfg.agents["junior_coder"].is_tool_allowed("read_url_content")
+    assert not cfg.agents["coordinator"].is_tool_allowed("search_web")
+    assert not cfg.agents["coordinator"].is_tool_allowed("read_url_content")
+    assert not cfg.agents["coordinator"].is_tool_allowed("http_fetch")
 
     # Junior coder on packages sees pkg::* + git::* (no straylight::test and no reload tools)
     coder_tools = synth.get_tools_for(AgentRole.JUNIOR_CODER, domain="packages")
@@ -119,7 +138,7 @@ async def test_build_lock_semaphore_and_pre_build_materialization(tmp_path: Path
     (tmp_path / "fstools").mkdir(parents=True)
     default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
     cfg = load_config(workspace_root=tmp_path, default_toml_path=default_toml)
-    worktree = WorktreeManagerAdapter(config=cfg, btrfs_detector=lambda _: False)
+    worktree = WorktreeManagerAdapter(config=cfg)
 
     active = 0
     max_concurrent = 0
@@ -358,4 +377,106 @@ async def test_sdk_policy_evaluation_and_hooks(tmp_path: Path):
     assert res_inter.cancelled is False
     assert res_inter.responses[0].freeform_response == "Option A"
     assert len(asked_questions) == 1
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_and_sandbox_recipes_and_raw_commands_are_strictly_blocked(
+    tmp_path: Path,
+):
+    from app.adapters.outbound.antigravity_harness import should_block_raw_command
+
+    dump_with_bootstrap = {
+        "recipes": {
+            "build-sandbox": {
+                "name": "build-sandbox",
+                "doc": "Build sandbox",
+                "parameters": [],
+            }
+        },
+        "modules": {
+            "bootstrap": {
+                "recipes": {
+                    "build-sandbox": {
+                        "name": "build-sandbox",
+                        "doc": "Bootstrap sandbox",
+                        "parameters": [],
+                    },
+                    "build": {
+                        "name": "build",
+                        "doc": "Bootstrap full build",
+                        "parameters": [],
+                    },
+                }
+            },
+            "sandbox": {
+                "recipes": {
+                    "build": {
+                        "name": "build",
+                        "doc": "Assemble compiler sandbox",
+                        "parameters": [],
+                    }
+                }
+            },
+            "pkg": {
+                "recipes": {
+                    "verify": {
+                        "name": "verify",
+                        "doc": "Verify package",
+                        "parameters": [{"name": "pkg_name", "default": None}],
+                    }
+                }
+            },
+        },
+    }
+
+    recorded_cmds: list[list[str]] = []
+
+    async def fake_runner(cmd: list[str], cwd: Path, env: dict) -> tuple[int, str, str]:
+        recorded_cmds.append(cmd)
+        return 0, "ok", ""
+
+    default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
+    cfg = load_config(workspace_root=tmp_path, default_toml_path=default_toml)
+    synth = JustToolSynthesizer(
+        config=cfg,
+        dump_provider=lambda _: dump_with_bootstrap,
+        command_runner=fake_runner,
+    )
+
+    for role in AgentRole:
+        for dom in (None, "packages", "bootstrap", "sandbox"):
+            names = {t.__name__ for t in synth.get_tools_for(role, domain=dom)}
+            assert "just_build_sandbox" not in names
+            assert "just_sandbox_build" not in names
+            assert "just_bootstrap_build" not in names
+            assert "just_bootstrap_build_sandbox" not in names
+
+    ok, msg = await synth.run_validator(
+        "sandbox::build", task_id="t1", domain="packages", target="zlib"
+    )
+    assert ok is False
+    assert "prohibited" in msg
+
+    ok_boot, msg_boot = await synth.run_validator(
+        "bootstrap::build-sandbox", task_id="t1", domain="packages", target="zlib"
+    )
+    assert ok_boot is False
+    assert "prohibited" in msg_boot
+
+    # Target normalization strips leading `packages/` prefix
+    ok_ver, _ = await synth.run_validator(
+        "pkg::verify",
+        task_id="t1",
+        domain="packages",
+        target="packages/argp-standalone/package.manifest",
+    )
+    assert ok_ver is True
+    assert recorded_cmds[-1][1:] == ["pkg::verify", "argp-standalone"]
+
+    # Raw command policy blocks bootstrap and sandbox builds
+    assert should_block_raw_command({"CommandLine": "just bootstrap::build-sandbox"}) is True
+    assert should_block_raw_command({"CommandLine": "just sandbox::build"}) is True
+    assert should_block_raw_command({"CommandLine": "just build-sandbox"}) is True
+    assert should_block_raw_command({"CommandLine": "docker build -t bootstrap ."}) is True
+
 

@@ -22,7 +22,7 @@ async def test_cost_controller_tracks_usage_pauses_on_budget_and_grants(tmp_path
 
     await storage.upsert_cached_pricing(
         ModelPricing(
-            model_id="gemini-4-argon",
+            model_id="gemini-4-neon",
             input_cost_per_1m=2.0,
             cached_input_cost_per_1m=0.5,
             output_cost_per_1m=10.0,
@@ -55,7 +55,7 @@ async def test_cost_controller_tracks_usage_pauses_on_budget_and_grants(tmp_path
     entry, verdict = await controller.record_turn_usage(
         task=task,
         role=AgentRole.TECH_LEAD,
-        model_profile=cfg.models["argon"],
+        model_profile=cfg.models["neon"],
         usage=usage,
     )
     assert entry.usd_cost == 2.0
@@ -137,5 +137,96 @@ async def test_monthly_spend_persists_when_sessions_deleted(tmp_path: Path):
     assert nov_usage_after.total_tokens == 450
     history = await storage.list_monthly_spend()
     assert [m for m, _, _ in history] == ["2026-11", "2026-10"]
+
+
+@pytest.mark.asyncio
+async def test_reset_current_month_budget_clears_expenses_and_extra_budgets(tmp_path: Path):
+    default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
+    cfg = load_config(workspace_root=tmp_path, default_toml_path=default_toml)
+    storage = SQLiteStorageAdapter(db_path=tmp_path / "wm_reset.db")
+    await storage.initialize()
+
+    pricing = PricingCatalogAdapter(config=cfg, storage=storage)
+    controller = CostController(config=cfg, storage=storage, pricing_catalog=pricing)
+
+    # Set a custom daily limit and grant extra task budget
+    await controller.set_daily_limit(250.0)
+    assert cfg.cost.policy.max_daily_usd == pytest.approx(250.0)
+
+    t_cur = Task(
+        id="task_cur",
+        title="Current month task",
+        prompt="Run step",
+        status=TaskStatus.PAUSED_BUDGET,
+        max_usd=10.0,
+        extra_usd_granted=15.0,
+        error_message="Paused on budget",
+    )
+    t_prev = Task(
+        id="task_prev",
+        title="Previous month task",
+        prompt="Old step",
+        status=TaskStatus.COMPLETED,
+    )
+    await storage.upsert_task(t_cur)
+    await storage.upsert_task(t_prev)
+
+    await storage.record_cost_entry(
+        CostLedgerEntry(
+            id="cost_cur_1",
+            task_id=t_cur.id,
+            subagent_run_id=None,
+            role="tech_lead",
+            model_id="gemini-4-argon",
+            usage=TokenUsage(prompt_tokens=500, candidate_tokens=200, total_tokens=700),
+            usd_cost=4.50,
+            timestamp="2026-11-15T10:00:00+00:00",
+        )
+    )
+    await storage.record_cost_entry(
+        CostLedgerEntry(
+            id="cost_prev_1",
+            task_id=t_prev.id,
+            subagent_run_id=None,
+            role="senior_coder",
+            model_id="gemini-4-hydrogen",
+            usage=TokenUsage(prompt_tokens=100, candidate_tokens=50, total_tokens=150),
+            usd_cost=1.25,
+            timestamp="2026-10-20T10:00:00+00:00",
+        )
+    )
+
+    assert await storage.get_monthly_usd_spent("2026-11") == pytest.approx(4.50)
+    assert await storage.get_task_usd_spent(t_cur.id) == pytest.approx(4.50)
+
+    # Reset 2026-11 budget & expenses
+    summary = await controller.reset_current_month_budget("2026-11")
+    assert summary["month"] == "2026-11"
+    assert summary["deleted_ledger_entries"] == 1
+    assert summary["reset_tasks"] >= 1
+
+    # Current month spend, daily spend, and task spend are forgotten
+    assert await storage.get_monthly_usd_spent("2026-11") == pytest.approx(0.0)
+    assert await storage.get_monthly_token_usage("2026-11") == TokenUsage()
+    assert await storage.get_daily_usd_spent("2026-11-15") == pytest.approx(0.0)
+    assert await storage.get_task_usd_spent(t_cur.id) == pytest.approx(0.0)
+
+    # Previous month history remains intact
+    assert await storage.get_monthly_usd_spent("2026-10") == pytest.approx(1.25)
+
+    # Extra task budget and custom daily limit are cleared & task is unpaused
+    refreshed_task = await storage.get_task(t_cur.id)
+    assert refreshed_task is not None
+    assert refreshed_task.extra_usd_granted == pytest.approx(0.0)
+    assert refreshed_task.max_usd is None
+    assert refreshed_task.status == TaskStatus.RUNNING
+    assert refreshed_task.error_message is None
+    assert await storage.get_setting("max_daily_usd") is None
+    assert cfg.cost.policy.max_daily_usd == pytest.approx(100.0)
+
+    # Re-initializing DB does NOT resurrect 2026-11 spend from cost_ledger
+    await storage.initialize()
+    assert await storage.get_monthly_usd_spent("2026-11") == pytest.approx(0.0)
+
 
 

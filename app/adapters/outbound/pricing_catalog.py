@@ -105,7 +105,7 @@ def parse_pricing_feed(url: str, payload: dict[str, Any]) -> dict[str, ModelPric
 
 def _fuzzy_tier_fallback(model_id: str) -> ModelPricing:
     lowered = model_id.lower()
-    if any(tok in lowered for tok in ("argon", "pro", "opus", "ultra")):
+    if any(tok in lowered for tok in ("argon", "neon", "pro", "opus", "ultra")):
         return ModelPricing(
             model_id=model_id,
             input_cost_per_1m=1.25,

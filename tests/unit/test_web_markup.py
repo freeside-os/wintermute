@@ -1,0 +1,109 @@
+"""Unit tests for Mission Control Markdown + unified-diff rendering."""
+
+from __future__ import annotations
+
+from app.adapters.inbound.web.markup import parse_unified_diff, render_markdown
+from app.adapters.inbound.web.rendering import build_jinja_env
+
+GIT_DIFF = """\
+diff --git a/pkg/a.txt b/pkg/a.txt
+index 1111111..2222222 100644
+--- a/pkg/a.txt
++++ b/pkg/a.txt
+@@ -1,3 +1,3 @@ section
+ one
+-two
++TWO
+ three
+@@ -10,2 +10,3 @@
+ ten
++ten-and-a-half
+ eleven
+diff --git a/new.md b/new.md
+new file mode 100644
+index 0000000..3333333
+--- /dev/null
++++ b/new.md
+@@ -0,0 +1,2 @@
++# title
++--- looks like a header but is content
+\\ No newline at end of file
+diff --git a/gone.txt b/gone.txt
+deleted file mode 100644
+--- a/gone.txt
++++ /dev/null
+@@ -1 +0,0 @@
+-bye
+diff --git a/old/name.py b/new/name.py
+similarity index 90%
+rename from old/name.py
+rename to new/name.py
+diff --git a/logo.png b/logo.png
+Binary files a/logo.png and b/logo.png differ
+"""
+
+
+def test_parse_git_diff_files_and_statuses() -> None:
+    files = parse_unified_diff(GIT_DIFF)
+    assert [(f.path, f.status) for f in files] == [
+        ("pkg/a.txt", "modified"),
+        ("new.md", "added"),
+        ("gone.txt", "deleted"),
+        ("new/name.py", "renamed"),
+        ("logo.png", "binary"),
+    ]
+    a, new, gone, renamed, _ = files
+    assert (a.additions, a.deletions) == (2, 1)
+    assert len(a.hunks) == 2
+    assert [(ln.kind, ln.old, ln.new, ln.text) for ln in a.hunks[0].lines] == [
+        ("ctx", 1, 1, "one"),
+        ("del", 2, None, "two"),
+        ("add", None, 2, "TWO"),
+        ("ctx", 3, 3, "three"),
+    ]
+    assert a.hunks[1].lines[1] == a.hunks[1].lines[1].__class__("add", "ten-and-a-half", None, 11)
+    # hunk-length tracking keeps '--- ' content lines inside the hunk
+    assert [ln.kind for ln in new.hunks[0].lines] == ["add", "add", "meta"]
+    assert new.hunks[0].lines[1].text == "--- looks like a header but is content"
+    assert (gone.deletions, gone.path) == (1, "gone.txt")
+    assert renamed.old_path == "old/name.py"
+
+
+def test_parse_plain_multi_file_unified_diff() -> None:
+    text = "--- a/foo.py\n+++ b/foo.py\n@@ -1 +1 @@\n-a\n+b\n--- src/b.py\n+++ src/b.py\n@@ -2,0 +3 @@\n+c\n"
+    files = parse_unified_diff(text)
+    assert [f.path for f in files] == ["foo.py", "src/b.py"]
+    assert files[1].hunks[0].lines[0].new == 3
+
+
+def test_parse_empty_and_garbage() -> None:
+    assert parse_unified_diff("") == []
+    assert parse_unified_diff(None) == []
+    assert parse_unified_diff("just some text\nno hunks") == []
+
+
+def test_render_markdown_is_safe_and_rich() -> None:
+    html = str(
+        render_markdown(
+            "**bold** <script>alert(1)</script> [x](javascript:alert(1))\n\n"
+            "```python\nx = 1\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n~~gone~~"
+        )
+    )
+    assert "<strong>bold</strong>" in html
+    assert "<script>" not in html and "&lt;script&gt;" in html
+    assert 'href="javascript:' not in html
+    assert '<span class="mi">1</span>' in html  # pygments highlighting
+    assert "<table>" in html and "<s>gone</s>" in html
+    assert str(render_markdown("")) == ""
+    assert str(render_markdown("line1\nline2")).count("<br") == 1  # soft breaks preserved
+
+
+def test_diff_macro_renders_numbered_rows() -> None:
+    env = build_jinja_env()
+    out = env.from_string('{% import "partials/_diff.html" as d %}{{ d.render(t) }}').render(t=GIT_DIFF)
+    assert 'class="wm-dl-add"' in out and 'class="wm-dl-del"' in out
+    assert "@@ -1,3 +1,3 @@ section" in out
+    assert "+2" in out and "\u22121" in out
+    assert "Binary file changed." in out
+    fallback = env.from_string('{% import "partials/_diff.html" as d %}{{ d.render(t) }}').render(t="<b>not a diff</b>")
+    assert "&lt;b&gt;not a diff&lt;/b&gt;" in fallback

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from app.application.cost_service import CostController
@@ -14,9 +17,16 @@ from app.application.ports import (
     BudgetScope,
     EventCallback,
     InteractionCallback,
+    JustToolProviderPort,
     StoragePort,
+    WorktreePort,
 )
 from app.bootstrap.config import WintermuteConfig
+from app.bootstrap.telemetry import (
+    get_tracer,
+    record_span_exception,
+    wintermute_metrics,
+)
 from app.domain.cost import TokenUsage
 from app.domain.models import (
     AgentRole,
@@ -31,6 +41,7 @@ from app.domain.models import (
     new_id,
     utcnow_iso,
 )
+from app.domain.text_compaction import compact_command_output
 
 _KNOWN_DOMAINS: tuple[str, ...] = (
     "packages",
@@ -180,6 +191,113 @@ def _detect_domains(lowered: str) -> list[str]:
     return found
 
 
+def normalize_work_unit_target(domain: str, target: str | None) -> str | None:
+    """Normalize package targets (e.g. `packages/zlib/package.manifest` -> `zlib`)."""
+    if target is None:
+        return None
+    cleaned = target.strip().strip("/")
+    if not cleaned:
+        return None
+    if domain == "packages" and "://" not in cleaned and not cleaned.startswith("-"):
+        if cleaned.startswith("packages/"):
+            cleaned = cleaned[len("packages/") :].strip("/")
+        for suffix in ("/package.manifest", "/package.justfile", "/README.md"):
+            if cleaned.endswith(suffix):
+                cleaned = cleaned[: -len(suffix)].strip("/")
+    return cleaned or None
+
+
+_BLOCKED_NOOP_STAGES = frozenset(
+    {
+        "sandbox_build",
+        "troubleshoot_build",
+        "reverify_after_review",
+        "validate_green",
+        "validate_refactor",
+        "validate_1",
+        "validate_2",
+    }
+)
+
+
+def _parse_dirty_paths_from_diff(diff_text: str) -> dict[str, list[str]]:
+    """Extract per-repo modified/untracked relative paths from `WorktreePort.get_git_diff()` output."""
+    if not diff_text or not diff_text.strip():
+        return {}
+    by_repo: dict[str, list[str]] = {}
+    current_repo: str | None = None
+    in_diff_body = False
+    for raw_line in diff_text.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("=== ") and stripped.endswith(" ==="):
+            current_repo = stripped[4:-4].strip()
+            in_diff_body = False
+            continue
+        if current_repo is None:
+            continue
+        if raw_line.startswith("diff --git "):
+            in_diff_body = True
+            continue
+        if in_diff_body or not stripped:
+            continue
+        if len(raw_line) > 3 and raw_line[2] == " ":
+            rel_path = raw_line[3:].strip()
+            if " -> " in rel_path:
+                rel_path = rel_path.split(" -> ", 1)[1].strip()
+            rel_path = rel_path.strip('"')
+            if rel_path:
+                by_repo.setdefault(current_repo, []).append(rel_path)
+    return by_repo
+
+
+def _dirty_files_for_work_unit(diff_text: str, work_unit: WorkUnit) -> list[str]:
+    """Return uncommitted file paths in `work_unit.domain` relevant to `work_unit`."""
+    parsed = _parse_dirty_paths_from_diff(diff_text)
+    repo_paths = parsed.get(work_unit.domain, [])
+    if not repo_paths:
+        return []
+    if work_unit.domain == "packages" and work_unit.target:
+        pkg = normalize_work_unit_target("packages", work_unit.target)
+        if pkg:
+            return [p for p in repo_paths if p == pkg or p.startswith(f"{pkg}/")]
+    return repo_paths
+
+
+def format_work_unit_ledger(
+    work_units: Sequence[WorkUnit], *, worktree_status: str = ""
+) -> str:
+    """Render a concise markdown status table and rollup for all WorkUnits in a session."""
+    if not work_units:
+        base = "No WorkUnits recorded in this session."
+        return f"{base}\n**Worktree Git Status:** {worktree_status}" if worktree_status else base
+    counts: dict[str, int] = {}
+    rows: list[str] = [
+        "### WorkUnit Status Ledger",
+        "| ID | Target | Status | Stage | Commit | Outcome |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- |",
+    ]
+    for wu in work_units:
+        status = wu.status or "PENDING"
+        counts[status] = counts.get(status, 0) + 1
+        norm_target = normalize_work_unit_target(wu.domain, wu.target) or wu.target
+        target_label = f"{wu.domain}/{norm_target}" if norm_target else wu.domain
+        stage_label = wu.current_stage_name or "-"
+        commit_label = (wu.commit_sha[:7] if wu.commit_sha else "no-op") if status == "COMPLETED" else "-"
+        first_line = ""
+        if wu.summary:
+            lines = [ln.strip() for ln in wu.summary.splitlines() if ln.strip()]
+            first_line = " ".join(lines[:2]).replace("|", "\\|")[:110]
+        rows.append(
+            f"| `{wu.id}` | `{target_label}` | **{status}** | `{stage_label}` | `{commit_label}` | {first_line or '-'} |"
+        )
+    rollup_parts = [f"{k}: {v}" for k, v in sorted(counts.items())]
+    header_meta = f"**Rollup ({len(work_units)} total):** " + ", ".join(rollup_parts)
+    if worktree_status:
+        header_meta = f"{header_meta}\n**Worktree Git Status:** {worktree_status}"
+    rows.insert(1, f"{header_meta}\n")
+    return "\n".join(rows)
+
+
 def _infer_target(prompt: str, domain: str) -> str | None:
     if domain not in {"packages", "straylight", "installer", "fstools", "wintermute", "docs"}:
         return None
@@ -191,25 +309,36 @@ def _infer_target(prompt: str, domain: str) -> str | None:
     return None
 
 
+_AUTH_STATUS_RE = re.compile(
+    r"\b(?:http\s*(?:status)?|status(?:\s+code)?)\s*[:=]?\s*(?:401|403)\b"
+    r"|\b(?:401\s+unauthorized|403\s+forbidden)\b",
+    re.IGNORECASE,
+)
+
+
 def _format_execution_error(exc: Exception) -> str:
     msg = str(exc).strip() or type(exc).__name__
+    header = msg.split("Harness stderr:", 1)[0].lower()
     lowered = msg.lower()
-    if any(
-        tok in lowered
-        for tok in (
-            "gemini_api_key",
-            "api key",
-            "api_key_invalid",
-            "unauthenticated",
-            "permission_denied",
-            "401",
-            "403",
+    is_auth_error = (
+        any(
+            tok in lowered
+            for tok in (
+                "gemini_api_key",
+                "api_key_invalid",
+                "invalid_api_key",
+                "unauthenticated",
+                "permission_denied",
+            )
         )
-    ):
+        or any(tok in header for tok in ("api key", "unauthorized", "401", "403"))
+        or bool(_AUTH_STATUS_RE.search(msg))
+    )
+    if is_auth_error:
         return (
             f"{msg}\n\n"
             "Hint: Set a valid GEMINI_API_KEY in `.env` (see `.env-example`) or export it in your shell, "
-            "or pass `--model local_coder` to use a local model."
+            "or configure a local model in `wintermute.toml`."
         )
     return f"{type(exc).__name__}: {msg}"
 
@@ -224,8 +353,9 @@ class SingleAgentService:
         storage: StoragePort,
         cost_controller: CostController,
         harness: AgentHarnessPort,
-        just_tools: Any,
+        just_tools: JustToolProviderPort,
         pipeline_engine: WorkUnitPipelineEngine,
+        worktree: WorktreePort | None = None,
     ) -> None:
         self._config = config
         self._storage = storage
@@ -233,6 +363,7 @@ class SingleAgentService:
         self._harness = harness
         self._just_tools = just_tools
         self._pipeline_engine = pipeline_engine
+        self._worktree = worktree or pipeline_engine.worktree
 
     def classify_request(
         self,
@@ -287,7 +418,9 @@ class SingleAgentService:
         else:
             resolved_complexity = "simple"
 
-        resolved_target = target or _infer_target(clean_prompt, resolved_domain)
+        resolved_target = normalize_work_unit_target(
+            resolved_domain, target or _infer_target(clean_prompt, resolved_domain)
+        )
         is_fast_path = bool(fast_path or has_fast_path_prefix)
 
         return RequestRoute(
@@ -311,6 +444,8 @@ class SingleAgentService:
         complexity: str | None = None,
         skills: Sequence[str] | None = None,
         fast_path: bool = False,
+        mode: str | None = None,
+        review_gate: bool | None = None,
         model_override: str | None = None,
         use_worktree: bool | None = None,
         event_callback: EventCallback | None = None,
@@ -341,6 +476,10 @@ class SingleAgentService:
             is_follow_up = True
             if effective_prompt and effective_prompt != task.prompt:
                 task.prompt = f"{task.prompt}\n\nFollow-up: {effective_prompt}"
+            if mode in {"single", "multi"}:
+                task.mode = mode
+            if review_gate is not None:
+                task.review_gate = bool(review_gate)
             if (
                 not task.conversation_id
                 or len(task.conversation_id) < 32
@@ -352,16 +491,18 @@ class SingleAgentService:
             task.updated_at = utcnow_iso()
             await self._storage.upsert_task(task)
         else:
+            resolved_mode = mode if mode in {"single", "multi"} else "single"
             task = Task(
-                id=new_id("task"),
+                id=new_id("session"),
                 title=effective_prompt.splitlines()[0][:100] or "Wintermute Session",
                 prompt=effective_prompt,
                 status=TaskStatus.RUNNING,
-                mode="single",
+                mode=resolved_mode,
                 domain=route.domain,
                 target=route.target,
                 pipeline_template=route.pipeline_template,
                 conversation_id=new_conversation_id(),
+                review_gate=bool(review_gate) if review_gate is not None else False,
                 touched_repos=(
                     [route.domain] if route.domain in self._config.workspace.sub_repos else []
                 ),
@@ -384,41 +525,76 @@ class SingleAgentService:
             event_callback=event_callback,
         )
 
-        try:
-            if route.is_fast_path:
-                work_units, stage_history, completed, summary = await self._execute_fast_path(
-                    task,
-                    route,
-                    event_callback,
-                    turn_prompt=effective_prompt,
-                    model_override=model_override,
-                    use_worktree=use_worktree,
-                    interaction_callback=wrapped_interaction,
+        mode_label = "fast_path" if route.is_fast_path else "swarm"
+        tracer = get_tracer()
+        with tracer.start_as_current_span("wintermute.session.turn") as span:
+            span.set_attribute("wintermute.task_id", task.id)
+            span.set_attribute("wintermute.mode", mode_label)
+            span.set_attribute("wintermute.domain", route.domain)
+            if route.target:
+                span.set_attribute("wintermute.target", route.target)
+            span.set_attribute("wintermute.pipeline", route.pipeline_template)
+            span.set_attribute("wintermute.complexity", route.complexity)
+            span.set_attribute("wintermute.is_follow_up", is_follow_up)
+            if route.skills:
+                span.set_attribute("wintermute.skills", ",".join(route.skills))
+            t0 = time.perf_counter()
+            try:
+                if route.is_fast_path:
+                    work_units, stage_history, completed, summary = await self._execute_fast_path(
+                        task,
+                        route,
+                        event_callback,
+                        turn_prompt=effective_prompt,
+                        model_override=model_override,
+                        use_worktree=use_worktree,
+                        interaction_callback=wrapped_interaction,
+                    )
+                else:
+                    work_units, stage_history, completed, summary = await self._execute_swarm_path(
+                        task,
+                        route,
+                        event_callback,
+                        turn_prompt=effective_prompt,
+                        is_follow_up=is_follow_up,
+                        model_override=model_override,
+                        use_worktree=use_worktree,
+                        interaction_callback=wrapped_interaction,
+                    )
+            except asyncio.CancelledError:
+                span.set_attribute("wintermute.task.status", task.status.value)
+                raise
+            except Exception as exc:
+                record_span_exception(span, exc)
+                res = await self._handle_execution_failure(
+                    task, route, exc, event_callback=event_callback
                 )
-            else:
-                work_units, stage_history, completed, summary = await self._execute_swarm_path(
-                    task,
-                    route,
-                    event_callback,
-                    turn_prompt=effective_prompt,
-                    is_follow_up=is_follow_up,
-                    model_override=model_override,
-                    use_worktree=use_worktree,
-                    interaction_callback=wrapped_interaction,
+                wintermute_metrics.record_task(
+                    status=res.task.status.value,
+                    mode=mode_label,
+                    domain=route.domain,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
                 )
-        except Exception as exc:
-            return await self._handle_execution_failure(
-                task, route, exc, event_callback=event_callback
-            )
+                return res
 
-        return await self._build_run_result(
-            task,
-            route=route,
-            work_units=work_units,
-            stage_history=stage_history,
-            completed=completed,
-            summary=summary,
-        )
+            res = await self._build_run_result(
+                task,
+                route=route,
+                work_units=work_units,
+                stage_history=stage_history,
+                completed=completed,
+                summary=summary,
+            )
+            span.set_attribute("wintermute.task.status", res.task.status.value)
+            span.set_attribute("wintermute.cost.usd", res.total_usd)
+            span.set_attribute("gen_ai.usage.total_tokens", res.total_tokens)
+            wintermute_metrics.record_task(
+                status=res.task.status.value,
+                mode=mode_label,
+                domain=route.domain,
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+            return res
 
     def _wrap_interaction(
         self,
@@ -451,15 +627,18 @@ class SingleAgentService:
             if event_callback is not None:
                 event_callback(
                     "TASK_WAITING_FOR_INPUT",
-                    {"content": summary_q or "Agent requested user input."},
+                    {"content": summary_q or "Agent requested user input.", "questions": questions},
                 )
             try:
-                return await interaction_callback(questions)
-            finally:
+                answers = await interaction_callback(questions)
+            except asyncio.CancelledError:
+                raise
+            else:
                 task.status = TaskStatus.RUNNING
                 task.pending_question = None
                 task.updated_at = utcnow_iso()
                 await self._storage.upsert_task(task)
+                return answers
 
         return _wrapped
 
@@ -605,28 +784,60 @@ class SingleAgentService:
             interaction_callback=interaction_callback,
             event_callback=event_callback,
         )
-        try:
-            work_units, stage_history, completed, summary = await self._run_work_unit_with_recovery(
-                task,
-                work_unit,
-                model_override=model_override,
-                use_worktree=use_worktree,
-                event_callback=event_callback,
-                interaction_callback=wrapped_interaction,
-            )
-        except Exception as exc:
-            return await self._handle_execution_failure(
-                task, route, exc, event_callback=event_callback
-            )
+        mode_label = "work_unit_retry" if reset_all else "work_unit_resume"
+        tracer = get_tracer()
+        with tracer.start_as_current_span("wintermute.session.turn") as span:
+            span.set_attribute("wintermute.task_id", task.id)
+            span.set_attribute("wintermute.work_unit_id", work_unit.id)
+            span.set_attribute("wintermute.mode", mode_label)
+            span.set_attribute("wintermute.domain", work_unit.domain)
+            if work_unit.target:
+                span.set_attribute("wintermute.target", work_unit.target)
+            span.set_attribute("wintermute.pipeline", work_unit.pipeline_template)
+            t0 = time.perf_counter()
+            try:
+                work_units, stage_history, completed, summary = await self._run_work_unit_with_recovery(
+                    task,
+                    work_unit,
+                    model_override=model_override,
+                    use_worktree=use_worktree,
+                    event_callback=event_callback,
+                    interaction_callback=wrapped_interaction,
+                )
+            except asyncio.CancelledError:
+                span.set_attribute("wintermute.task.status", task.status.value)
+                raise
+            except Exception as exc:
+                record_span_exception(span, exc)
+                res = await self._handle_execution_failure(
+                    task, route, exc, event_callback=event_callback
+                )
+                wintermute_metrics.record_task(
+                    status=res.task.status.value,
+                    mode=mode_label,
+                    domain=work_unit.domain,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+                return res
 
-        return await self._build_run_result(
-            task,
-            route=route,
-            work_units=work_units,
-            stage_history=stage_history,
-            completed=completed,
-            summary=summary,
-        )
+            res = await self._build_run_result(
+                task,
+                route=route,
+                work_units=work_units,
+                stage_history=stage_history,
+                completed=completed,
+                summary=summary,
+            )
+            span.set_attribute("wintermute.task.status", res.task.status.value)
+            span.set_attribute("wintermute.cost.usd", res.total_usd)
+            span.set_attribute("gen_ai.usage.total_tokens", res.total_tokens)
+            wintermute_metrics.record_task(
+                status=res.task.status.value,
+                mode=mode_label,
+                domain=work_unit.domain,
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+            return res
 
     async def _execute_fast_path(
         self,
@@ -703,7 +914,7 @@ class SingleAgentService:
 
         summary = work_unit.summary or outcome.escalation_reason or "Completed."
         if outcome.escalated_to_tech_lead:
-            lead_summary, recovery_units = await self._run_tech_lead_escalation(
+            lead_summary, recovery_units, resolved_noop = await self._run_tech_lead_escalation(
                 task,
                 work_unit,
                 outcome.escalation_reason,
@@ -713,7 +924,17 @@ class SingleAgentService:
                 event_callback=event_callback,
             )
             stage_history.append("tech_lead_escalation")
-            if recovery_units:
+            if resolved_noop:
+                final_outcomes = [
+                    PipelineRunResult(
+                        completed=True,
+                        work_unit=work_unit,
+                        escalated_to_tech_lead=False,
+                        stage_history=outcome.stage_history,
+                    )
+                ]
+                summary = work_unit.summary or lead_summary or "Completed (no changes required)."
+            elif recovery_units:
                 work_units.extend(recovery_units)
                 final_outcomes, rec_summary = await self._execute_recovery_units(
                     task,
@@ -744,9 +965,55 @@ class SingleAgentService:
         interaction_callback: InteractionCallback | None = None,
     ) -> tuple[list[PipelineRunResult], str]:
         """Run replacement WorkUnits dispatched by Tech Lead recovery (single recovery pass)."""
-        outcomes: list[PipelineRunResult] = []
-        summaries: list[str] = []
-        for wu in recovery_units:
+        return await self._execute_work_unit_batch(
+            task,
+            recovery_units,
+            stage_history=stage_history,
+            model_override=model_override,
+            use_worktree=use_worktree,
+            event_callback=event_callback,
+            interaction_callback=interaction_callback,
+            allow_recovery=False,
+        )
+
+    async def _execute_work_unit_batch(
+        self,
+        task: Task,
+        units: Sequence[WorkUnit],
+        *,
+        stage_history: list[str],
+        fast_path_ids: set[str] | None = None,
+        model_override: str | None = None,
+        use_worktree: bool | None = None,
+        event_callback: EventCallback | None = None,
+        interaction_callback: InteractionCallback | None = None,
+        allow_recovery: bool = True,
+    ) -> tuple[list[PipelineRunResult], str]:
+        """Execute a batch of WorkUnits sequentially or in parallel (when task.mode == 'multi')."""
+        if not units:
+            return [], ""
+
+        parallel = task.mode == "multi" and len(units) > 1
+        max_sub = max(1, self._config.concurrency.max_concurrent_subagents_per_task)
+        sem = asyncio.Semaphore(max_sub) if parallel else None
+
+        async def _run_single(wu: WorkUnit) -> tuple[list[PipelineRunResult], list[str], list[str]]:
+            if task.status in {
+                TaskStatus.PAUSED_BUDGET,
+                TaskStatus.PAUSED,
+                TaskStatus.CANCELLED,
+            }:
+                return [], [], []
+            if fast_path_ids and wu.id in fast_path_ids and event_callback is not None:
+                event_callback(
+                    "route",
+                    {
+                        "mode": "fast_path",
+                        "domain": wu.domain,
+                        "pipeline_template": wu.pipeline_template,
+                        "skills": wu.skills,
+                    },
+                )
             outcome = await self._pipeline_engine.execute_work_unit(
                 task,
                 wu,
@@ -755,17 +1022,82 @@ class SingleAgentService:
                 event_callback=event_callback,
                 interaction_callback=interaction_callback,
             )
-            outcomes.append(outcome)
-            stage_history.extend(f"{wu.domain}:{s}" for s in outcome.stage_history)
+            local_history = [f"{wu.domain}:{s}" for s in outcome.stage_history]
             label = f"{wu.domain}/{wu.target}" if wu.target else wu.domain
             if outcome.completed:
-                summaries.append(f"[{label}] {wu.summary or 'Completed'}")
-            elif task.status == TaskStatus.PAUSED_BUDGET:
-                summaries.append(f"[{label}] Paused on budget: {outcome.escalation_reason}")
-                break
-            else:
-                summaries.append(f"[{label}] Escalated: {outcome.escalation_reason}")
-        return outcomes, "\n".join(summaries)
+                return [outcome], [f"[{label}] {wu.summary or 'Completed'}"], local_history
+            if task.status == TaskStatus.PAUSED_BUDGET:
+                return [outcome], [f"[{label}] Paused on budget: {outcome.escalation_reason}"], local_history
+            if allow_recovery and outcome.escalated_to_tech_lead:
+                lead_note, recovery_units, resolved_noop = await self._run_tech_lead_escalation(
+                    task,
+                    wu,
+                    outcome.escalation_reason,
+                    model_override=model_override,
+                    use_worktree=use_worktree,
+                    interaction_callback=interaction_callback,
+                    event_callback=event_callback,
+                )
+                local_history.append("tech_lead_escalation")
+                if resolved_noop:
+                    resolved_outcome = PipelineRunResult(
+                        completed=True,
+                        work_unit=wu,
+                        escalated_to_tech_lead=False,
+                        stage_history=outcome.stage_history,
+                    )
+                    return (
+                        [resolved_outcome],
+                        [f"[{label}] {wu.summary or lead_note or 'Completed (no changes required)'}"],
+                        local_history,
+                    )
+                if recovery_units:
+                    rec_outcomes, rec_summary = await self._execute_recovery_units(
+                        task,
+                        recovery_units,
+                        stage_history=local_history,
+                        model_override=model_override,
+                        use_worktree=use_worktree,
+                        event_callback=event_callback,
+                        interaction_callback=interaction_callback,
+                    )
+                    return rec_outcomes, [rec_summary or lead_note], local_history
+                return (
+                    [outcome],
+                    [f"[{label}] Escalated: {lead_note or outcome.escalation_reason}"],
+                    local_history,
+                )
+            if not allow_recovery and not outcome.completed:
+                return [outcome], [f"[{label}] Escalated: {outcome.escalation_reason}"], local_history
+            return [outcome], [], local_history
+
+        async def _guarded(wu: WorkUnit) -> tuple[list[PipelineRunResult], list[str], list[str]]:
+            assert sem is not None
+            async with sem:
+                return await _run_single(wu)
+
+        outcomes: list[PipelineRunResult] = []
+        summaries: list[str] = []
+        if parallel:
+            # Materialize task worktree upfront once before fanning out WorkUnits
+            wt_kwargs: dict[str, Any] = {}
+            if use_worktree is False:
+                wt_kwargs["use_worktree"] = False
+            await self._worktree.ensure_worktree(task.id, **wt_kwargs)
+            batch_results = await asyncio.gather(*(_guarded(wu) for wu in units))
+            for sub_outcomes, sub_summaries, sub_hist in batch_results:
+                outcomes.extend(sub_outcomes)
+                summaries.extend(sub_summaries)
+                stage_history.extend(sub_hist)
+        else:
+            for wu in units:
+                sub_outcomes, sub_summaries, sub_hist = await _run_single(wu)
+                outcomes.extend(sub_outcomes)
+                summaries.extend(sub_summaries)
+                stage_history.extend(sub_hist)
+                if task.status == TaskStatus.PAUSED_BUDGET:
+                    break
+        return outcomes, "\n".join(s for s in summaries if s)
 
     def _make_dispatch_collector(
         self,
@@ -786,12 +1118,17 @@ class SingleAgentService:
             prompt: str = "",
             fast_path: bool = False,
         ) -> str:
+            normalized_target = normalize_work_unit_target(domain, target)
             wu = WorkUnit(
                 id=new_id("wu"),
                 task_id=task.id,
-                title=f"{domain}: {target}" if target else f"{domain}: {task.title[:60]}",
+                title=(
+                    f"{domain}: {normalized_target}"
+                    if normalized_target
+                    else f"{domain}: {task.title[:60]}"
+                ),
                 domain=domain,
-                target=target or None,
+                target=normalized_target,
                 pipeline_template=pipeline_template
                 or self._config.resolve_template_for_domain(domain).name,
                 complexity=complexity or default_complexity,
@@ -802,9 +1139,154 @@ class SingleAgentService:
             queued_units.append(wu)
             if fast_path and fast_path_ids is not None:
                 fast_path_ids.add(wu.id)
-            return f"Dispatched {wu.id} ({domain}/{target or 'general'})."
+            return f"Dispatched {wu.id} ({domain}/{normalized_target or 'general'})."
 
         return _on_dispatch
+
+    async def _get_worktree_dirty_summary(self, task_id: str) -> str:
+        try:
+            diff_text = await self._worktree.get_git_diff(task_id)
+        except Exception:
+            return ""
+        parsed = _parse_dirty_paths_from_diff(diff_text)
+        if not parsed:
+            return "clean"
+        parts: list[str] = []
+        for repo, paths in sorted(parsed.items()):
+            if not paths:
+                continue
+            if repo == "packages":
+                pkgs: list[str] = []
+                for p in paths:
+                    top = p.split("/", 1)[0]
+                    if top not in pkgs:
+                        pkgs.append(top)
+                preview = ", ".join(pkgs[:5])
+                if len(pkgs) > 5:
+                    preview += f", +{len(pkgs) - 5} more"
+                parts.append(f"{len(paths)} uncommitted file(s) in packages/ ({preview})")
+            else:
+                parts.append(f"{len(paths)} uncommitted file(s) in {repo}/")
+        return "; ".join(parts) if parts else "clean"
+
+    def _make_status_callback(self, task_id: str) -> Any:
+        async def _on_status() -> str:
+            units = await self._storage.list_work_units(task_id)
+            wt_status = await self._get_worktree_dirty_summary(task_id)
+            return format_work_unit_ledger(units, worktree_status=wt_status)
+
+        return _on_status
+
+    def _make_resolve_callback(
+        self,
+        task: Task,
+        *,
+        default_work_unit: WorkUnit | None = None,
+        restrict_to_default: bool = False,
+        resolved_units: list[WorkUnit] | None = None,
+        event_callback: EventCallback | None = None,
+    ) -> Any:
+        async def _on_resolve(
+            *,
+            summary: str,
+            work_unit_id: str = "",
+        ) -> str:
+            clean_summary = summary.strip() or "Verified up-to-date; no changes required."
+            target_wu: WorkUnit | None = None
+            clean_id = work_unit_id.strip()
+            if clean_id:
+                target_wu = await self._storage.get_work_unit(clean_id)
+                if target_wu is None:
+                    all_wus = await self._storage.list_work_units(task.id)
+                    target_wu = next(
+                        (
+                            w
+                            for w in all_wus
+                            if w.id == clean_id
+                            or w.target == clean_id
+                            or w.target == normalize_work_unit_target(w.domain, clean_id)
+                        ),
+                        None,
+                    )
+            if target_wu is None:
+                target_wu = default_work_unit
+            if target_wu is None:
+                all_wus = await self._storage.list_work_units(task.id)
+                target_wu = next(
+                    (w for w in all_wus if w.status != "COMPLETED"),
+                    all_wus[-1] if all_wus else None,
+                )
+            if target_wu is None:
+                return "No matching WorkUnit found to resolve."
+
+            # Guard 1: During single-unit escalation, forbid resolving unrelated WorkUnits.
+            if (
+                restrict_to_default
+                and default_work_unit is not None
+                and target_wu.id != default_work_unit.id
+            ):
+                return (
+                    f"Refusing to resolve '{target_wu.id}' during escalation of "
+                    f"'{default_work_unit.id}'."
+                )
+
+            # Guard 2: Never bypass a failed build or validation gate as a no-op.
+            if target_wu.current_stage_name in _BLOCKED_NOOP_STAGES and (
+                target_wu.gate_attempts or target_wu.status == "ESCALATED"
+            ):
+                return (
+                    f"Refusing to resolve '{target_wu.id}' as no-op: escalated from "
+                    f"build/validation stage '{target_wu.current_stage_name}'. "
+                    "Fix the failure or re-dispatch instead."
+                )
+
+            # Guard 3: Never resolve as no-op when uncommitted edits exist for the target.
+            if target_wu.domain in self._config.workspace.sub_repos:
+                try:
+                    diff_text = await self._worktree.get_git_diff(
+                        task.id, sub_repos=[target_wu.domain]
+                    )
+                except Exception:
+                    diff_text = ""
+                dirty = _dirty_files_for_work_unit(diff_text, target_wu)
+                if dirty:
+                    return (
+                        f"Refusing to resolve '{target_wu.id}' as no-op: uncommitted "
+                        f"changes exist in the worktree ({', '.join(dirty[:5])}). "
+                        "Run validation and commit instead."
+                    )
+
+            target_wu.status = "COMPLETED"
+            target_wu.summary = clean_summary[:1000]
+            await self._storage.upsert_work_unit(target_wu)
+            if resolved_units is not None and all(u.id != target_wu.id for u in resolved_units):
+                resolved_units.append(target_wu)
+            await self._storage.append_event(
+                TaskEvent(
+                    id=new_id("evt"),
+                    task_id=task.id,
+                    source="single_agent_service",
+                    event_type="WORK_UNIT_RESOLVED",
+                    content=f"[{target_wu.id}] Resolved as COMPLETED (no changes required): {clean_summary}",
+                    metadata={
+                        "work_unit_id": target_wu.id,
+                        "target": target_wu.target or "",
+                        "summary": clean_summary[:500],
+                    },
+                )
+            )
+            if event_callback is not None:
+                event_callback(
+                    "WORK_UNIT_RESOLVED",
+                    {
+                        "work_unit_id": target_wu.id,
+                        "target": target_wu.target or "",
+                        "content": clean_summary,
+                    },
+                )
+            return f"Resolved {target_wu.id} ({target_wu.domain}/{target_wu.target or 'general'}) as COMPLETED."
+
+        return _on_resolve
 
     async def _execute_swarm_path(
         self,
@@ -837,6 +1319,13 @@ class SingleAgentService:
         fast_path_ids: set[str] = set()
         lead_text = ""
         stage_history: list[str] = []
+        resolved_this_turn: list[WorkUnit] = []
+        on_status = self._make_status_callback(task.id)
+        on_resolve = self._make_resolve_callback(
+            task,
+            resolved_units=resolved_this_turn,
+            event_callback=event_callback,
+        )
 
         # On a fresh turn (no pending paused WorkUnits waiting to resume), let Coordinator
         # converse, dispatch fast-path WorkUnits, or escalate complex asks to Tech Lead.
@@ -873,6 +1362,8 @@ class SingleAgentService:
                     domain_override=effective_domain,
                     is_follow_up=False,
                     dispatch_callback=on_dispatch,
+                    resolve_callback=on_resolve,
+                    status_callback=on_status,
                     model_override=model_override,
                     conversation_id=None,
                     use_worktree=use_worktree,
@@ -899,8 +1390,11 @@ class SingleAgentService:
                     route,
                     turn_prompt=turn_prompt,
                     is_follow_up=is_follow_up,
+                    existing_work_units=existing,
                     dispatch_callback=on_dispatch,
                     escalate_callback=_on_escalate,
+                    resolve_callback=on_resolve,
+                    status_callback=on_status,
                     model_override=model_override,
                     use_worktree=use_worktree,
                     interaction_callback=interaction_callback,
@@ -915,7 +1409,10 @@ class SingleAgentService:
                     route,
                     turn_prompt=turn_prompt,
                     is_follow_up=is_follow_up,
+                    existing_work_units=existing,
                     dispatch_callback=on_dispatch,
+                    resolve_callback=on_resolve,
+                    status_callback=on_status,
                     model_override=model_override,
                     conversation_id=task.conversation_id,
                     use_worktree=use_worktree,
@@ -927,77 +1424,53 @@ class SingleAgentService:
                 await self._finalize_task_status(task, [], lead_text)
                 return existing, stage_history, False, lead_text
             if not dispatched_this_turn and not queued_units:
-                # Conversational / planning turn without WorkUnit execution.
+                refreshed = await self._storage.list_work_units(task.id)
                 summary = lead_text.strip() or "Session turn completed."
+                if resolved_this_turn and refreshed:
+                    wt_status = await self._get_worktree_dirty_summary(task.id)
+                    ledger = format_work_unit_ledger(refreshed, worktree_status=wt_status)
+                    summary = f"{summary}\n\n{ledger}"
+                    synth_outcomes = [
+                        PipelineRunResult(
+                            completed=(w.status == "COMPLETED"),
+                            work_unit=w,
+                            escalated_to_tech_lead=(w.status == "ESCALATED"),
+                        )
+                        for w in refreshed
+                    ]
+                    all_ok = all(o.completed for o in synth_outcomes)
+                    await self._finalize_task_status(task, synth_outcomes, summary)
+                    return refreshed, stage_history, all_ok, summary
+                # Conversational / planning turn without WorkUnit execution.
                 await self._finalize_task_status(task, [], summary)
-                return existing, stage_history, True, summary
+                return refreshed, stage_history, True, summary
             queued_units.extend(dispatched_this_turn)
         else:
             stage_history.append("coordinator_turn" if has_coordinator else "tech_lead_turn")
 
-        outcomes: list[PipelineRunResult] = []
-        summaries: list[str] = []
+        outcomes, base_summary_batch = await self._execute_work_unit_batch(
+            task,
+            queued_units,
+            stage_history=stage_history,
+            fast_path_ids=fast_path_ids,
+            model_override=model_override,
+            use_worktree=use_worktree,
+            event_callback=event_callback,
+            interaction_callback=interaction_callback,
+            allow_recovery=True,
+        )
 
-        for wu in queued_units:
-            if wu.id in fast_path_ids and event_callback is not None:
-                event_callback(
-                    "route",
-                    {
-                        "mode": "fast_path",
-                        "domain": wu.domain,
-                        "pipeline_template": wu.pipeline_template,
-                        "skills": wu.skills,
-                    },
-                )
-            outcome = await self._pipeline_engine.execute_work_unit(
-                task,
-                wu,
-                model_override=model_override,
-                use_worktree=use_worktree,
-                event_callback=event_callback,
-                interaction_callback=interaction_callback,
-            )
-            stage_history.extend(f"{wu.domain}:{s}" for s in outcome.stage_history)
-            if outcome.completed:
-                outcomes.append(outcome)
-                summaries.append(f"[{wu.domain}] {wu.summary or 'Completed'}")
-            elif task.status == TaskStatus.PAUSED_BUDGET:
-                outcomes.append(outcome)
-                summaries.append(f"[{wu.domain}] Paused on budget: {outcome.escalation_reason}")
-                break
-            elif outcome.escalated_to_tech_lead:
-                lead_note, recovery_units = await self._run_tech_lead_escalation(
-                    task,
-                    wu,
-                    outcome.escalation_reason,
-                    model_override=model_override,
-                    use_worktree=use_worktree,
-                    interaction_callback=interaction_callback,
-                    event_callback=event_callback,
-                )
-                stage_history.append("tech_lead_escalation")
-                if recovery_units:
-                    rec_outcomes, rec_summary = await self._execute_recovery_units(
-                        task,
-                        recovery_units,
-                        stage_history=stage_history,
-                        model_override=model_override,
-                        use_worktree=use_worktree,
-                        event_callback=event_callback,
-                        interaction_callback=interaction_callback,
-                    )
-                    outcomes.extend(rec_outcomes)
-                    summaries.append(rec_summary or lead_note)
-                else:
-                    outcomes.append(outcome)
-                    summaries.append(f"[{wu.domain}] Escalated: {lead_note or outcome.escalation_reason}")
-            else:
-                outcomes.append(outcome)
-
+        all_work_units = await self._storage.list_work_units(task.id)
         all_completed = bool(outcomes) and all(o.completed for o in outcomes)
-        combined_summary = "\n".join(summaries) if summaries else (lead_text or "Session turn finished.")
+        base_summary = base_summary_batch or (lead_text or "Session turn finished.")
+        if all_work_units and task.status != TaskStatus.PAUSED_BUDGET:
+            wt_status = await self._get_worktree_dirty_summary(task.id)
+            ledger_report = format_work_unit_ledger(all_work_units, worktree_status=wt_status)
+            combined_summary = f"{base_summary}\n\n{ledger_report}"
+        else:
+            combined_summary = base_summary
         await self._finalize_task_status(task, outcomes, combined_summary)
-        return await self._storage.list_work_units(task.id), stage_history, all_completed, combined_summary
+        return all_work_units, stage_history, all_completed, combined_summary
 
     async def _invoke_orchestrator_turn(
         self,
@@ -1010,6 +1483,8 @@ class SingleAgentService:
         work_unit: WorkUnit | None = None,
         dispatch_callback: Any = None,
         escalate_callback: Any = None,
+        resolve_callback: Any = None,
+        status_callback: Any = None,
         model_override: str | None = None,
         thinking_level_override: str | None = None,
         conversation_id: str | None = None,
@@ -1024,7 +1499,7 @@ class SingleAgentService:
         wt_kwargs: dict[str, Any] = {}
         if use_worktree is False:
             wt_kwargs["use_worktree"] = False
-        wt_info = await self._pipeline_engine.worktree.ensure_worktree(task.id, **wt_kwargs)
+        wt_info = await self._worktree.ensure_worktree(task.id, **wt_kwargs)
         if not task.worktree_path:
             task.worktree_path = wt_info.root_path
             task.branch_name = wt_info.branch_name
@@ -1040,22 +1515,43 @@ class SingleAgentService:
             task_id=task.id,
             dispatch_callback=dispatch_callback,
             escalate_callback=escalate_callback,
-        )
-        run_id = new_id("run")
-        turn = await self._harness.run_stage_turn(
-            task=task,
-            work_unit=work_unit,
-            role=role,
-            prompt=prompt,
-            tools=tools,
-            worktree_path=wt_info.root_path,
-            read_only=role_cfg.read_only,
-            model_override=model_override,
-            thinking_level_override=thinking_level_override,
-            conversation_id=conversation_id,
-            interaction_callback=interaction_callback,
+            resolve_callback=resolve_callback,
+            status_callback=status_callback,
             event_callback=event_callback,
         )
+        run_id = new_id("run")
+        run_started_at = utcnow_iso()
+        tracer = get_tracer()
+        with tracer.start_as_current_span("wintermute.stage") as stage_span:
+            stage_span.set_attribute("wintermute.task_id", task.id)
+            if work_unit is not None:
+                stage_span.set_attribute("wintermute.work_unit_id", work_unit.id)
+            stage_span.set_attribute("wintermute.stage", stage_name)
+            stage_span.set_attribute("wintermute.stage.kind", "orchestrator")
+            stage_span.set_attribute("wintermute.role", role.value)
+            stage_span.set_attribute("wintermute.domain", domain)
+            stage_t0 = time.perf_counter()
+            turn = await self._harness.run_stage_turn(
+                task=task,
+                work_unit=work_unit,
+                role=role,
+                prompt=prompt,
+                tools=tools,
+                worktree_path=wt_info.root_path,
+                read_only=role_cfg.read_only,
+                model_override=model_override,
+                thinking_level_override=thinking_level_override,
+                conversation_id=conversation_id,
+                interaction_callback=interaction_callback,
+                event_callback=event_callback,
+            )
+            wintermute_metrics.record_stage(
+                stage=stage_name,
+                kind="orchestrator",
+                domain=domain,
+                outcome="ok",
+                duration_ms=(time.perf_counter() - stage_t0) * 1000.0,
+            )
         if (
             persist_conversation_id
             and turn.conversation_id
@@ -1070,6 +1566,17 @@ class SingleAgentService:
             usage=turn.usage,
             subagent_run_id=run_id,
         )
+        if event_callback is not None:
+            event_callback(
+                "COST_TICK",
+                {
+                    "work_unit_id": work_unit.id if work_unit else None,
+                    "role": role.value,
+                    "model_id": model_profile.model,
+                    "usd_cost": entry.usd_cost,
+                    "total_tokens": turn.usage.total_tokens,
+                },
+            )
         await self._storage.upsert_subagent_run(
             SubagentRun(
                 id=run_id,
@@ -1087,6 +1594,7 @@ class SingleAgentService:
                 thoughts_tokens=turn.usage.thoughts_tokens,
                 total_tokens=turn.usage.total_tokens,
                 usd_cost=entry.usd_cost,
+                started_at=run_started_at,
                 completed_at=utcnow_iso(),
             )
         )
@@ -1099,8 +1607,11 @@ class SingleAgentService:
         *,
         turn_prompt: str | None = None,
         is_follow_up: bool = False,
+        existing_work_units: Sequence[WorkUnit] = (),
         dispatch_callback: Any = None,
         escalate_callback: Any = None,
+        resolve_callback: Any = None,
+        status_callback: Any = None,
         model_override: str | None = None,
         use_worktree: bool | None = None,
         interaction_callback: InteractionCallback | None = None,
@@ -1114,17 +1625,28 @@ class SingleAgentService:
             return verdict.reason
 
         msg = (turn_prompt or task.prompt).strip()
+        wt_status = (
+            await self._get_worktree_dirty_summary(task.id)
+            if existing_work_units
+            else ""
+        )
+        ledger_context = (
+            f"\n\nCurrent Session WorkUnits:\n{format_work_unit_ledger(existing_work_units, worktree_status=wt_status)}"
+            if existing_work_units
+            else ""
+        )
         if is_follow_up:
             prompt = (
-                f"User follow-up in this session:\n{msg}\n\n"
-                f"Respond directly if this is Q&A/clarification, call "
-                f"`dispatch_work_unit(..., fast_path=True)` for a simple single-unit change, "
+                f"User follow-up in this session:\n{msg}{ledger_context}\n\n"
+                f"Respond directly if this is Q&A/clarification or status reporting, call "
+                f"`resolve_work_unit(summary=..., work_unit_id=...)` if confirming an escalated WorkUnit requires no changes, "
+                f"call `dispatch_work_unit(..., fast_path=True)` for a simple single-unit change, "
                 f"or gather key context and call `escalate_to_tech_lead(brief=...)` for complex planning."
             )
         else:
             prompt = (
                 f"Session task ask (detected domains: {', '.join(route.sub_domains)}, "
-                f"suggested pipeline: {route.pipeline_template}, complexity: {route.complexity}):\n{msg}\n\n"
+                f"suggested pipeline: {route.pipeline_template}, complexity: {route.complexity}):\n{msg}{ledger_context}\n\n"
                 f"You are the root Coordinator for this session:\n"
                 f"- If this is a question, status check, or discussion, inspect concisely (or invoke `researcher` "
                 f"for broad reads) and reply directly without dispatching.\n"
@@ -1140,6 +1662,8 @@ class SingleAgentService:
             prompt=prompt,
             dispatch_callback=dispatch_callback,
             escalate_callback=escalate_callback,
+            resolve_callback=resolve_callback,
+            status_callback=status_callback,
             model_override=model_override,
             conversation_id=task.conversation_id,
             persist_conversation_id=True,
@@ -1156,7 +1680,10 @@ class SingleAgentService:
         turn_prompt: str | None = None,
         domain_override: str | None = None,
         is_follow_up: bool = False,
+        existing_work_units: Sequence[WorkUnit] = (),
         dispatch_callback: Any = None,
+        resolve_callback: Any = None,
+        status_callback: Any = None,
         model_override: str | None = None,
         conversation_id: str | None = None,
         use_worktree: bool | None = None,
@@ -1172,18 +1699,29 @@ class SingleAgentService:
 
         msg = (turn_prompt or task.prompt).strip()
         effective_domain = domain_override or route.domain
+        wt_status = (
+            await self._get_worktree_dirty_summary(task.id)
+            if existing_work_units
+            else ""
+        )
+        ledger_context = (
+            f"\n\nCurrent Session WorkUnits:\n{format_work_unit_ledger(existing_work_units, worktree_status=wt_status)}"
+            if existing_work_units
+            else ""
+        )
         if is_follow_up:
             prompt = (
-                f"User follow-up in this session:\n{msg}\n\n"
-                f"Respond directly if this is discussion/clarification, or call "
-                f"`dispatch_work_unit(..., fast_path=True|False)` when ready to execute work."
+                f"User follow-up in this session:\n{msg}{ledger_context}\n\n"
+                f"Respond directly if this is discussion/clarification, call "
+                f"`resolve_work_unit(summary=..., work_unit_id=...)` if confirming an escalated WorkUnit requires no changes, "
+                f"or call `dispatch_work_unit(..., fast_path=True|False)` when ready to execute work."
             )
         else:
             prompt = (
                 f"Escalated planning brief (detected domains: {', '.join(route.sub_domains)}, "
-                f"suggested pipeline: {route.pipeline_template}):\n{msg}\n\n"
+                f"suggested pipeline: {route.pipeline_template}):\n{msg}{ledger_context}\n\n"
                 f"Decompose into scoped `WorkUnit`s via `dispatch_work_unit` "
-                f"(for `packages` edits, each `target` must be a single package under `packages/<pkg>`), "
+                f"(for `packages` edits, each `target` must be a bare package name like `zlib`, NOT `packages/zlib`), "
                 f"or return a clear clarification/plan if user input is needed."
             )
         return await self._invoke_orchestrator_turn(
@@ -1193,6 +1731,8 @@ class SingleAgentService:
             domain=effective_domain,
             prompt=prompt,
             dispatch_callback=dispatch_callback,
+            resolve_callback=resolve_callback,
+            status_callback=status_callback,
             model_override=model_override,
             conversation_id=conversation_id,
             persist_conversation_id=bool(conversation_id),
@@ -1211,28 +1751,39 @@ class SingleAgentService:
         use_worktree: bool | None = None,
         interaction_callback: InteractionCallback | None = None,
         event_callback: EventCallback | None = None,
-    ) -> tuple[str, list[WorkUnit]]:
+    ) -> tuple[str, list[WorkUnit], bool]:
         verdict = await self._cost_controller.check_budget(task)
         if not verdict.allowed:
-            return reason, []
+            return reason, [], False
 
         recovery_units: list[WorkUnit] = []
+        resolved_units: list[WorkUnit] = []
         on_dispatch = self._make_dispatch_collector(
             task,
             recovery_units,
             default_complexity=work_unit.complexity,
             default_skills=work_unit.skills,
         )
+        on_resolve = self._make_resolve_callback(
+            task,
+            default_work_unit=work_unit,
+            restrict_to_default=True,
+            resolved_units=resolved_units,
+            event_callback=event_callback,
+        )
+        on_status = self._make_status_callback(task.id)
         prompt = (
             f"WorkUnit '{work_unit.title}' ({work_unit.domain}, target={work_unit.target or 'none'}) "
             f"escalated from stage '{work_unit.current_stage_name}'.\n"
             f"Reason: {reason}\n\n"
             f"Decide the next step:\n"
-            f"1. If this task can recover by splitting into smaller/scoped WorkUnits "
-            f"(e.g., an `investigation_audit` WorkUnit first, or individual single-package WorkUnits "
-            f"under `packages/<pkg>`), inspect repository state and call `dispatch_work_unit` now — "
+            f"1. If the WorkUnit escalated because **no file changes are required** (e.g., package is already at "
+            f"the latest upstream version and passes `just pkg::verify`), confirm and call "
+            f"`resolve_work_unit(summary=...)` to mark it `COMPLETED`.\n"
+            f"2. If this task can recover by splitting or re-dispatching scoped WorkUnits "
+            f"(for `packages`, use bare package names like `zlib` as `target`), call `dispatch_work_unit` now — "
             f"those WorkUnits will be executed automatically.\n"
-            f"2. If user clarification or manual intervention is genuinely required, do not dispatch "
+            f"3. If user clarification or manual intervention is genuinely required, do not dispatch "
             f"and instead provide a clear diagnosis and concrete recovery plan."
         )
         text = await self._invoke_orchestrator_turn(
@@ -1243,6 +1794,8 @@ class SingleAgentService:
             prompt=prompt,
             work_unit=work_unit,
             dispatch_callback=on_dispatch,
+            resolve_callback=on_resolve,
+            status_callback=on_status,
             model_override=model_override,
             thinking_level_override="high" if model_override is None else None,
             conversation_id=None,
@@ -1251,7 +1804,7 @@ class SingleAgentService:
             interaction_callback=interaction_callback,
             event_callback=event_callback,
         )
-        return text, recovery_units
+        return text, recovery_units, bool(resolved_units)
 
     async def _finalize_task_status(
         self,
@@ -1259,12 +1812,40 @@ class SingleAgentService:
         outcomes: Sequence[PipelineRunResult],
         summary: str,
     ) -> None:
-        if task.status == TaskStatus.PAUSED_BUDGET:
-            task.error_message = summary
+        if task.status in {
+            TaskStatus.PAUSED_BUDGET,
+            TaskStatus.PAUSED,
+            TaskStatus.CANCELLED,
+        }:
+            if task.status == TaskStatus.PAUSED_BUDGET:
+                task.error_message = summary
         elif not outcomes or all(o.completed for o in outcomes):
-            task.status = TaskStatus.COMPLETED
-            task.review_summary = summary[:1000]
-            task.error_message = None
+            is_worktree_session = bool(
+                task.worktree_path
+                and Path(task.worktree_path).resolve()
+                != self._config.workspace.workspace_root.resolve()
+            )
+            has_committed_or_dirty = False
+            if outcomes and is_worktree_session and task.review_gate:
+                has_committed_or_dirty = any(
+                    bool(o.work_unit.commit_sha) for o in outcomes
+                )
+                if not has_committed_or_dirty:
+                    try:
+                        diffs = await self._worktree.get_structured_diff(task.id)
+                        has_committed_or_dirty = any(
+                            bool(d.get("has_changes")) for d in diffs
+                        )
+                    except Exception:
+                        has_committed_or_dirty = False
+            if task.review_gate and is_worktree_session and has_committed_or_dirty:
+                task.status = TaskStatus.READY_FOR_REVIEW
+                task.review_summary = summary[:2000]
+                task.error_message = None
+            else:
+                task.status = TaskStatus.COMPLETED
+                task.review_summary = summary[:1000]
+                task.error_message = None
         else:
             task.status = TaskStatus.FAILED
             task.error_message = summary[:1000]
@@ -1280,6 +1861,109 @@ class SingleAgentService:
                 metadata={"status": task.status.value},
             )
         )
+
+    async def approve_and_land(
+        self,
+        task_id: str,
+        *,
+        strategy: str = "ff",
+        cleanup_worktree: bool = True,
+    ) -> dict[str, Any]:
+        """Merge a READY_FOR_REVIEW session's worktree branches locally and finalize COMPLETED."""
+        task = await self.resolve_session(task_id)
+        if task.status.is_terminal and task.status != TaskStatus.COMPLETED:
+            raise ValueError(
+                f"Cannot approve session '{task.id}' in terminal status {task.status.value}."
+            )
+        merge_results: list[dict[str, Any]] = []
+        if (
+            task.worktree_path
+            and Path(task.worktree_path).resolve()
+            != self._config.workspace.workspace_root.resolve()
+        ):
+            merge_results = await self._worktree.merge_worktree(task.id, strategy=strategy)
+            failures = [
+                r for r in merge_results if not r.get("merged") and not r.get("skipped")
+            ]
+            if failures:
+                detail = "; ".join(f"{r['repo']}: {r['message']}" for r in failures)
+                await self._storage.append_event(
+                    TaskEvent(
+                        id=new_id("evt"),
+                        task_id=task.id,
+                        source="single_agent_service",
+                        event_type="TASK_MERGE_FAILED",
+                        content=detail,
+                        metadata={"strategy": strategy, "results": merge_results},
+                    )
+                )
+                raise RuntimeError(f"Merge failed ({strategy}): {detail}")
+            if cleanup_worktree:
+                await self._worktree.cleanup_worktree(task.id, delete_branch=True)
+                task.worktree_path = None
+
+        task.status = TaskStatus.COMPLETED
+        task.error_message = None
+        task.updated_at = utcnow_iso()
+        await self._storage.upsert_task(task)
+        await self._storage.append_event(
+            TaskEvent(
+                id=new_id("evt"),
+                task_id=task.id,
+                source="single_agent_service",
+                event_type="TASK_APPROVED",
+                content=f"Approved & landed changes ({strategy}).",
+                metadata={
+                    "strategy": strategy,
+                    "cleanup_worktree": cleanup_worktree,
+                    "merge_results": merge_results,
+                },
+            )
+        )
+        return {"task": task, "merge_results": merge_results}
+
+    async def request_changes(self, task_id: str, feedback: str) -> Task:
+        """Record review feedback on a session so it continues iterating in its worktree."""
+        clean_feedback = feedback.strip()
+        if not clean_feedback:
+            raise ValueError("Review feedback cannot be empty.")
+        task = await self.resolve_session(task_id)
+        await self._storage.append_event(
+            TaskEvent(
+                id=new_id("evt"),
+                task_id=task.id,
+                source="single_agent_service",
+                event_type="REVIEW_CHANGES_REQUESTED",
+                content=clean_feedback[:500],
+                metadata={"feedback": clean_feedback},
+            )
+        )
+        task.updated_at = utcnow_iso()
+        await self._storage.upsert_task(task)
+        return task
+
+    async def get_work_unit_logs(self, work_unit_id: str) -> str:
+        """Fetch compacted build logs (pkg::logs) or recent gate failure events for a WorkUnit."""
+        wu = await self._storage.get_work_unit(work_unit_id)
+        if wu is None:
+            raise KeyError(f"WorkUnit '{work_unit_id}' not found")
+        if wu.domain == "packages" and wu.target:
+            _, raw = await self._just_tools.run_validator(
+                "pkg::logs",
+                task_id=wu.task_id,
+                domain=wu.domain,
+                target=wu.target,
+            )
+            cleaned = raw.strip()
+            if cleaned and "not found in justfiles" not in cleaned:
+                return compact_command_output(cleaned, max_chars=16_000)
+        events = await self._storage.list_events(wu.task_id, limit=200)
+        matching = [
+            f"[{e.timestamp}] {e.event_type}: {e.content}"
+            for e in events
+            if e.metadata.get("work_unit_id") == wu.id
+        ]
+        return "\n".join(matching[-25:]) if matching else (wu.summary or "No logs recorded.")
 
     async def _unblock_budget_paused_work_units(self, task_id: str) -> None:
         work_units = await self._storage.list_work_units(task_id)
@@ -1374,12 +2058,14 @@ class SingleAgentService:
         if lowered in {"latest", "last"}:
             return tasks[0]
 
-        index_token = cleaned[1:] if cleaned.startswith("#") else cleaned
+        is_explicit_index = cleaned.startswith("#")
+        index_token = cleaned[1:] if is_explicit_index else cleaned
         if index_token.isdigit():
             idx = int(index_token)
             if 1 <= idx <= len(tasks):
                 return tasks[idx - 1]
-            raise KeyError(f"Session index #{idx} out of range (1..{len(tasks)}).")
+            if is_explicit_index:
+                raise KeyError(f"Session index #{idx} out of range (1..{len(tasks)}).")
 
         exact = await self._storage.get_task(cleaned)
         if exact is not None:
@@ -1388,7 +2074,9 @@ class SingleAgentService:
         matches = [
             t
             for t in tasks
-            if t.id.startswith(cleaned) or t.id.removeprefix("task_").startswith(cleaned)
+            if t.id.startswith(cleaned)
+            or t.id.removeprefix("session_").startswith(cleaned)
+            or t.id.removeprefix("task_").startswith(cleaned)
         ]
         if len(matches) == 1:
             return matches[0]
@@ -1451,9 +2139,22 @@ class SingleAgentService:
                     cand.unlink(missing_ok=True)
         if cleanup_worktree and task.worktree_path:
             try:
-                await self._pipeline_engine.worktree.cleanup_worktree(task.id)
+                await self._worktree.cleanup_worktree(task.id)
             except Exception:
                 pass
         await self._storage.delete_task(task.id)
         return task
+
+    async def reset_current_month_budget(
+        self,
+        *,
+        month_prefix: str | None = None,
+        task_id: str | None = None,
+    ) -> tuple[dict[str, Any], Task | None]:
+        """Forget all current-month expenses and extra budgets, returning summary and refreshed task."""
+        summary = await self._cost_controller.reset_current_month_budget(month_prefix)
+        refreshed_task: Task | None = None
+        if task_id:
+            refreshed_task = await self._storage.get_task(task_id)
+        return summary, refreshed_task
 

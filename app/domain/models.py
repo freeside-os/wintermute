@@ -133,6 +133,7 @@ class Task:
     touched_repos: list[str] = field(default_factory=list)
     max_usd: float | None = None
     extra_usd_granted: float = 0.0
+    review_gate: bool = False
     pending_question: str | None = None
     review_summary: str | None = None
     error_message: str | None = None
@@ -209,7 +210,6 @@ class WorktreeInfo:
     root_path: str
     build_root: str
     branch_name: str
-    is_btrfs_cow: bool = False
     materialized_sub_repos: set[str] = field(default_factory=set)
     symlinked_sub_repos: set[str] = field(default_factory=set)
 

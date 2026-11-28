@@ -1,0 +1,125 @@
+{% extends "base.html" %}
+{% import "partials/_ui.html" as ui %}
+{% block title %}Memory — Wintermute{% endblock %}
+{% block content %}
+<div class="wm-page">
+  <div class="wm-page-head">
+    <div>
+      <h1>Memory</h1>
+      <p>Verified fixes and learnings, searched with hybrid FTS5 + sqlite-vec ranking</p>
+    </div>
+    <div class="wm-page-actions">
+      <button type="button" class="wm-btn-ghost wm-btn-sm" command="show-modal" commandfor="consolidate-dialog">{{ ui.icon("refresh", 13) }} Consolidate…</button>
+      <button type="button" class="wm-btn-sm" command="show-modal" commandfor="add-entry-dialog">{{ ui.icon("plus", 13) }} Add entry</button>
+    </div>
+  </div>
+
+  <search>
+    <form class="wm-toolbar" method="GET" action="/admin/memory">
+      <div class="wm-searchbar">
+        {{ ui.icon("search", 14) }}
+        <label for="mem-q" class="visually-hidden">Search memory</label>
+        <input id="mem-q" name="q" type="search" value="{{ q }}" placeholder="Search memory, e.g. “musl static link”" autofocus>
+      </div>
+      <label for="mem-domain" class="visually-hidden">Domain</label>
+      <select id="mem-domain" name="domain" class="wm-select-chip" onchange="this.form.requestSubmit()">
+        <option value="">Any domain</option>
+        {% for d in domains %}<option value="{{ d }}" {% if domain == d %}selected{% endif %}>{{ d }}</option>{% endfor %}
+      </select>
+      <label for="mem-target" class="visually-hidden">Target</label>
+      <input id="mem-target" name="target" type="text" value="{{ target }}" placeholder="Target" style="inline-size: 120px; block-size: 2rem;">
+      <label for="mem-outcome" class="visually-hidden">Outcome</label>
+      <select id="mem-outcome" name="outcome" class="wm-select-chip" onchange="this.form.requestSubmit()">
+        <option value="">Any outcome</option>
+        <option value="success" {% if outcome == "success" %}selected{% endif %}>success</option>
+        <option value="failure" {% if outcome == "failure" %}selected{% endif %}>failure</option>
+      </select>
+      <button type="submit" class="wm-btn-ghost wm-btn-sm">Search</button>
+      {% if q or domain or target or outcome %}<a class="wm-small" href="/admin/memory">Clear</a>{% endif %}
+    </form>
+  </search>
+
+  <section class="wm-card wm-card-flush">
+    <div class="wm-card-head" style="padding-block-end: 0.6rem;">
+      <h2>{% if q %}Results for “{{ q }}”{% else %}Recent entries{% endif %} <span class="wm-count">{{ entries | length }}</span></h2>
+    </div>
+    {% if not entries %}
+    <div class="wm-empty" style="border-block-start: 1px solid var(--wm-border);">{{ ui.icon("memory", 22) }}<span>No knowledge entries found.</span></div>
+    {% else %}
+    <div style="border-block-start: 1px solid var(--wm-border);">
+      {% for e in entries %}
+      <details class="wm-entry">
+        <summary>
+          <span class="wm-dot {{ 'wm-tone-ok' if e.outcome == 'success' else 'wm-tone-err' }}" title="{{ e.outcome }}"></span>
+          <span class="wm-entry-issue">{{ e.issue | compact(160) }}</span>
+          <span class="wm-chip wm-mono">{{ e.domain }}/{{ e.target }}</span>
+          <span class="wm-faint wm-small wm-nowrap">{{ e.capture_type }}{% if e.created_at %} · {{ ui.ago(e.created_at) }}{% endif %}</span>
+        </summary>
+        <div class="wm-entry-body">
+          <div><p class="wm-section-label">Issue</p><div class="wm-md">{{ e.issue | md }}</div></div>
+          <div><p class="wm-section-label">Resolution</p><div class="wm-md">{{ e.resolution | md }}</div></div>
+          <div class="wm-row-between">
+            {{ ui.id_chip(e.id) }}
+            <form method="POST" action="/api/admin/memory/{{ e.id }}/delete" hx-post="/api/admin/memory/{{ e.id }}/delete"
+                  hx-confirm="Delete this knowledge entry?">
+              <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+              <button type="submit" class="wm-btn-danger wm-btn-sm">{{ ui.icon("trash", 12) }} Delete</button>
+            </form>
+          </div>
+        </div>
+      </details>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </section>
+</div>
+
+<dialog id="add-entry-dialog" aria-labelledby="add-entry-title">
+  <article>
+    <header>
+      <h2 id="add-entry-title">Add knowledge entry</h2>
+      <button type="button" class="wm-btn-ghost wm-btn-icon wm-btn-sm" command="close" commandfor="add-entry-dialog" aria-label="Close">{{ ui.icon("x", 14) }}</button>
+    </header>
+    <form method="POST" action="/api/admin/memory" hx-post="/api/admin/memory">
+      <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+      <div class="wm-form-grid">
+        <div><label for="add-domain">Domain</label><input id="add-domain" name="domain" type="text" value="{{ domain or 'packages' }}" required></div>
+        <div><label for="add-target">Target</label><input id="add-target" name="target" type="text" value="{{ target or 'general' }}" required></div>
+        <div>
+          <label for="add-outcome">Outcome</label>
+          <select id="add-outcome" name="outcome"><option value="success">success</option><option value="failure">failure</option></select>
+        </div>
+      </div>
+      <label for="add-issue">Issue / symptom</label>
+      <textarea id="add-issue" name="issue" rows="2" required placeholder="Describe the issue or error…"></textarea>
+      <label for="add-res" style="margin-block-start: 0.6rem;">Resolution</label>
+      <textarea id="add-res" name="resolution" rows="3" required placeholder="Describe the verified fix…"></textarea>
+      <footer>
+        <button type="button" class="wm-btn-ghost" command="close" commandfor="add-entry-dialog">Cancel</button>
+        <button type="submit">Save entry</button>
+      </footer>
+    </form>
+  </article>
+</dialog>
+
+<dialog id="consolidate-dialog" aria-labelledby="consolidate-title">
+  <article>
+    <header>
+      <h2 id="consolidate-title">Consolidate memory</h2>
+      <button type="button" class="wm-btn-ghost wm-btn-icon wm-btn-sm" command="close" commandfor="consolidate-dialog" aria-label="Close">{{ ui.icon("x", 14) }}</button>
+    </header>
+    <p class="wm-small wm-muted">Merges the entries for one domain/target into a single consolidated note.</p>
+    <form method="POST" action="/api/admin/memory/consolidate" hx-post="/api/admin/memory/consolidate">
+      <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+      <div class="wm-form-grid">
+        <div><label for="cons-domain">Domain</label><input id="cons-domain" name="domain" type="text" value="{{ domain or 'packages' }}"></div>
+        <div><label for="cons-target">Target</label><input id="cons-target" name="target" type="text" value="{{ target or 'general' }}"></div>
+      </div>
+      <footer>
+        <button type="button" class="wm-btn-ghost" command="close" commandfor="consolidate-dialog">Cancel</button>
+        <button type="submit">Consolidate</button>
+      </footer>
+    </form>
+  </article>
+</dialog>
+{% endblock %}

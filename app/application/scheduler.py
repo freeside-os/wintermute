@@ -1,0 +1,829 @@
+"""Async session coordinator & bounded concurrency scheduler for Wintermute M2/M3."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from app.application.cost_service import CostController
+from app.application.event_bus import EventBus
+from app.application.ports import (
+    AgentHarnessPort,
+    EventCallback,
+    InteractionCallback,
+    JustToolProviderPort,
+    StoragePort,
+    WorktreePort,
+)
+from app.application.single_agent_service import SingleAgentService
+from app.bootstrap.config import WintermuteConfig
+from app.domain.models import (
+    Task,
+    TaskEvent,
+    TaskMessage,
+    TaskStatus,
+    new_conversation_id,
+    new_id,
+    utcnow_iso,
+)
+
+# Events already persisted via storage.append_event (which triggers on_event_persisted -> EventBus).
+_PERSISTED_EVENT_TYPES = frozenset(
+    {
+        "STAGE_STARTED",
+        "STAGE_STOP_GATE_REJECTED",
+        "STAGE_SKIPPED",
+        "GATE_PASSED",
+        "GATE_FAILED",
+        "WORK_UNIT_COMMITTED",
+        "WORK_UNIT_ESCALATED",
+        "WORK_UNIT_FAILED",
+        "WORK_UNIT_RESOLVED",
+        "TASK_WAITING_FOR_INPUT",
+        "TASK_FAILED",
+        "TASK_COMPLETED",
+        "TASK_READY_FOR_REVIEW",
+        "TASK_PAUSED",
+        "TASK_PAUSED_BUDGET",
+        "TASK_CANCELLED",
+        "TASK_APPROVED",
+        "TASK_QUEUED",
+        "BUDGET_GRANTED",
+        "NETWORK_EGRESS",
+        "STARTUP_RECONCILED",
+        "REVIEW_CHANGES_REQUESTED",
+    }
+)
+
+
+@dataclass(slots=True)
+class ScheduledJob:
+    """Queued execution unit for a session turn or WorkUnit resume/retry."""
+
+    task_id: str
+    prompt: str
+    kind: str = "prompt"  # "prompt" | "work_unit"
+    domain: str | None = None
+    target: str | None = None
+    pipeline_template: str | None = None
+    complexity: str | None = None
+    skills: tuple[str, ...] = ()
+    fast_path: bool = False
+    mode: str | None = None
+    review_gate: bool | None = None
+    model_override: str | None = None
+    use_worktree: bool | None = None
+    work_unit_id: str | None = None
+    from_start: bool = False
+
+
+@dataclass(slots=True)
+class PendingInteraction:
+    """In-flight @hooks.on_interaction wait awaiting operator response."""
+
+    task_id: str
+    questions: list[dict[str, Any]]
+    future: asyncio.Future[list[str]]
+    created_at: str = field(default_factory=utcnow_iso)
+
+
+@dataclass(slots=True)
+class SessionScheduler:
+    """Bounded async session queue, HITL coordinator, and lifecycle controller."""
+
+    config: WintermuteConfig
+    storage: StoragePort
+    single_agent_service: SingleAgentService
+    cost_controller: CostController
+    harness: AgentHarnessPort
+    worktree: WorktreePort
+    just_tools: JustToolProviderPort
+    event_bus: EventBus
+
+    _queue: asyncio.Queue[ScheduledJob] = field(
+        default_factory=asyncio.Queue, init=False, repr=False
+    )
+    _queued_ids: list[str] = field(default_factory=list, init=False, repr=False)
+    _queued_jobs: dict[str, ScheduledJob] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _running_tasks: dict[str, asyncio.Task[Any]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _pending_interactions: dict[str, PendingInteraction] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _task_options: dict[str, dict[str, Any]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _pause_requested: set[str] = field(default_factory=set, init=False, repr=False)
+    _cancel_requested: set[str] = field(default_factory=set, init=False, repr=False)
+    _workers: list[asyncio.Task[Any]] = field(
+        default_factory=list, init=False, repr=False
+    )
+    _heartbeat_task: asyncio.Task[Any] | None = field(
+        default=None, init=False, repr=False
+    )
+    _started: bool = field(default=False, init=False, repr=False)
+    _stopping: bool = field(default=False, init=False, repr=False)
+    _started_at: str = field(default_factory=utcnow_iso, init=False, repr=False)
+    _server_host: str = field(default="127.0.0.1", init=False, repr=False)
+    _server_port: int = field(default=8420, init=False, repr=False)
+
+    def set_server_endpoint(self, host: str, port: int) -> None:
+        self._server_host = host
+        self._server_port = port
+
+    @property
+    def max_concurrent_tasks(self) -> int:
+        return max(1, int(self.config.concurrency.max_concurrent_tasks))
+
+    @property
+    def is_running(self) -> bool:
+        return self._started and not self._stopping
+
+    async def start(self, *, enqueue_existing_queued: bool = True) -> None:
+        if self._started:
+            return
+        self._stopping = False
+        self._started = True
+        self._started_at = utcnow_iso()
+
+        await self.reconcile_on_startup(enqueue_queued=enqueue_existing_queued)
+
+        for idx in range(self.max_concurrent_tasks):
+            worker = asyncio.create_task(
+                self._worker_loop(idx),
+                name=f"wintermute-scheduler-worker-{idx}",
+            )
+            self._workers.append(worker)
+
+        await self._write_server_lease()
+        self._heartbeat_task = asyncio.create_task(
+            self._lease_heartbeat_loop(),
+            name="wintermute-lease-heartbeat",
+        )
+
+    async def reconcile_on_startup(
+        self, *, enqueue_queued: bool = True
+    ) -> tuple[list[Task], int]:
+        stale_tasks, interrupted_runs = await self.storage.reconcile_orphaned_state()
+        if enqueue_queued:
+            queued_tasks = await self.storage.list_tasks(status=TaskStatus.QUEUED)
+            for t in reversed(queued_tasks):
+                if t.id not in self._queued_jobs and t.id not in self._running_tasks:
+                    await self._enqueue_job(
+                        ScheduledJob(
+                            task_id=t.id,
+                            prompt=t.prompt,
+                            domain=t.domain,
+                            target=t.target,
+                            pipeline_template=t.pipeline_template,
+                            mode=t.mode,
+                            review_gate=t.review_gate,
+                        )
+                    )
+        return stale_tasks, interrupted_runs
+
+    async def shutdown(self, *, timeout: float = 10.0) -> None:
+        if not self._started:
+            return
+        self._stopping = True
+
+        # Reject pending interaction futures cleanly
+        for task_id, pending in list(self._pending_interactions.items()):
+            self._pause_requested.add(task_id)
+            if not pending.future.done():
+                pending.future.cancel()
+
+        # Cancel active execution tasks
+        active = list(self._running_tasks.values())
+        for t in active:
+            if not t.done():
+                t.cancel()
+        if active:
+            await asyncio.wait(active, timeout=timeout)
+
+        # Cancel workers and heartbeat
+        if self._heartbeat_task is not None and not self._heartbeat_task.done():
+            self._heartbeat_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._heartbeat_task
+        self._heartbeat_task = None
+
+        for w in self._workers:
+            if not w.done():
+                w.cancel()
+        if self._workers:
+            await asyncio.wait(self._workers, timeout=2.0)
+        self._workers.clear()
+
+        with contextlib.suppress(Exception):
+            await self.storage.set_setting("active_server_lease", "")
+        with contextlib.suppress(Exception):
+            await self.storage.checkpoint_wal()
+        self._started = False
+
+    async def _write_server_lease(self) -> None:
+        payload = {
+            "pid": os.getpid(),
+            "host": self._server_host,
+            "port": self._server_port,
+            "started_at": self._started_at,
+            "heartbeat_at": utcnow_iso(),
+            "running_task_ids": sorted(self._running_tasks),
+            "queued_task_ids": list(self._queued_ids),
+        }
+        await self.storage.set_setting("active_server_lease", json.dumps(payload))
+
+    async def _lease_heartbeat_loop(self) -> None:
+        while not self._stopping:
+            try:
+                await asyncio.sleep(5.0)
+                if not self._stopping:
+                    await self._write_server_lease()
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                continue
+
+    def _emit_scheduler_update(self, task_id: str = "*") -> None:
+        self.event_bus.publish(
+            task_id,
+            "SCHEDULER_UPDATE",
+            self.get_status(),
+        )
+
+    def _make_event_callback(self, task_id: str) -> EventCallback:
+        def _cb(event_type: str, payload: dict[str, Any]) -> None:
+            if event_type not in _PERSISTED_EVENT_TYPES:
+                self.event_bus.publish(task_id, event_type, payload)
+
+        return _cb
+
+    def _make_interaction_callback(self, task_id: str) -> InteractionCallback:
+        async def _interact(questions: list[dict[str, Any]]) -> list[str]:
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[list[str]] = loop.create_future()
+            self._pending_interactions[task_id] = PendingInteraction(
+                task_id=task_id,
+                questions=questions,
+                future=fut,
+            )
+            self._emit_scheduler_update(task_id)
+            try:
+                return await fut
+            finally:
+                self._pending_interactions.pop(task_id, None)
+                self._emit_scheduler_update(task_id)
+
+        return _interact
+
+    async def _enqueue_job(self, job: ScheduledJob) -> None:
+        if job.task_id in self._queued_jobs:
+            return
+        self._queued_ids.append(job.task_id)
+        self._queued_jobs[job.task_id] = job
+        await self._queue.put(job)
+        self._emit_scheduler_update(job.task_id)
+
+    async def create_and_enqueue_session(
+        self,
+        prompt: str,
+        *,
+        title: str | None = None,
+        domain: str | None = None,
+        target: str | None = None,
+        pipeline_template: str | None = None,
+        complexity: str | None = None,
+        skills: Sequence[str] = (),
+        fast_path: bool = False,
+        mode: str = "multi",
+        use_worktree: bool = True,
+        review_gate: bool | None = None,
+        model_override: str | None = None,
+        max_usd: float | None = None,
+    ) -> Task:
+        clean_prompt = prompt.strip()
+        if not clean_prompt:
+            raise ValueError("Prompt cannot be empty.")
+        route = self.single_agent_service.classify_request(
+            clean_prompt,
+            domain=domain,
+            target=target,
+            pipeline_template=pipeline_template,
+            complexity=complexity,
+            skills=skills,
+            fast_path=fast_path,
+        )
+        resolved_mode = mode if mode in {"single", "multi"} else ("single" if route.is_fast_path else "multi")
+        effective_review_gate = (
+            bool(review_gate)
+            if review_gate is not None
+            else (self.config.pipeline.review_gate if use_worktree else False)
+        )
+        task = Task(
+            id=new_id("session"),
+            title=(title or clean_prompt.splitlines()[0])[:120] or "Wintermute Session",
+            prompt=clean_prompt,
+            status=TaskStatus.QUEUED,
+            mode=resolved_mode,
+            domain=route.domain,
+            target=route.target,
+            pipeline_template=route.pipeline_template,
+            conversation_id=new_conversation_id(),
+            max_usd=max_usd,
+            review_gate=effective_review_gate,
+            touched_repos=(
+                [route.domain] if route.domain in self.config.workspace.sub_repos else []
+            ),
+        )
+        await self.storage.upsert_task(task)
+        await self.storage.append_event(
+            TaskEvent(
+                id=new_id("evt"),
+                task_id=task.id,
+                source="scheduler",
+                event_type="TASK_QUEUED",
+                content=f"Queued session ({resolved_mode}, domain={route.domain}, pipeline={route.pipeline_template}).",
+                metadata={"mode": resolved_mode, "domain": route.domain},
+            )
+        )
+        opts = {
+            "complexity": complexity,
+            "skills": tuple(skills),
+            "fast_path": bool(fast_path or route.is_fast_path),
+            "use_worktree": use_worktree,
+            "model_override": model_override,
+        }
+        self._task_options[task.id] = opts
+        await self._enqueue_job(
+            ScheduledJob(
+                task_id=task.id,
+                prompt=clean_prompt,
+                domain=route.domain,
+                target=route.target,
+                pipeline_template=route.pipeline_template,
+                complexity=complexity,
+                skills=tuple(skills),
+                fast_path=bool(fast_path or route.is_fast_path),
+                mode=resolved_mode,
+                review_gate=effective_review_gate,
+                model_override=model_override,
+                use_worktree=use_worktree,
+            )
+        )
+        return task
+
+    async def send_message(
+        self,
+        task_id: str,
+        prompt: str,
+        *,
+        fast_path: bool | None = None,
+        model_override: str | None = None,
+    ) -> Task:
+        clean = prompt.strip()
+        if not clean:
+            raise ValueError("Message cannot be empty.")
+        task = await self.single_agent_service.resolve_session(task_id)
+        if task.status == TaskStatus.WAITING_FOR_INPUT:
+            return await self.answer_interaction(task.id, [clean])
+        if task.id in self._running_tasks or task.id in self._queued_jobs:
+            raise RuntimeError(
+                f"Session '{task.id}' is currently {task.status.value}; pause or wait before sending another turn."
+            )
+        if task.status == TaskStatus.CANCELLED:
+            raise RuntimeError(f"Session '{task.id}' is CANCELLED; resume it before sending messages.")
+
+        self._pause_requested.discard(task.id)
+        self._cancel_requested.discard(task.id)
+        if hasattr(self.harness, "uncancel_task"):
+            self.harness.uncancel_task(task.id)
+
+        if task.status == TaskStatus.READY_FOR_REVIEW:
+            await self.single_agent_service.request_changes(task.id, clean)
+
+        task.status = TaskStatus.QUEUED
+        task.error_message = None
+        task.updated_at = utcnow_iso()
+        await self.storage.upsert_task(task)
+        await self.storage.append_event(
+            TaskEvent(
+                id=new_id("evt"),
+                task_id=task.id,
+                source="scheduler",
+                event_type="TASK_QUEUED",
+                content=f"Queued follow-up turn: {clean[:120]}",
+                metadata={"follow_up": True},
+            )
+        )
+
+        saved_opts = self._task_options.get(task.id, {})
+        use_wt = saved_opts.get("use_worktree")
+        if use_wt is None and task.worktree_path:
+            use_wt = (
+                os.path.abspath(task.worktree_path)
+                != os.path.abspath(self.config.workspace.workspace_root)
+            )
+        await self._enqueue_job(
+            ScheduledJob(
+                task_id=task.id,
+                prompt=clean,
+                domain=task.domain,
+                target=task.target,
+                pipeline_template=task.pipeline_template,
+                complexity=saved_opts.get("complexity"),
+                skills=tuple(saved_opts.get("skills", ())),
+                fast_path=bool(fast_path) if fast_path is not None else bool(saved_opts.get("fast_path", False)),
+                mode=task.mode,
+                review_gate=task.review_gate,
+                model_override=model_override or saved_opts.get("model_override"),
+                use_worktree=use_wt,
+            )
+        )
+        return task
+
+    async def answer_interaction(self, task_id: str, answers: list[str]) -> Task:
+        task = await self.single_agent_service.resolve_session(task_id)
+        cleaned_answers = [str(a).strip() for a in answers if str(a).strip()]
+        if not cleaned_answers:
+            raise ValueError("Answer cannot be empty.")
+        answer_text = "; ".join(cleaned_answers)
+
+        pending = self._pending_interactions.get(task.id)
+        if pending is not None and not pending.future.done():
+            await self.storage.append_task_message(
+                TaskMessage(
+                    id=new_id("msg"),
+                    task_id=task.id,
+                    sender="user",
+                    content=f"[Answer] {answer_text}",
+                )
+            )
+            await self.storage.append_event(
+                TaskEvent(
+                    id=new_id("evt"),
+                    task_id=task.id,
+                    source="scheduler",
+                    event_type="TASK_INPUT_RECEIVED",
+                    content=answer_text[:400],
+                    metadata={"answers": cleaned_answers},
+                )
+            )
+            pending.future.set_result(cleaned_answers)
+            return task
+
+        if task.status != TaskStatus.WAITING_FOR_INPUT:
+            raise RuntimeError(f"Session '{task.id}' is not waiting for input (status={task.status.value}).")
+
+        # Post-restart recovery path: persist answer and enqueue continuation turn
+        question_ctx = task.pending_question or "Pending question"
+        task.pending_question = None
+        task.status = TaskStatus.QUEUED
+        task.updated_at = utcnow_iso()
+        await self.storage.upsert_task(task)
+        await self.storage.append_event(
+            TaskEvent(
+                id=new_id("evt"),
+                task_id=task.id,
+                source="scheduler",
+                event_type="TASK_INPUT_RECEIVED",
+                content=answer_text[:400],
+                metadata={"answers": cleaned_answers, "resumed_after_restart": True},
+            )
+        )
+        followup_prompt = f"User answered your question ('{question_ctx}'): {answer_text}"
+        saved_opts = self._task_options.get(task.id, {})
+        await self._enqueue_job(
+            ScheduledJob(
+                task_id=task.id,
+                prompt=followup_prompt,
+                domain=task.domain,
+                target=task.target,
+                pipeline_template=task.pipeline_template,
+                fast_path=bool(saved_opts.get("fast_path", False)),
+                mode=task.mode,
+                review_gate=task.review_gate,
+                model_override=saved_opts.get("model_override"),
+                use_worktree=saved_opts.get("use_worktree"),
+            )
+        )
+        return task
+
+    async def pause_session(self, task_id: str) -> Task:
+        task = await self.single_agent_service.resolve_session(task_id)
+        if task.status.is_terminal:
+            raise RuntimeError(f"Cannot pause terminal session '{task.id}' ({task.status.value}).")
+
+        self._pause_requested.add(task.id)
+        if task.id in self._queued_jobs:
+            self._queued_jobs.pop(task.id, None)
+            if task.id in self._queued_ids:
+                self._queued_ids.remove(task.id)
+
+        pending = self._pending_interactions.get(task.id)
+        if pending is not None and not pending.future.done():
+            pending.future.cancel()
+
+        running = self._running_tasks.get(task.id)
+        if running is not None and not running.done():
+            running.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait_for(asyncio.shield(running), timeout=3.0)
+
+        task = await self.storage.get_task(task.id) or task
+        task.status = TaskStatus.PAUSED
+        task.pending_question = None
+        task.updated_at = utcnow_iso()
+        await self.storage.upsert_task(task)
+        await self.storage.append_event(
+            TaskEvent(
+                id=new_id("evt"),
+                task_id=task.id,
+                source="scheduler",
+                event_type="TASK_PAUSED",
+                content="Session paused by operator.",
+                metadata={},
+            )
+        )
+        self._emit_scheduler_update(task.id)
+        return task
+
+    async def resume_session(
+        self, task_id: str, *, prompt: str | None = None
+    ) -> Task:
+        task = await self.single_agent_service.resolve_session(task_id)
+        if task.id in self._running_tasks or task.id in self._queued_jobs:
+            return task
+        self._pause_requested.discard(task.id)
+        self._cancel_requested.discard(task.id)
+        if hasattr(self.harness, "uncancel_task"):
+            self.harness.uncancel_task(task.id)
+
+        if task.status == TaskStatus.PAUSED_BUDGET:
+            verdict = await self.cost_controller.check_budget(task)
+            if not verdict.allowed:
+                raise RuntimeError(verdict.reason)
+            await self.single_agent_service._unblock_budget_paused_work_units(task.id)
+
+        task.status = TaskStatus.QUEUED
+        task.error_message = None
+        task.updated_at = utcnow_iso()
+        await self.storage.upsert_task(task)
+        await self.storage.append_event(
+            TaskEvent(
+                id=new_id("evt"),
+                task_id=task.id,
+                source="scheduler",
+                event_type="TASK_QUEUED",
+                content="Session resumed and queued for execution.",
+                metadata={},
+            )
+        )
+        saved_opts = self._task_options.get(task.id, {})
+        use_wt = saved_opts.get("use_worktree")
+        if use_wt is None and task.worktree_path:
+            use_wt = (
+                os.path.abspath(task.worktree_path)
+                != os.path.abspath(self.config.workspace.workspace_root)
+            )
+        await self._enqueue_job(
+            ScheduledJob(
+                task_id=task.id,
+                prompt=(prompt.strip() if prompt and prompt.strip() else task.prompt),
+                domain=task.domain,
+                target=task.target,
+                pipeline_template=task.pipeline_template,
+                fast_path=bool(saved_opts.get("fast_path", False)),
+                mode=task.mode,
+                review_gate=task.review_gate,
+                model_override=saved_opts.get("model_override"),
+                use_worktree=use_wt,
+            )
+        )
+        return task
+
+    async def cancel_session(self, task_id: str) -> Task:
+        task = await self.single_agent_service.resolve_session(task_id)
+        self._cancel_requested.add(task.id)
+        self._pause_requested.discard(task.id)
+
+        if task.id in self._queued_jobs:
+            self._queued_jobs.pop(task.id, None)
+            if task.id in self._queued_ids:
+                self._queued_ids.remove(task.id)
+
+        pending = self._pending_interactions.get(task.id)
+        if pending is not None and not pending.future.done():
+            pending.future.cancel()
+
+        await self.harness.cancel_task(task.id)
+
+        running = self._running_tasks.get(task.id)
+        if running is not None and not running.done():
+            running.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait_for(asyncio.shield(running), timeout=3.0)
+
+        task = await self.storage.get_task(task.id) or task
+        task.status = TaskStatus.CANCELLED
+        task.pending_question = None
+        task.updated_at = utcnow_iso()
+        await self.storage.upsert_task(task)
+        for wu in await self.storage.list_work_units(task.id):
+            if wu.status in {"RUNNING", "PENDING"}:
+                wu.status = "CANCELLED"
+                await self.storage.upsert_work_unit(wu)
+        await self.storage.append_event(
+            TaskEvent(
+                id=new_id("evt"),
+                task_id=task.id,
+                source="scheduler",
+                event_type="TASK_CANCELLED",
+                content="Session cancelled by operator.",
+                metadata={},
+            )
+        )
+        self._emit_scheduler_update(task.id)
+        return task
+
+    async def enqueue_work_unit_resume(
+        self,
+        work_unit_id: str,
+        *,
+        from_start: bool = False,
+        hint: str | None = None,
+    ) -> Task:
+        wu = await self.storage.get_work_unit(work_unit_id)
+        if wu is None:
+            raise KeyError(f"WorkUnit '{work_unit_id}' not found")
+        task = await self.storage.get_task(wu.task_id)
+        if task is None:
+            raise KeyError(f"Session '{wu.task_id}' not found")
+        if task.id in self._running_tasks or task.id in self._queued_jobs:
+            raise RuntimeError(f"Session '{task.id}' is already running or queued.")
+
+        self._pause_requested.discard(task.id)
+        self._cancel_requested.discard(task.id)
+        if hasattr(self.harness, "uncancel_task"):
+            self.harness.uncancel_task(task.id)
+
+        task.status = TaskStatus.QUEUED
+        task.error_message = None
+        task.updated_at = utcnow_iso()
+        await self.storage.upsert_task(task)
+        await self.storage.append_event(
+            TaskEvent(
+                id=new_id("evt"),
+                task_id=task.id,
+                source="scheduler",
+                event_type="TASK_QUEUED",
+                content=f"Queued WorkUnit {wu.id} ({'retry' if from_start else 'resume'}).",
+                metadata={"work_unit_id": wu.id, "from_start": from_start},
+            )
+        )
+        saved_opts = self._task_options.get(task.id, {})
+        await self._enqueue_job(
+            ScheduledJob(
+                task_id=task.id,
+                prompt=(hint or "").strip(),
+                kind="work_unit",
+                work_unit_id=wu.id,
+                from_start=from_start,
+                use_worktree=saved_opts.get("use_worktree"),
+                model_override=saved_opts.get("model_override"),
+            )
+        )
+        return task
+
+    async def grant_budget_and_maybe_resume(
+        self, task_id: str, extra_usd: float, *, auto_resume: bool = True
+    ) -> Task:
+        before = await self.single_agent_service.resolve_session(task_id)
+        was_paused_budget = before.status == TaskStatus.PAUSED_BUDGET
+        task = await self.single_agent_service.grant_task_budget(before.id, extra_usd)
+        if auto_resume and was_paused_budget:
+            verdict = await self.cost_controller.check_budget(task)
+            if verdict.allowed:
+                task = await self.resume_session(task.id)
+        return task
+
+    async def update_daily_budget_and_maybe_resume(
+        self, amount: float, *, additive: bool = False, auto_resume: bool = True
+    ) -> tuple[float, list[str]]:
+        new_limit, _ = await self.single_agent_service.update_daily_budget(
+            amount, additive=additive
+        )
+        resumed_ids: list[str] = []
+        if auto_resume:
+            paused = await self.storage.list_tasks(status=TaskStatus.PAUSED_BUDGET)
+            for t in paused:
+                verdict = await self.cost_controller.check_budget(t)
+                if verdict.allowed:
+                    await self.resume_session(t.id)
+                    resumed_ids.append(t.id)
+        return new_limit, resumed_ids
+
+    async def _worker_loop(self, worker_idx: int) -> None:
+        while not self._stopping:
+            try:
+                job = await self._queue.get()
+            except asyncio.CancelledError:
+                break
+            try:
+                queued_job = self._queued_jobs.pop(job.task_id, None)
+                if job.task_id in self._queued_ids:
+                    self._queued_ids.remove(job.task_id)
+                if queued_job is None:
+                    # Job was removed while queued (paused or cancelled)
+                    continue
+                if job.task_id in self._cancel_requested or job.task_id in self._pause_requested:
+                    continue
+                task_row = await self.storage.get_task(job.task_id)
+                if task_row is None or task_row.status in {
+                    TaskStatus.CANCELLED,
+                    TaskStatus.PAUSED,
+                }:
+                    continue
+
+                runner_task = asyncio.create_task(
+                    self._execute_job(queued_job),
+                    name=f"wintermute-session-{job.task_id}",
+                )
+                self._running_tasks[job.task_id] = runner_task
+                self._emit_scheduler_update(job.task_id)
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await runner_task
+            finally:
+                self._running_tasks.pop(job.task_id, None)
+                self._emit_scheduler_update(job.task_id)
+                self._queue.task_done()
+
+    async def _execute_job(self, job: ScheduledJob) -> None:
+        event_cb = self._make_event_callback(job.task_id)
+        interaction_cb = self._make_interaction_callback(job.task_id)
+        try:
+            if job.kind == "work_unit" and job.work_unit_id:
+                await self.single_agent_service.resume_work_unit(
+                    job.work_unit_id,
+                    from_start=job.from_start,
+                    prompt=job.prompt or None,
+                    model_override=job.model_override,
+                    use_worktree=job.use_worktree,
+                    event_callback=event_cb,
+                    interaction_callback=interaction_cb,
+                )
+            else:
+                await self.single_agent_service.execute_prompt(
+                    job.prompt,
+                    task_id=job.task_id,
+                    domain=job.domain,
+                    target=job.target,
+                    pipeline_template=job.pipeline_template,
+                    complexity=job.complexity,
+                    skills=job.skills,
+                    fast_path=job.fast_path,
+                    mode=job.mode,
+                    review_gate=job.review_gate,
+                    model_override=job.model_override,
+                    use_worktree=job.use_worktree,
+                    event_callback=event_cb,
+                    interaction_callback=interaction_cb,
+                )
+        except asyncio.CancelledError:
+            task = await self.storage.get_task(job.task_id)
+            if task is not None:
+                if job.task_id in self._cancel_requested:
+                    task.status = TaskStatus.CANCELLED
+                elif job.task_id in self._pause_requested or self._stopping:
+                    task.status = TaskStatus.PAUSED
+                task.pending_question = None
+                task.updated_at = utcnow_iso()
+                await self.storage.upsert_task(task)
+            raise
+
+    def get_pending_interaction(self, task_id: str) -> PendingInteraction | None:
+        return self._pending_interactions.get(task_id)
+
+    def get_status(self) -> dict[str, Any]:
+        return {
+            "started": self._started,
+            "stopping": self._stopping,
+            "max_concurrent_tasks": self.max_concurrent_tasks,
+            "max_concurrent_subagents_per_task": int(
+                self.config.concurrency.max_concurrent_subagents_per_task
+            ),
+            "running_count": len(self._running_tasks),
+            "running_task_ids": sorted(self._running_tasks),
+            "queued_count": len(self._queued_ids),
+            "queued_task_ids": list(self._queued_ids),
+            "waiting_for_input_ids": sorted(self._pending_interactions),
+            "build_locks": self.just_tools.get_build_lock_status(),
+            "sse_subscribers": self.event_bus.subscriber_count(),
+        }

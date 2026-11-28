@@ -1,0 +1,85 @@
+{% import "partials/_ui.html" as ui %}
+{% import "partials/_diff.html" as d %}
+<div id="diff-review-panel" data-diff-review="{{ task.id }}">
+  <div class="wm-row-between" style="margin-block-end: 0.75rem;">
+    <p class="wm-section-label" style="margin: 0;">Worktree changes <span class="wm-faint" style="text-transform: none; letter-spacing: 0;">· click + on any line to comment</span></p>
+    <button type="button" class="wm-btn-ghost wm-btn-sm"
+            hx-get="/api/sessions/{{ task.id }}/diff" hx-target="#diff-review-panel" hx-swap="outerHTML">{{ ui.icon("refresh", 13) }} Refresh</button>
+  </div>
+
+  <div id="wm-diff-review-bar" class="wm-diff-review-bar" hidden>
+    <div class="wm-row-between" style="gap: 0.5rem;">
+      <span class="wm-small"><strong id="wm-dc-count">0 comments</strong> queued for review</span>
+      <div class="wm-page-actions">
+        <button type="button" class="wm-btn-ghost wm-btn-sm" data-dc-clear>Clear</button>
+        <button type="button" class="wm-btn-sm" data-dc-submit>{{ ui.icon("message", 13) }} Submit review</button>
+      </div>
+    </div>
+    <input id="wm-dc-note" type="text" placeholder="Optional overall review note…">
+    <div id="wm-dc-orphans" class="wm-dc-orphans" hidden></div>
+  </div>
+
+  {% if task.review_summary %}
+  <div class="wm-summary wm-md">{{ task.review_summary | md }}</div>
+  {% endif %}
+
+  {% if not diffs %}
+  <div class="wm-empty">{{ ui.icon("git", 22) }}<span>No sub-repository changes in this worktree yet.</span></div>
+  {% else %}
+  {% for repo_diff in diffs %}
+  <details class="wm-repo" {% if repo_diff.has_changes %}open{% endif %}>
+    <summary>
+      {{ ui.icon("chevron-down", 14, "wm-chev") }}
+      <strong class="wm-mono">{{ repo_diff.repo }}</strong>
+      <span class="wm-faint wm-mono wm-small">{{ repo_diff.branch }}</span>
+      <span class="wm-grow"></span>
+      {% if repo_diff.commits %}<span class="wm-status wm-tone-ok"><span class="wm-dot"></span>{{ repo_diff.commits | length }} commit{{ "s" if repo_diff.commits | length != 1 }}</span>{% endif %}
+      {% if repo_diff.status_lines %}<span class="wm-status wm-tone-warn"><span class="wm-dot"></span>{{ repo_diff.status_lines | length }} dirty</span>{% endif %}
+      {% if not repo_diff.has_changes and not repo_diff.commits %}<span class="wm-faint wm-small">clean</span>{% endif %}
+    </summary>
+    <div class="wm-repo-body">
+      {% if repo_diff.commits %}
+      <ul class="wm-commits">{% for c in repo_diff.commits %}{% set sha, _, msg = c.partition(" ") %}<li><span class="wm-sha">{{ sha[:10] }}</span><span>{{ msg }}</span></li>{% endfor %}</ul>
+      {% endif %}
+      {% if repo_diff.working_diff %}
+      <p class="wm-section-label">Uncommitted</p>
+      {{ d.render(repo_diff.working_diff, repo=repo_diff.repo) }}
+      {% endif %}
+      {% if repo_diff.branch_diff %}
+      <p class="wm-section-label">Branch commits</p>
+      {{ d.render(repo_diff.branch_diff, repo=repo_diff.repo) }}
+      {% endif %}
+    </div>
+  </details>
+  {% endfor %}
+  {% endif %}
+
+  {% if task.status.value in ["READY_FOR_REVIEW", "COMPLETED", "PAUSED"] and task.worktree_path %}
+  <hr>
+  <p class="wm-section-label">Land or iterate</p>
+  <div class="wm-landing">
+    <form method="POST" action="/api/sessions/{{ task.id }}/approve"
+          hx-post="/api/sessions/{{ task.id }}/approve" hx-target="#session-header" hx-swap="outerHTML">
+      <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+      <label for="merge-strategy">Merge strategy</label>
+      <select id="merge-strategy" name="strategy">
+        <option value="ff" selected>Fast-forward (--ff-only)</option>
+        <option value="no-ff">Merge commit (--no-ff)</option>
+      </select>
+      <label for="approve-cleanup">
+        <input id="approve-cleanup" name="cleanup_worktree" type="checkbox" value="true" checked>
+        Prune worktree after merge
+      </label>
+      <button type="submit">{{ ui.icon("check", 14) }} Approve &amp; land</button>
+    </form>
+
+    <form method="POST" action="/api/sessions/{{ task.id }}/request-changes"
+          hx-post="/api/sessions/{{ task.id }}/request-changes" hx-target="#session-header" hx-swap="outerHTML">
+      <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+      <label for="req-changes-feedback">Request changes (re-iterates in the worktree)</label>
+      <textarea id="req-changes-feedback" name="feedback" rows="3" required placeholder="Describe requested revisions…"></textarea>
+      <button type="submit" class="wm-btn-ghost">Request changes</button>
+    </form>
+  </div>
+  {% endif %}
+</div>

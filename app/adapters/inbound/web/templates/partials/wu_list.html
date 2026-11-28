@@ -1,0 +1,29 @@
+{% import "partials/_ui.html" as ui %}
+<div id="work-units-panel">
+  {% if not work_units_sorted %}
+  <p class="wm-empty">No work units dispatched yet.</p>
+  {% else %}
+  <ul class="wm-wu-list">
+    {% for wu in work_units_sorted %}
+    {% set tone = wu.status | tone %}
+    <li>
+      <button type="button" class="wm-wu-item wm-tone-{{ tone }}" data-wu-id="{{ wu.id }}"
+              x-on:click="select('{{ wu.id }}')" x-bind:aria-current="sel === '{{ wu.id }}'">
+        <span class="wm-dot {% if wu.status == 'RUNNING' %}wm-pulse{% endif %}" title="{{ wu.status }}"></span>
+        <span class="wm-wu-name" title="{{ wu.domain }}/{{ wu.target or 'general' }}">{{ wu.target or wu.title or "general" }}</span>
+        <span class="wm-wu-cost">{% if wu.usd_cost %}{{ wu.usd_cost | usd2 }}{% endif %}</span>
+        <span class="wm-wu-sub">
+          <span class="wm-segbar" aria-label="{{ wu.progress_done }} of {{ wu.progress_total }} stages">
+            {% for st_name in wu.stages %}
+            {% set i = loop.index0 %}
+            <span class="{% if st_name == wu.current_stage_name and wu.status == 'RUNNING' %}is-active{% elif st_name == wu.current_stage_name and wu.status in ['FAILED', 'ESCALATED'] %}is-fail{% elif i < wu.progress_done %}is-done{% endif %}"></span>
+            {% endfor %}
+          </span>
+          <span>{{ wu.status | lower }}</span>
+        </span>
+      </button>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</div>

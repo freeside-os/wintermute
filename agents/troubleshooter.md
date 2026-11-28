@@ -7,6 +7,7 @@ skills:
   - cve-remediation
 allowed_tools:
   - "@domain"
+  - escalate_to_tech_lead
   - just_pkg_logs
   - search_memory
   - save_memory_note
@@ -19,10 +20,14 @@ allowed_tools:
   - find_file
   - search_web
   - read_url_content
+  - http_fetch
 denied_tools:
   - dispatch_work_unit
   - reload_just_tools
   - reload_wintermute_config
+  - just_bootstrap_*
+  - just_sandbox_*
+  - just_build_sandbox
 ---
 
 # Troubleshooter (`troubleshooter`)
@@ -33,6 +38,7 @@ You are Wintermute's **Failure-Recovery Specialist** invoked when deterministic 
 - Inspect full failure evidence first: check attached gate output, query `just_pkg_logs(pkg_name=...)` for package sandbox failures, and search `search_memory` for matching compiler, linker, musl, or test signatures.
 - Isolate the exact root cause (missing build dependency, musl libc incompatibility, `[build.environment]` flag, broken test assertion, or recipe error) before making any edits.
 - Apply minimal, targeted fixes within the worktree and re-verify via `just_*` tools.
+- Never rebuild `bootstrap` or the compiler sandbox (`bootstrap::*`, `sandbox::build`); packages always build inside the pre-built sandbox.
 - After resolving a non-obvious failure, record the lesson via `save_memory_note`.
 - If recovery requires an architectural change, cross-repo re-scoping, or missing user requirements, return a concise blocker report explaining the root cause so `tech_lead` can re-scope or ask the user.
 

@@ -122,7 +122,7 @@ def test_harness_thinking_override_compaction_and_conversation_isolation(tmp_pat
     assert getattr(coder_cfg, "conversation_id", None) is None
     assert coder_cfg.models[0].endpoint.options.thinking_level == types.ThinkingLevel.LOW
 
-    assert not hasattr(cfg.models["argon"], "thinking_level")
+    assert not hasattr(cfg.models["neon"], "thinking_level")
     # Explicit thinking_level_override overrides role config
     esc_cfg = harness.build_sdk_agent_config(
         role=AgentRole.TECH_LEAD,
@@ -342,3 +342,209 @@ async def test_coordinator_escalate_and_pipeline_escalation_thinking_levels(tmp_
     # Pipeline failure escalation overrides thinking_level to high
     assert lead_turns[1]["thinking"] == "high"
     assert lead_turns[1]["conv_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_tech_lead_resolve_work_unit_confirms_noop_and_coordinator_ledger(
+    tmp_path: Path,
+):
+    from app.adapters.outbound.sqlite_storage import SQLiteStorageAdapter
+    from app.application.ports import StageTurnResult
+    from app.bootstrap.container import build_container
+    from app.domain.models import TaskStatus
+
+    repo_root = Path(__file__).resolve().parents[3]
+    cfg = load_config(
+        workspace_root=tmp_path,
+        default_toml_path=repo_root / "wintermute" / "wintermute.toml",
+    )
+    storage = SQLiteStorageAdapter(db_path=tmp_path / "wm.db")
+    await storage.initialize()
+    usage = TokenUsage(prompt_tokens=100, candidate_tokens=50, total_tokens=150)
+
+    lead_calls = 0
+
+    async def _turn_runner(ctx: dict[str, Any]) -> StageTurnResult:
+        nonlocal lead_calls
+        role: AgentRole = ctx["role"]
+        if role == AgentRole.COORDINATOR:
+            for tool in ctx["tools"]:
+                if getattr(tool, "__name__", "") == "escalate_to_tech_lead":
+                    msg = await tool(
+                        brief="Update linux packages",
+                        domain="packages",
+                        target="packages/argp-standalone",
+                    )
+                    return StageTurnResult(response_text=msg, usage=usage, files_modified=False)
+        if role == AgentRole.TECH_LEAD:
+            lead_calls += 1
+            if lead_calls == 1:
+                for tool in ctx["tools"]:
+                    if getattr(tool, "__name__", "") == "dispatch_work_unit":
+                        await tool(
+                            domain="packages",
+                            target="packages/argp-standalone",
+                            prompt="Update argp-standalone if newer upstream exists",
+                        )
+                        break
+                return StageTurnResult(
+                    response_text="Dispatched argp-standalone.",
+                    usage=usage,
+                    files_modified=False,
+                )
+            # Second Tech Lead call: escalation from coder because no changes were needed
+            for tool in ctx["tools"]:
+                if getattr(tool, "__name__", "") == "resolve_work_unit":
+                    await tool(
+                        summary="argp-standalone is already at latest upstream version 1.3 and passes verification."
+                    )
+                    break
+            return StageTurnResult(
+                response_text="Confirmed no changes required for argp-standalone.",
+                usage=usage,
+                files_modified=False,
+            )
+        if role == AgentRole.JUNIOR_CODER:
+            for tool in ctx["tools"]:
+                if getattr(tool, "__name__", "") == "escalate_to_tech_lead":
+                    await tool(
+                        brief="Already at latest upstream release 1.3; no edits required.",
+                        domain="packages",
+                        target="argp-standalone",
+                    )
+                    break
+            return StageTurnResult(
+                response_text="No changes needed.",
+                usage=usage,
+                files_modified=False,
+            )
+        return StageTurnResult(response_text="Done", usage=usage, files_modified=False)
+
+    async def _ok_cmd(_cmd: list[str], _cwd: Path, _env: dict[str, str]):
+        return 0, "ok", ""
+
+    def _dump(_ws: Path) -> dict[str, Any]:
+        return {
+            "recipes": {
+                "pkg::verify": {"doc": "Verify [read-only]", "parameters": [{"name": "pkg_name"}]},
+            }
+        }
+
+    container = build_container(
+        config=cfg,
+        turn_runner=_turn_runner,
+        command_runner=_ok_cmd,
+        dump_provider=_dump,
+        feed_fetcher=lambda _u: {},
+    )
+    await container.initialize()
+
+    res = await container.single_agent_service.execute_prompt(
+        "Update linux group packages", use_worktree=False
+    )
+    assert res.completed is True
+    assert res.task.status == TaskStatus.COMPLETED
+    assert len(res.work_units) == 1
+    # Target was normalized from `packages/argp-standalone` -> `argp-standalone`
+    assert res.work_units[0].target == "argp-standalone"
+    assert res.work_units[0].status == "COMPLETED"
+    assert "### WorkUnit Status Ledger" in res.summary
+    assert "**Rollup (1 total):** COMPLETED: 1" in res.summary
+    assert "`packages/argp-standalone`" in res.summary
+
+
+@pytest.mark.asyncio
+async def test_resolve_work_unit_guardrails_and_dirty_worktree_ledger(
+    tmp_path: Path,
+) -> None:
+    from app.adapters.outbound.sqlite_storage import SQLiteStorageAdapter
+    from app.application.single_agent_service import format_work_unit_ledger
+    from app.bootstrap.container import build_container
+    from app.domain.models import WorkUnit
+
+    repo_root = Path(__file__).resolve().parents[3]
+    cfg = load_config(
+        workspace_root=tmp_path,
+        default_toml_path=repo_root / "wintermute" / "wintermute.toml",
+    )
+    container = build_container(config=cfg, feed_fetcher=lambda _u: {})
+    await container.initialize()
+    svc = container.single_agent_service
+    storage: SQLiteStorageAdapter = container.storage
+
+    task = Task(id="session_guard1", title="Guardrails", prompt="Update packages")
+    await storage.upsert_task(task)
+    wu_dirty = WorkUnit(
+        id="wu_dirty",
+        task_id=task.id,
+        title="packages: elfutils",
+        domain="packages",
+        target="elfutils",
+        pipeline_template="package_lifecycle",
+        current_stage_name="scaffold_or_edit",
+        status="ESCALATED",
+    )
+    wu_failed_build = WorkUnit(
+        id="wu_buildfail",
+        task_id=task.id,
+        title="packages: argp-standalone",
+        domain="packages",
+        target="argp-standalone",
+        pipeline_template="package_lifecycle",
+        current_stage_name="sandbox_build",
+        gate_attempts={"sandbox_build": 3},
+        status="ESCALATED",
+    )
+    wu_clean = WorkUnit(
+        id="wu_clean",
+        task_id=task.id,
+        title="packages: bc",
+        domain="packages",
+        target="bc",
+        pipeline_template="package_lifecycle",
+        current_stage_name="scaffold_or_edit",
+        status="ESCALATED",
+    )
+    for w in (wu_dirty, wu_failed_build, wu_clean):
+        await storage.upsert_work_unit(w)
+
+    class _DirtyWorktreeStub:
+        async def get_git_diff(self, task_id: str, sub_repos=None) -> str:
+            return (
+                "=== packages ===\n"
+                " M elfutils/package.manifest\n"
+                "diff --git a/elfutils/package.manifest b/elfutils/package.manifest\n"
+            )
+
+    svc._worktree = _DirtyWorktreeStub()  # type: ignore[assignment]
+
+    # Ledger surfaces dirty worktree status prominently
+    dirty_summary = await svc._get_worktree_dirty_summary(task.id)
+    assert "1 uncommitted file(s) in packages/ (elfutils)" == dirty_summary
+    ledger = format_work_unit_ledger([wu_dirty, wu_failed_build, wu_clean], worktree_status=dirty_summary)
+    assert "**Worktree Git Status:** 1 uncommitted file(s) in packages/ (elfutils)" in ledger
+
+    # Guard 1: During escalation of wu_clean, resolving a different unit is rejected
+    esc_cb = svc._make_resolve_callback(
+        task, default_work_unit=wu_clean, restrict_to_default=True
+    )
+    r1 = await esc_cb(summary="Cross unit", work_unit_id="wu_dirty")
+    assert "Refusing to resolve 'wu_dirty' during escalation of 'wu_clean'" in r1
+
+    # Guard 2: Unit escalated from failed sandbox_build cannot be resolved as no-op
+    open_cb = svc._make_resolve_callback(task)
+    r2 = await open_cb(summary="Ignore build error", work_unit_id="wu_buildfail")
+    assert "escalated from build/validation stage 'sandbox_build'" in r2
+    assert (await storage.get_work_unit("wu_buildfail")).status == "ESCALATED"  # type: ignore[union-attr]
+
+    # Guard 3: Unit with uncommitted changes in worktree cannot be resolved as no-op
+    r3 = await open_cb(summary="No changes", work_unit_id="wu_dirty")
+    assert "uncommitted changes exist in the worktree (elfutils/package.manifest)" in r3
+    assert (await storage.get_work_unit("wu_dirty")).status == "ESCALATED"  # type: ignore[union-attr]
+
+    # Clean unit with no dirty files and non-build stage resolves normally
+    r4 = await open_cb(summary="bc is already at latest 1.08.2", work_unit_id="wu_clean")
+    assert "Resolved wu_clean" in r4
+    assert (await storage.get_work_unit("wu_clean")).status == "COMPLETED"  # type: ignore[union-attr]
+
+

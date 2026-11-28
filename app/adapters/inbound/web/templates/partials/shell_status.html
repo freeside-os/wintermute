@@ -1,0 +1,49 @@
+{% import "partials/_ui.html" as ui %}
+<section class="wm-inbox" aria-label="Needs your attention">
+  <h2 class="wm-side-label">
+    {{ ui.icon("inbox", 13) }} Needs you
+    {% if attention %}<span class="wm-count wm-tone-warn">{{ attention | length }}</span>{% endif %}
+  </h2>
+  {% if not attention %}
+  <p class="wm-faint wm-inbox-empty">{{ ui.icon("check", 13) }} All clear</p>
+  {% else %}
+  <ul class="wm-inbox-list">
+    {% for item in attention[:8] %}
+    <li>
+      <a href="{{ item.href }}" class="wm-tone-{{ item.tone }}" title="{{ item.title }}">
+        <span class="wm-dot"></span>
+        <span class="wm-inbox-text">
+          <span class="wm-inbox-title">{{ item.title | compact(34) }}</span>
+          <span class="wm-inbox-reason">{{ item.reason }}</span>
+        </span>
+      </a>
+    </li>
+    {% endfor %}
+    {% if attention | length > 8 %}
+    <li class="wm-faint">+{{ attention | length - 8 }} more</li>
+    {% endif %}
+  </ul>
+  {% endif %}
+</section>
+
+{% if running %}
+<section class="wm-inbox" aria-label="Running sessions">
+  <h2 class="wm-side-label">{{ ui.icon("activity", 13) }} Running</h2>
+  <ul class="wm-inbox-list">
+    {% for r in running[:5] %}
+    <li><a href="/sessions/{{ r.id }}" class="wm-tone-run" title="{{ r.title }}"><span class="wm-dot wm-pulse"></span><span class="wm-inbox-title">{{ r.title | compact(34) }}</span></a></li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+<footer class="wm-side-meters">
+  <a href="/admin/budget" class="wm-side-meter" title="Daily spend vs ceiling">
+    <span class="wm-side-meter-row"><span>Today</span><span class="wm-mono">{{ daily_usd | usd2 }} <span class="wm-faint">/ {{ max_daily_usd | usd2 }}</span></span></span>
+    {{ ui.meter(daily_usd, max_daily_usd) }}
+  </a>
+  <a href="/admin/operations" class="wm-side-meter" title="Session concurrency">
+    <span class="wm-side-meter-row"><span>Slots</span><span class="wm-mono">{{ scheduler.running_count }} <span class="wm-faint">/ {{ scheduler.max_concurrent_tasks }}</span>{% if scheduler.queued_count %} <span class="wm-tone-run">+{{ scheduler.queued_count }} queued</span>{% endif %}</span></span>
+    {{ ui.meter(scheduler.running_count, scheduler.max_concurrent_tasks, "run") }}
+  </a>
+</footer>

@@ -81,7 +81,13 @@ class StoragePort(Protocol):
     async def get_task(self, task_id: str) -> Task | None: ...
 
     async def list_tasks(
-        self, status: TaskStatus | None = None, *, limit: int | None = None
+        self,
+        status: TaskStatus | None = None,
+        *,
+        limit: int | None = None,
+        search: str | None = None,
+        domain: str | None = None,
+        mode: str | None = None,
     ) -> list[Task]: ...
 
     async def delete_task(self, task_id: str) -> bool: ...
@@ -106,11 +112,25 @@ class StoragePort(Protocol):
 
     async def list_subagent_runs(self, task_id: str) -> list[SubagentRun]: ...
 
-    async def append_event(self, event: TaskEvent) -> None: ...
+    async def append_event(self, event: TaskEvent) -> int: ...
 
     async def list_events(self, task_id: str, limit: int = 200) -> list[TaskEvent]: ...
 
+    async def list_events_since(
+        self,
+        task_id: str | None = None,
+        *,
+        after_seq: int = 0,
+        limit: int = 200,
+    ) -> list[tuple[int, TaskEvent]]: ...
+
     async def record_cost_entry(self, entry: CostLedgerEntry) -> None: ...
+
+    async def list_cost_ledger(
+        self, *, task_id: str | None = None, limit: int = 100
+    ) -> list[CostLedgerEntry]: ...
+
+    async def get_cost_breakdowns(self) -> dict[str, Any]: ...
 
     async def get_task_usd_spent(self, task_id: str) -> float: ...
 
@@ -126,11 +146,17 @@ class StoragePort(Protocol):
 
     async def list_monthly_spend(self, limit: int = 12) -> list[tuple[str, float, TokenUsage]]: ...
 
+    async def reset_current_month_budget(
+        self, month_prefix: str | None = None
+    ) -> dict[str, Any]: ...
+
     async def get_cached_pricing(
         self, model_id: str, *, max_age_hours: int = 24
     ) -> ModelPricing | None: ...
 
     async def upsert_cached_pricing(self, pricing: ModelPricing) -> None: ...
+
+    async def list_cached_pricing(self) -> list[ModelPricing]: ...
 
     async def upsert_knowledge(self, entry: KnowledgeEntry) -> None: ...
 
@@ -145,8 +171,15 @@ class StoragePort(Protocol):
     ) -> list[KnowledgeEntry]: ...
 
     async def list_knowledge(
-        self, *, domain: str | None = None, target: str | None = None, limit: int = 50
+        self,
+        *,
+        domain: str | None = None,
+        target: str | None = None,
+        outcome: str | None = None,
+        limit: int = 50,
     ) -> list[KnowledgeEntry]: ...
+
+    async def delete_knowledge(self, entry_id: str) -> bool: ...
 
     async def replace_target_knowledge(
         self, domain: str, target: str, consolidated: KnowledgeEntry
@@ -155,6 +188,10 @@ class StoragePort(Protocol):
     async def get_setting(self, key: str) -> str | None: ...
 
     async def set_setting(self, key: str, value: str) -> None: ...
+
+    async def checkpoint_wal(self) -> None: ...
+
+    async def reconcile_orphaned_state(self) -> tuple[list[Task], int]: ...
 
 
 @runtime_checkable
@@ -175,25 +212,47 @@ class WorktreePort(Protocol):
     ) -> WorktreeInfo: ...
 
     async def get_latest_mtime(
-        self, task_id: str, domain: str | None = None
+        self,
+        task_id: str,
+        domain: str | None = None,
+        target: str | None = None,
     ) -> float: ...
 
     async def get_git_diff(
         self, task_id: str, sub_repos: Sequence[str] | None = None
     ) -> str: ...
 
+    async def get_structured_diff(
+        self, task_id: str, sub_repos: Sequence[str] | None = None
+    ) -> list[dict[str, Any]]: ...
+
     async def commit_changes(
-        self, task_id: str, message: str, sub_repos: Sequence[str] | None = None
+        self,
+        task_id: str,
+        message: str,
+        sub_repos: Sequence[str] | None = None,
+        *,
+        target: str | None = None,
     ) -> str | None: ...
 
     async def merge_locally(self, task_id: str) -> list[str]: ...
 
-    async def cleanup_worktree(self, task_id: str) -> None: ...
+    async def merge_worktree(
+        self, task_id: str, *, strategy: str = "ff"
+    ) -> list[dict[str, Any]]: ...
+
+    async def list_disk_worktrees(self) -> list[dict[str, Any]]: ...
+
+    async def cleanup_worktree(
+        self, task_id: str, *, delete_branch: bool = True
+    ) -> None: ...
 
 
 @runtime_checkable
 class JustToolProviderPort(Protocol):
     def discover_recipes(self, reload: bool = False) -> dict[str, JustRecipeSpec]: ...
+
+    def get_build_lock_status(self) -> list[dict[str, Any]]: ...
 
     def get_tools_for(
         self,
@@ -202,6 +261,9 @@ class JustToolProviderPort(Protocol):
         task_id: str | None = None,
         dispatch_callback: Callable[..., Awaitable[str]] | None = None,
         escalate_callback: Callable[..., Awaitable[str]] | None = None,
+        resolve_callback: Callable[..., Awaitable[str]] | None = None,
+        status_callback: Callable[..., Awaitable[str]] | None = None,
+        event_callback: EventCallback | None = None,
     ) -> list[Callable[..., Any]]: ...
 
     async def run_validator(

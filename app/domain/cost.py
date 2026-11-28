@@ -2,9 +2,36 @@
 
 from __future__ import annotations
 
+import hashlib
+import math
+import re
 from dataclasses import dataclass, field
 
 from app.domain.models import utcnow_iso
+
+_EMBED_TOKEN_RE = re.compile(r"[A-Za-z0-9_./:-]+")
+
+
+def compute_deterministic_embedding(text: str, dimensions: int = 768) -> list[float]:
+    """Generate a normalized deterministic embedding vector for offline/local use."""
+    if dimensions <= 0:
+        raise ValueError("dimensions must be positive")
+    vec = [0.0] * dimensions
+    tokens = _EMBED_TOKEN_RE.findall(text.lower())
+    if not tokens:
+        return vec
+
+    for tok in tokens:
+        digest = hashlib.blake2b(tok.encode("utf-8"), digest_size=8).digest()
+        idx = int.from_bytes(digest[:4], "little") % dimensions
+        sign = 1.0 if (digest[4] & 1) == 0 else -1.0
+        weight = 1.0 + min(len(tok), 24) * 0.05
+        vec[idx] += sign * weight
+
+    norm = math.sqrt(sum(v * v for v in vec))
+    if norm > 0:
+        vec = [v / norm for v in vec]
+    return vec
 
 
 @dataclass(frozen=True, slots=True)

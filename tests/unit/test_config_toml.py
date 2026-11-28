@@ -43,6 +43,11 @@ def test_hierarchical_override_merges_and_saves(tmp_path: Path):
     override_toml = tmp_path / ".wintermute" / "config.toml"
     override_toml.parent.mkdir(parents=True)
     override_toml.write_text(
+        '[models.local_coder]\n'
+        'provider = "openai_compat"\n'
+        'model = "Qwen/Qwen2.5-Coder-32B-Instruct"\n'
+        'base_url = "http://localhost:8000/v1"\n'
+        'lightweight = true\n'
         '[agents.junior_coder]\nmodel = "local_coder"\n[cost]\nmax_task_usd = 12.5\n',
         encoding="utf-8",
     )
@@ -53,7 +58,7 @@ def test_hierarchical_override_merges_and_saves(tmp_path: Path):
         override_toml_path=override_toml,
     )
     assert cfg.agents["junior_coder"].model == "local_coder"
-    assert cfg.agents["senior_coder"].model == "hydrogen"
+    assert cfg.agents["senior_coder"].model == "neon"
     assert cfg.cost.policy.max_task_usd == 12.5
     assert cfg.models["local_coder"].is_local is True
 
@@ -75,7 +80,7 @@ def test_agent_instructions_autoresolve_override_and_sdk_default(tmp_path: Path)
     assert "dispatch_work_unit" in repo_cfg.agents["tech_lead"].allowed_tools
     assert repo_cfg.agents["tech_lead"].allowed_subagents == ()
     assert repo_cfg.agents["coordinator"].thinking_level == "low"
-    assert repo_cfg.agents["tech_lead"].thinking_level == "medium"
+    assert repo_cfg.agents["tech_lead"].thinking_level == "high"
     assert repo_cfg.agents["tech_lead"].compaction_token_threshold == 60_000
     assert repo_cfg.agents["researcher"].read_only is True
     assert "run_command" in repo_cfg.agents["researcher"].allowed_tools
@@ -213,7 +218,7 @@ def test_sdk_capabilities_subagents_and_lightweight_openai(tmp_path: Path):
     assert set(coord_cfg.capabilities.allowed_subagents or ()) == subagent_names
     assert coord_cfg.compaction_config.token_threshold == 60_000
 
-    # tech_lead has zero SubagentConfig overhead, uses argon + compaction_config
+    # tech_lead has zero SubagentConfig overhead, uses neon + compaction_config
     lead_cfg = harness.build_sdk_agent_config(
         role=AgentRole.TECH_LEAD,
         tools=[],
@@ -226,6 +231,15 @@ def test_sdk_capabilities_subagents_and_lightweight_openai(tmp_path: Path):
     assert lead_cfg.compaction_config.token_threshold == 60_000
 
     # 2. LocalOpenAIAgentConfig with lightweight=True preserves role-specific enabled_tools
+    from app.bootstrap.config import ModelProfile
+
+    repo_cfg.models["local_coder"] = ModelProfile(
+        alias="local_coder",
+        provider="openai_compat",
+        model="Qwen/Qwen2.5-Coder-32B-Instruct",
+        base_url="http://localhost:8000/v1",
+        lightweight=True,
+    )
     local_ro_cfg = harness.build_sdk_agent_config(
         role=AgentRole.SENIOR_CODER,
         tools=[],

@@ -1,0 +1,5 @@
+{#- Swap target for WorkUnit actions + live refresh. The list swaps in place;
+    the center-pane details ride along as an out-of-band swap. -#}
+{% include "partials/wu_list.html" %}
+{% set wu_oob = true %}
+{% include "partials/wu_details.html" %}

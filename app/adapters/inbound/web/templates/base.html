@@ -1,0 +1,69 @@
+<!doctype html>
+{% import "partials/_ui.html" as ui %}
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <meta name="csrf-token" content="{{ csrf_token }}">
+  <title>{% block title %}Wintermute Mission Control{% endblock %}</title>
+  <link rel="stylesheet" href="/static/vendor/pico.min.css">
+  <link rel="stylesheet" href="/static/css/wintermute.css">
+  {#- mission_control.js must load before Alpine so its alpine:init listener registers in time -#}
+  <script defer src="/static/js/mission_control.js"></script>
+  <script defer src="/static/vendor/htmx.min.js"></script>
+  <script defer src="/static/vendor/htmx-ext-sse.js"></script>
+  <script defer src="/static/vendor/alpine.min.js"></script>
+</head>
+<body class="{% block body_class %}{% endblock %}">
+  {% set nav = [
+    ("/sessions", "Sessions", "sessions", current_path == "/" or current_path.startswith("/sessions")),
+    ("/admin/operations", "Operations", "ops", current_path.startswith("/admin/operations")),
+    ("/admin/budget", "Budget", "budget", current_path.startswith("/admin/budget")),
+    ("/admin/memory", "Memory", "memory", current_path.startswith("/admin/memory")),
+  ] %}
+  {% block shell %}
+  <aside class="wm-sidebar" aria-label="Mission Control">
+    <a class="wm-brand" href="/sessions">
+      <span class="wm-brand-mark" aria-hidden="true"></span>
+      <span>Wintermute</span>
+    </a>
+
+    <button type="button" class="wm-palette-trigger" data-palette-open title="Command palette (Ctrl+K)">
+      {{ ui.icon("search", 14) }}<span>Jump to…</span><kbd>Ctrl K</kbd>
+    </button>
+
+    <nav aria-label="Main navigation">
+      <ul class="wm-side-nav">
+        {% for href, label, icon_name, active in nav %}
+        <li><a href="{{ href }}" {% if active %}aria-current="page"{% endif %}>{{ ui.icon(icon_name) }}<span>{{ label }}</span></a></li>
+        {% endfor %}
+      </ul>
+      <ul class="wm-side-nav wm-side-nav-secondary">
+        <li><a href="/admin/platform" {% if current_path.startswith("/admin/platform") %}aria-current="page"{% endif %}>{{ ui.icon("platform") }}<span>Platform</span></a></li>
+      </ul>
+    </nav>
+
+    {#- Attention inbox + global meters: polled so every page answers "what needs me?" -#}
+    <div id="wm-shell-status" class="wm-shell-status" hx-get="/ui/shell" hx-trigger="load, every 15s, wm:refresh, wm:sessions-refresh from:body" hx-swap="innerHTML">
+      <p class="wm-faint wm-shell-loading">Loading status…</p>
+    </div>
+  </aside>
+  {% endblock %}
+
+  <main class="wm-main {% block main_class %}{% endblock %}">
+    {% block content %}{% endblock %}
+  </main>
+
+  <dialog id="wm-palette" class="wm-palette" aria-label="Command palette">
+    <div class="wm-palette-box">
+      <div class="wm-palette-input">
+        {{ ui.icon("search") }}
+        <input type="text" placeholder="Jump to a page or session…" autocomplete="off" spellcheck="false" aria-label="Search commands">
+        <kbd>Esc</kbd>
+      </div>
+      <ul class="wm-palette-list" role="listbox"></ul>
+    </div>
+  </dialog>
+</body>
+</html>

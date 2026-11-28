@@ -75,17 +75,13 @@ async def _fake_feed(_url: str) -> dict[str, Any]:
     return {
         "google": {
             "models": {
-                "gemini-4-argon": {
-                    "id": "gemini-4-argon",
+                "gemini-4-neon": {
+                    "id": "gemini-4-neon",
                     "cost": {"input": 1.25, "output": 10.0, "cache_read": 0.3125},
                 },
                 "gemini-4-hydrogen": {
                     "id": "gemini-4-hydrogen",
                     "cost": {"input": 0.60, "output": 4.0, "cache_read": 0.15},
-                },
-                "gemini-3.8-flash": {
-                    "id": "gemini-3.8-flash",
-                    "cost": {"input": 0.15, "output": 0.60, "cache_read": 0.0375},
                 },
             }
         }
@@ -96,10 +92,7 @@ def _make_isolated_config(tmp_path: Path) -> WintermuteConfig:
     repo_root = Path(__file__).resolve().parents[3]
     default_toml = repo_root / "wintermute" / "wintermute.toml"
     (tmp_path / ".wintermute").mkdir(parents=True, exist_ok=True)
-    cfg = load_config(workspace_root=tmp_path, default_toml_path=default_toml)
-    # Keep tests fast and off external hosts
-    object.__setattr__(cfg.workspace, "prefer_btrfs_cow", False)
-    return cfg
+    return load_config(workspace_root=tmp_path, default_toml_path=default_toml)
 
 
 def _make_test_container(
@@ -258,10 +251,10 @@ async def test_single_agent_service_budget_pause_and_top_up_resume(
 
     # Grant enough budget to finish remaining pipeline stages
     top_up_task = await container.single_agent_service.grant_task_budget(
-        paused_result.task.id, 5.00
+        paused_result.task.id, 10.00
     )
     assert top_up_task.status == TaskStatus.RUNNING
-    assert top_up_task.extra_usd_granted == pytest.approx(5.00)
+    assert top_up_task.extra_usd_granted == pytest.approx(10.00)
 
     resumed_result = await container.single_agent_service.execute_prompt(
         paused_result.task.prompt,
@@ -283,8 +276,8 @@ def test_cli_inspection_commands(tmp_path: Path) -> None:
 
     res_models = runner.invoke(cli, ["models"], obj=container)
     assert res_models.exit_code == 0, res_models.output
-    assert "argon" in res_models.output
-    assert "gemini-4-argon" in res_models.output
+    assert "neon" in res_models.output
+    assert "gemini-4-neon" in res_models.output
 
     res_tools = runner.invoke(
         cli, ["tools", "--role", "senior_coder", "--domain", "packages"], obj=container
@@ -985,11 +978,21 @@ def test_cross_process_session_management_list_continue_resume_rename_delete(
     res_list = runner.invoke(cli, ["sessions", "list"], obj=container2)
     assert res_list.exit_code == 0, res_list.output
     assert "Stored Wintermute Sessions" in res_list.output
+    assert res_s1.task.id.startswith("session_")
+    assert res_s2.task.id.startswith("session_")
     assert res_s1.task.id in res_list.output
     assert res_s2.task.id in res_list.output
 
+    # Bare hex prefix also resolves cleanly
+    resolved_hex = asyncio.run(
+        container2.single_agent_service.resolve_session(
+            res_s1.task.id.removeprefix("session_")[:6]
+        )
+    )
+    assert resolved_hex.id == res_s1.task.id
+
     # 2. `sessions rename` renames session 1 by prefix and updates its position
-    s1_prefix = res_s1.task.id[:10]
+    s1_prefix = res_s1.task.id[:14]
     res_rename = runner.invoke(
         cli, ["sessions", "rename", s1_prefix, "Zlib Audit Session"], obj=container2
     )
@@ -1026,7 +1029,7 @@ def test_cross_process_session_management_list_continue_resume_rename_delete(
     res_switch = runner.invoke(
         cli,
         ["chat", "--no-worktree"],
-        input=f"/resume {res_s2.task.id[:10]}\n/status\n/exit\n",
+        input=f"/resume {res_s2.task.id[:14]}\n/status\n/exit\n",
         obj=container2,
     )
     assert res_switch.exit_code == 0, res_switch.output
@@ -1309,6 +1312,190 @@ def test_repl_sessions_id_commands_and_monthly_spend_after_delete(tmp_path: Path
     assert asyncio.run(container.storage.get_task(res_s2.task.id)) is None
     monthly_after = asyncio.run(container.storage.get_monthly_usd_spent())
     assert abs(monthly_after - monthly_before) < 1e-9
+
+
+def test_format_execution_error_avoids_false_positive_auth_hints() -> None:
+    from app.application.single_agent_service import _format_execution_error
+
+    sigint_err = RuntimeError(
+        "Harness process exited with code -2.\n"
+        "Harness stderr:\n"
+        "I1113 17:58:39.401514 403 permission_manager.go:1514] skipping check"
+    )
+    formatted_sigint = _format_execution_error(sigint_err)
+    assert "GEMINI_API_KEY" not in formatted_sigint
+    assert formatted_sigint.startswith("RuntimeError: Harness process exited with code -2.")
+
+    auth_err = RuntimeError(
+        "Harness process exited with code 1.\n"
+        "Harness stderr:\n"
+        "API_KEY_INVALID: HTTP 401 Unauthorized"
+    )
+    formatted_auth = _format_execution_error(auth_err)
+    assert "Hint: Set a valid GEMINI_API_KEY" in formatted_auth
+
+    header_403 = RuntimeError("HTTP 403 Forbidden from endpoint")
+    assert "Hint: Set a valid GEMINI_API_KEY" in _format_execution_error(header_403)
+
+
+def test_budget_reset_command_in_repl_and_cli(tmp_path: Path) -> None:
+    usage = TokenUsage(
+        prompt_tokens=100_000,
+        cached_tokens=0,
+        candidate_tokens=50_000,
+        thoughts_tokens=0,
+        total_tokens=150_000,
+    )
+    container, _ = _make_test_container(
+        tmp_path,
+        token_usage=usage,
+        max_task_usd=5.00,
+    )
+    asyncio.run(container.initialize())
+    runner = CliRunner()
+
+    # Run a task, grant extra task budget, and increase daily budget
+    res_run = asyncio.run(
+        container.single_agent_service.execute_prompt(
+            "Check packages", domain="packages", use_worktree=False
+        )
+    )
+    asyncio.run(container.single_agent_service.grant_task_budget(res_run.task.id, 10.0))
+    asyncio.run(container.single_agent_service.update_daily_budget(200.0))
+    assert asyncio.run(container.storage.get_monthly_usd_spent()) > 0.0
+    assert asyncio.run(container.storage.get_task_usd_spent(res_run.task.id)) > 0.0
+
+    # 1. Reset via REPL `/budget reset`
+    res_repl = runner.invoke(
+        cli,
+        ["chat", "--resume", res_run.task.id, "--no-worktree"],
+        input="/budget reset\n/exit\n",
+        obj=container,
+    )
+    assert res_repl.exit_code == 0, res_repl.output
+    assert "Reset month" in res_repl.output
+    post_reset_output = res_repl.output.split("Reset month", 1)[1]
+    assert "Monthly Spend" in post_reset_output
+    assert "$0.0000 USD" in post_reset_output
+    assert "+$10.00 top-up" not in post_reset_output
+    assert "$5.00 USD ($5.0000 left)" in post_reset_output
+    assert asyncio.run(container.storage.get_monthly_usd_spent()) == pytest.approx(0.0)
+    assert asyncio.run(container.storage.get_task_usd_spent(res_run.task.id)) == pytest.approx(0.0)
+    refreshed = asyncio.run(container.storage.get_task(res_run.task.id))
+    assert refreshed is not None and refreshed.extra_usd_granted == pytest.approx(0.0)
+
+    # 2. Run another turn and reset via non-interactive `wintermute budget reset` CLI
+    asyncio.run(
+        container.single_agent_service.execute_prompt(
+            "Check docs", domain="docs", use_worktree=False
+        )
+    )
+    assert asyncio.run(container.storage.get_monthly_usd_spent()) > 0.0
+
+    res_cli = runner.invoke(cli, ["budget", "reset"], obj=container)
+    assert res_cli.exit_code == 0, res_cli.output
+    assert "Reset month" in res_cli.output
+    assert asyncio.run(container.storage.get_monthly_usd_spent()) == pytest.approx(0.0)
+
+
+def test_tui_violet_palette_question_callout_compact_ledger_and_thinking_progress() -> None:
+    import io
+
+    from rich.console import Console
+
+    from app.adapters.inbound.cli.main import (
+        CliThinkingProgress,
+        _make_cli_event_callback,
+    )
+    from app.adapters.inbound.cli.ui import (
+        render_agent_question_panel,
+        render_compact_work_unit_panel,
+        render_cost_panel,
+        split_summary_and_question,
+    )
+    from app.domain.models import Task, WorkUnit
+
+    raw_summary = (
+        "I have resolved the 15 `ESCALATED` `WorkUnit`s where the packages are already up to date.\n\n"
+        "The only remaining `ESCALATED` unit is `wu_ebdbeb83bf8b` (`packages/argp-standalone` at `sandbox_build`). "
+        "Would you like me to re-dispatch `argp-standalone` to investigate/fix the `sandbox_build` failure, or resolve it?\n\n"
+        "### WorkUnit Status Ledger\n"
+        "**Rollup (16 total):** COMPLETED: 15, ESCALATED: 1\n\n"
+        "| ID | Target | Status | Stage | Commit | Outcome |\n"
+        "| :--- | :--- | :--- | :--- | :--- | :--- |\n"
+        "| `wu_1` | `packages/zlib` | **COMPLETED** | `static_verify` | `no-op` | ok |"
+    )
+    body, ledger, question = split_summary_and_question(raw_summary)
+    assert "### WorkUnit Status Ledger" not in body
+    assert ledger is not None and ledger.startswith("### WorkUnit Status Ledger")
+    assert question is not None
+    assert "Would you like me to re-dispatch `argp-standalone`" in question
+
+    # Compact WorkUnit panel collapses >4 completed units and highlights escalated ones
+    wus = [
+        WorkUnit(
+            id=f"wu_{i}",
+            task_id="t1",
+            title=f"pkg_{i}",
+            domain="packages",
+            target=f"pkg_{i}",
+            pipeline_template="package_lifecycle",
+            status="COMPLETED",
+        )
+        for i in range(6)
+    ] + [
+        WorkUnit(
+            id="wu_esc",
+            task_id="t1",
+            title="argp-standalone",
+            domain="packages",
+            target="packages/argp-standalone",
+            pipeline_template="package_lifecycle",
+            current_stage_name="sandbox_build",
+            status="ESCALATED",
+            summary="Builder sandbox not found.",
+        )
+    ]
+    wu_panel = render_compact_work_unit_panel(wus)
+    assert wu_panel is not None
+    assert wu_panel.border_style == "medium_purple4"
+
+    # Cost panel uses muted violet border, Question panel uses bright_magenta border
+    cost_panel = render_cost_panel(
+        Task(id="task_1", title="Test", prompt="Test"),
+        total_usd=0.25,
+        usage=TokenUsage(prompt_tokens=100, candidate_tokens=50, total_tokens=150),
+        per_role_usd={"coordinator": 0.25},
+        max_task_usd=50.0,
+    )
+    assert cost_panel.border_style == "medium_purple4"
+
+    q_panel = render_agent_question_panel(question)
+    assert q_panel.border_style == "bright_magenta"
+
+    # Thinking progress updates across lifecycle events and pauses on user input
+    buf = io.StringIO()
+    con = Console(file=buf, width=100, force_terminal=True)
+    progress = CliThinkingProgress(con, enabled=True)
+    cb = _make_cli_event_callback(con, progress=progress)
+    with progress:
+        assert progress.active is True
+        cb("route", {"mode": "coordinator", "domain": "packages", "pipeline_template": "package_lifecycle"})
+        assert "coordinator" in progress.current_message
+        cb("STAGE_STARTED", {"stage": "scaffold_or_edit", "role": "junior_coder", "kind": "agent"})
+        assert "junior_coder" in progress.current_message
+        cb("AGENT_INTENT", {"role": "junior_coder", "summary": "Checking upstream version"})
+        assert "Checking upstream version" in progress.current_message
+        cb("TOOL_CALL_STARTED", {"tool": "just_pkg_verify", "args": "pkg_name=zlib"})
+        assert "Running just_pkg_verify" in progress.current_message
+        cb("TASK_WAITING_FOR_INPUT", {"content": "Proceed?"})
+        assert progress.active is False
+        progress.resume("Thinking…")
+        assert progress.active is True
+    assert progress.active is False
+
+
+
 
 
 

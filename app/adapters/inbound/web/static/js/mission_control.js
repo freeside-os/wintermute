@@ -1,0 +1,776 @@
+(function () {
+  "use strict";
+
+  // ---------------------------------------------------------------------------
+  // Helpers
+  // ---------------------------------------------------------------------------
+  function getCsrfToken() {
+    const meta = document.querySelector('meta[name="csrf-token"]');
+    if (meta && meta.content) return meta.content;
+    const match = document.cookie.match(/(?:^|;\s*)wintermute_csrf=([^;]+)/);
+    return match ? decodeURIComponent(match[1]) : "";
+  }
+
+  function debounce(fn, ms) {
+    let t = null;
+    return function () {
+      clearTimeout(t);
+      t = setTimeout(fn, ms);
+    };
+  }
+
+  // Keep in sync with _event_category() in rendering.py
+  const NOISE_EVENTS = new Set(["COST_TICK", "SCHEDULER_UPDATE", "STARTUP_RECONCILED"]);
+  const ERROR_MARKERS = ["FAIL", "ERROR", "ESCALAT", "REJECT", "BLOCKED"];
+  const FLOW_PREFIXES = ["STAGE_", "GATE_", "WORK_UNIT_", "TASK_", "READY_", "REVIEW_", "BUDGET_", "PAUSED"];
+  function eventCategory(eventType) {
+    const et = String(eventType || "").toUpperCase();
+    if (ERROR_MARKERS.some((m) => et.includes(m))) return "error";
+    if (et.startsWith("NETWORK_")) return "network";
+    if (NOISE_EVENTS.has(et)) return "noise";
+    if (FLOW_PREFIXES.some((p) => et.startsWith(p))) return "flow";
+    if (et.startsWith("TOOL_") || et.startsWith("AGENT_")) return "tool";
+    return "other";
+  }
+
+  function toast(message, tone) {
+    let host = document.getElementById("wm-toasts");
+    if (!host) {
+      host = document.createElement("div");
+      host.id = "wm-toasts";
+      host.setAttribute("role", "status");
+      host.setAttribute("aria-live", "polite");
+      document.body.appendChild(host);
+    }
+    const el = document.createElement("div");
+    el.className = "wm-toast wm-tone-" + (tone || "err");
+    el.textContent = message;
+    host.appendChild(el);
+    setTimeout(() => el.remove(), 6000);
+  }
+
+  // ---------------------------------------------------------------------------
+  // HTMX integration: CSRF header + surfaced errors
+  // ---------------------------------------------------------------------------
+  document.addEventListener("htmx:configRequest", function (event) {
+    const verb = (event.detail.verb || "get").toUpperCase();
+    if (verb !== "GET" && verb !== "HEAD" && verb !== "OPTIONS") {
+      const token = getCsrfToken();
+      if (token) event.detail.headers["X-CSRF-Token"] = token;
+    }
+  });
+
+  document.addEventListener("htmx:responseError", function (event) {
+    const xhr = event.detail.xhr;
+    let msg = "Request failed (" + (xhr ? xhr.status : "?") + ")";
+    try {
+      const body = JSON.parse(xhr.responseText);
+      if (body && body.error) msg = body.error;
+    } catch (_e) { /* non-JSON body */ }
+    toast(msg, "err");
+  });
+
+  document.addEventListener("htmx:afterSwap", function (event) {
+    scrollChatToEnd();
+    // Close any menu whose action just fired.
+    document.querySelectorAll("details.wm-menu[open]").forEach((d) => d.removeAttribute("open"));
+    // When a mutating header action (Resume/Pause/Cancel/etc.) completes, refresh the sidebar too.
+    if (
+      event.detail &&
+      event.detail.target &&
+      event.detail.target.id === "session-header" &&
+      event.detail.requestConfig &&
+      event.detail.requestConfig.verb !== "get" &&
+      window.htmx
+    ) {
+      htmx.trigger("#wm-shell-status", "wm:refresh");
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Invoker Commands polyfill (dialog[command="show-modal"|"close"])
+  // ---------------------------------------------------------------------------
+  if (!("commandForElement" in HTMLButtonElement.prototype)) {
+    document.addEventListener("click", function (event) {
+      const btn = event.target.closest("button[command][commandfor]");
+      if (!btn) return;
+      const target = document.getElementById(btn.getAttribute("commandfor"));
+      if (!target || typeof target.showModal !== "function") return;
+      const cmd = btn.getAttribute("command");
+      if (cmd === "show-modal") target.showModal();
+      else if (cmd === "close" || cmd === "request-close") target.close();
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Global click behaviours: copy chips, row links, menu dismissal
+  // ---------------------------------------------------------------------------
+  document.addEventListener("click", function (event) {
+    const copyEl = event.target.closest("[data-copy]");
+    if (copyEl) {
+      event.preventDefault();
+      const text = copyEl.getAttribute("data-copy");
+      const done = () => {
+        copyEl.setAttribute("data-copied", "");
+        setTimeout(() => copyEl.removeAttribute("data-copied"), 1200);
+      };
+      if (navigator.clipboard) navigator.clipboard.writeText(text).then(done, () => { });
+      return;
+    }
+
+    const row = event.target.closest("tr[data-href]");
+    if (row && !event.target.closest("a, button, input, select, textarea, label, form")) {
+      if (event.ctrlKey || event.metaKey) window.open(row.dataset.href, "_blank");
+      else window.location.href = row.dataset.href;
+      return;
+    }
+
+    document.querySelectorAll("details.wm-menu[open]").forEach(function (d) {
+      if (!d.contains(event.target)) d.removeAttribute("open");
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Keyboard: Ctrl+Enter submit, Ctrl+K palette, Esc closes menus
+  // ---------------------------------------------------------------------------
+  document.addEventListener("keydown", function (event) {
+    if (event.isComposing) return;
+    const target = event.target;
+    if (
+      target && target.tagName === "TEXTAREA" && target.dataset.enterSubmit === "true" &&
+      event.key === "Enter" && (event.ctrlKey || event.metaKey)
+    ) {
+      const form = target.closest("form");
+      if (form) {
+        event.preventDefault();
+        form.requestSubmit();
+      }
+      return;
+    }
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+      event.preventDefault();
+      Palette.open();
+      return;
+    }
+    if (event.key === "Escape") {
+      document.querySelectorAll("details.wm-menu[open]").forEach((d) => d.removeAttribute("open"));
+    }
+  });
+
+  function scrollChatToEnd() {
+    document.querySelectorAll("[data-autoscroll]").forEach((el) => { el.scrollTop = el.scrollHeight; });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Session detail: live event stream + debounced panel refresh
+  // ---------------------------------------------------------------------------
+  const REFRESH_PANELS = /^(SCHEDULER_UPDATE|STAGE_|GATE_|WORK_UNIT_|TASK_|READY_|REVIEW_|BUDGET_|PAUSED|COST_TICK)/;
+  const REFRESH_CHAT = /^(SCHEDULER_UPDATE|TASK_|READY_|REVIEW_)/;
+  let pendingChat = false;
+
+  function sessionId() {
+    const root = document.querySelector("[data-session-id]");
+    return root ? root.getAttribute("data-session-id") : null;
+  }
+
+  function busyIn(selector) {
+    const el = document.querySelector(selector);
+    if (!el) return true;
+    const active = document.activeElement;
+    if (active && el.contains(active) && active.matches("input, textarea, select")) {
+      return true;
+    }
+    return !!el.querySelector("details.wm-menu[open]");
+  }
+
+  const refreshPanels = debounce(function () {
+    const id = sessionId();
+    if (!id || !window.htmx || document.hidden) return;
+    const base = "/sessions/" + encodeURIComponent(id) + "?partial=";
+    if (!busyIn("#session-header")) {
+      htmx.ajax("GET", base + "header", { target: "#session-header", swap: "outerHTML" });
+    }
+    htmx.ajax("GET", base + "work_units", { target: "#work-units-panel", swap: "outerHTML" });
+    if (pendingChat && !busyIn("#chat-log")) {
+      pendingChat = false;
+      htmx.ajax("GET", base + "chat_log", { target: "#chat-log", swap: "outerHTML" });
+    }
+    htmx.trigger("#wm-shell-status", "wm:refresh");
+  }, 400);
+
+  document.addEventListener("htmx:sseMessage", function (event) {
+    const stream = document.getElementById("wm-event-stream");
+    if (!stream || !event.detail || !event.detail.data) return;
+    let parsed;
+    try {
+      parsed = JSON.parse(event.detail.data);
+    } catch (_err) {
+      return; // malformed frame
+    }
+    const etype = parsed.event_type || "EVENT";
+    const cat = eventCategory(etype);
+    const ts = String(parsed.timestamp || "").replace("T", " ").slice(11, 19);
+    const content =
+      parsed.content ||
+      (parsed.payload && (parsed.payload.content || parsed.payload.summary || parsed.payload.tool)) ||
+      JSON.stringify(parsed.payload || {});
+
+    const container = stream.parentElement;
+    const atTop = container.scrollTop < 40;
+
+    const line = document.createElement("div");
+    line.className = "wm-event-line wm-ev-" + cat;
+    line.dataset.cat = cat;
+    const tsSpan = document.createElement("span");
+    tsSpan.className = "wm-faint";
+    tsSpan.textContent = ts;
+    const typeSpan = document.createElement("span");
+    typeSpan.className = "wm-ev-type";
+    typeSpan.textContent = etype;
+    const bodySpan = document.createElement("span");
+    bodySpan.textContent = String(content).slice(0, 600);
+    line.append(tsSpan, typeSpan, bodySpan);
+    stream.prepend(line);
+    while (stream.children.length > 500) stream.removeChild(stream.lastChild);
+    if (atTop) container.scrollTop = 0;
+
+    document.dispatchEvent(new CustomEvent("wm:event", { detail: { cat: cat, type: etype } }));
+
+    if (REFRESH_PANELS.test(etype)) {
+      if (REFRESH_CHAT.test(etype)) pendingChat = true;
+      refreshPanels();
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Alpine components
+  // ---------------------------------------------------------------------------
+  document.addEventListener("alpine:init", function () {
+    window.Alpine.data("wmSession", function (opts) {
+      const storeKey = "wm:session:" + opts.taskId;
+      return {
+        sel: "",
+        diffOpen: !!opts.defaultDiffOpen,
+        logs: {},
+        init() {
+          this.$el.setAttribute("data-session-id", opts.taskId);
+          const hash = (location.hash.match(/wu=([\w-]+)/) || [])[1];
+          let saved = null;
+          try { saved = localStorage.getItem(storeKey); } catch (_e) { /* storage disabled */ }
+          const exists = (id) => id && document.querySelector('[data-wu-id="' + CSS.escape(id) + '"]');
+          this.sel = [hash, saved, opts.defaultWu].find(exists) || opts.defaultWu || "";
+          this.$nextTick(() => scrollChatToEnd());
+          // Safety-net poll for cross-process / missed-SSE state transitions while visible.
+          setInterval(() => {
+            if (!document.hidden && sessionId() === opts.taskId) {
+              pendingChat = true;
+              refreshPanels();
+            }
+          }, 5000);
+        },
+        select(id) {
+          this.sel = id;
+          try { localStorage.setItem(storeKey, id); } catch (_e) { /* ignore */ }
+          history.replaceState(null, "", "#wu=" + id);
+        },
+        loadLogs(id) {
+          if (this.logs[id]) return;
+          fetch("/api/work-units/" + encodeURIComponent(id) + "/logs")
+            .then((r) => r.json())
+            .then((d) => { this.logs[id] = d.logs || d.error || "No logs recorded."; })
+            .catch(() => { this.logs[id] = "Failed to load logs."; });
+        },
+      };
+    });
+
+    window.Alpine.data("wmEventDrawer", function () {
+      const storeKey = "wm:event-filters";
+      const defaults = { network: true, noise: true };
+      let hidden = defaults;
+      try { hidden = JSON.parse(localStorage.getItem(storeKey)) || defaults; } catch (_e) { /* ignore */ }
+      return {
+        open: false,
+        hidden: hidden,
+        total: 0,
+        errors: 0,
+        cats: [
+          { id: "flow", label: "Pipeline" },
+          { id: "tool", label: "Tools" },
+          { id: "error", label: "Errors" },
+          { id: "network", label: "Network" },
+          { id: "noise", label: "Cost/sched" },
+          { id: "other", label: "Other" },
+        ],
+        init() {
+          const lines = this.$el.querySelectorAll(".wm-event-line");
+          this.total = lines.length;
+          this.errors = this.$el.querySelectorAll(".wm-ev-error").length;
+          document.addEventListener("wm:event", (e) => {
+            this.total += 1;
+            if (e.detail.cat === "error") {
+              this.errors += 1;
+              this.$el.open = true; // errors pop the drawer
+            }
+          });
+        },
+        toggle(id) {
+          this.hidden[id] = !this.hidden[id];
+          try { localStorage.setItem(storeKey, JSON.stringify(this.hidden)); } catch (_e) { /* ignore */ }
+        },
+        classes() {
+          return Object.keys(this.hidden).filter((k) => this.hidden[k]).map((k) => "hide-" + k).join(" ");
+        },
+        scrollToEnd() {
+          const s = this.$el.querySelector(".wm-events-stream");
+          if (s) s.scrollTop = s.scrollHeight;
+        },
+      };
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Command palette (Ctrl+K)
+  // ---------------------------------------------------------------------------
+  const STATIC_COMMANDS = [
+    { label: "Sessions", href: "/sessions", group: "Go to" },
+    { label: "Sessions needing attention", href: "/sessions?group=attention", group: "Go to" },
+    { label: "Operations — locks & worktrees", href: "/admin/operations", group: "Go to" },
+    { label: "Budget & pricing", href: "/admin/budget", group: "Go to" },
+    { label: "Memory", href: "/admin/memory", group: "Go to" },
+    { label: "Platform", href: "/admin/platform", group: "Go to" },
+    { label: "New session…", href: "/sessions?new=1", group: "Actions" },
+  ];
+
+  const Palette = {
+    dialog: null, input: null, list: null, items: [], active: 0, seq: 0,
+    setup() {
+      this.dialog = document.getElementById("wm-palette");
+      if (!this.dialog) return;
+      this.input = this.dialog.querySelector("input");
+      this.list = this.dialog.querySelector(".wm-palette-list");
+      this.input.addEventListener("input", debounce(() => this.search(), 120));
+      this.input.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowDown") { e.preventDefault(); this.move(1); }
+        else if (e.key === "ArrowUp") { e.preventDefault(); this.move(-1); }
+        else if (e.key === "Enter") {
+          e.preventDefault();
+          const it = this.items[this.active];
+          if (it) window.location.href = it.href;
+        }
+      });
+      this.dialog.addEventListener("click", (e) => { if (e.target === this.dialog) this.dialog.close(); });
+      document.querySelectorAll("[data-palette-open]").forEach((b) => b.addEventListener("click", () => this.open()));
+    },
+    open() {
+      if (!this.dialog) return;
+      this.input.value = "";
+      this.render(STATIC_COMMANDS);
+      this.dialog.showModal();
+      this.input.focus();
+      this.search();
+    },
+    move(d) {
+      if (!this.items.length) return;
+      this.active = (this.active + d + this.items.length) % this.items.length;
+      this.highlight();
+    },
+    highlight() {
+      this.list.querySelectorAll("a").forEach((a, i) => {
+        a.setAttribute("aria-selected", i === this.active ? "true" : "false");
+        if (i === this.active) a.scrollIntoView({ block: "nearest" });
+      });
+    },
+    search() {
+      const q = this.input.value.trim().toLowerCase();
+      const statics = STATIC_COMMANDS.filter((c) => !q || c.label.toLowerCase().includes(q));
+      const mySeq = ++this.seq;
+      fetch("/api/sessions?limit=8" + (q ? "&q=" + encodeURIComponent(q) : ""))
+        .then((r) => r.json())
+        .then((d) => {
+          if (mySeq !== this.seq) return;
+          const sessions = (d.sessions || []).map((s) => ({
+            label: s.title, hint: s.status.toLowerCase().replace(/_/g, " "),
+            href: "/sessions/" + s.id, group: q ? "Sessions" : "Recent sessions",
+          }));
+          this.render(statics.concat(sessions));
+        })
+        .catch(() => this.render(statics));
+    },
+    render(items) {
+      this.items = items;
+      this.active = 0;
+      this.list.textContent = "";
+      let group = null;
+      items.forEach((it) => {
+        if (it.group !== group) {
+          group = it.group;
+          const g = document.createElement("li");
+          g.className = "wm-palette-group";
+          g.textContent = group;
+          this.list.appendChild(g);
+        }
+        const li = document.createElement("li");
+        const a = document.createElement("a");
+        a.href = it.href;
+        a.textContent = it.label;
+        if (it.hint) {
+          const h = document.createElement("span");
+          h.className = "wm-faint";
+          h.textContent = it.hint;
+          a.appendChild(h);
+        }
+        li.appendChild(a);
+        this.list.appendChild(li);
+      });
+      if (!items.length) {
+        const li = document.createElement("li");
+        li.className = "wm-palette-group";
+        li.textContent = "No matches";
+        this.list.appendChild(li);
+      }
+      this.highlight();
+    },
+  };
+
+  // ---------------------------------------------------------------------------
+  // Inline diff review comments (persisted per session, batch-submitted)
+  // ---------------------------------------------------------------------------
+  const DiffReview = {
+    panel() {
+      return document.getElementById("diff-review-panel");
+    },
+    taskId() {
+      const p = this.panel();
+      return p ? p.getAttribute("data-diff-review") : null;
+    },
+    key(id) {
+      return "wm:diff-comments:" + id;
+    },
+    load(id) {
+      if (!id) return [];
+      try {
+        const raw = localStorage.getItem(this.key(id));
+        const arr = raw ? JSON.parse(raw) : [];
+        return Array.isArray(arr) ? arr : [];
+      } catch (_e) {
+        return [];
+      }
+    },
+    save(id, list) {
+      if (!id) return;
+      try {
+        if (list.length) localStorage.setItem(this.key(id), JSON.stringify(list));
+        else localStorage.removeItem(this.key(id));
+      } catch (_e) { /* storage disabled */ }
+    },
+    locLabel(c) {
+      const path = c.repo ? c.repo + "/" + c.file : c.file;
+      return c.line ? path + ":" + c.line : path;
+    },
+    findRow(panel, c) {
+      const rows = panel.querySelectorAll("tr[data-diff-line]");
+      for (const r of rows) {
+        if (
+          r.dataset.repo === (c.repo || "") &&
+          r.dataset.file === (c.file || "") &&
+          r.dataset.line === String(c.line || "") &&
+          r.dataset.side === (c.side || "new")
+        ) {
+          return r;
+        }
+      }
+      return null;
+    },
+    makeCard(c) {
+      const card = document.createElement("div");
+      card.className = "wm-dc-card";
+      card.dataset.dcId = c.id;
+
+      const head = document.createElement("div");
+      head.className = "wm-dc-card-head";
+      const loc = document.createElement("span");
+      loc.className = "wm-mono";
+      loc.textContent = this.locLabel(c) + (c.side === "old" ? " (removed)" : "");
+      const btns = document.createElement("span");
+      btns.className = "wm-dc-actions";
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "wm-btn-ghost wm-btn-sm";
+      editBtn.textContent = "Edit";
+      editBtn.dataset.dcEdit = c.id;
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "wm-btn-ghost wm-btn-sm";
+      delBtn.textContent = "Remove";
+      delBtn.dataset.dcRemove = c.id;
+
+      btns.append(editBtn, delBtn);
+      head.append(loc, btns);
+
+      const body = document.createElement("div");
+      body.className = "wm-dc-card-body";
+      body.textContent = c.body;
+
+      card.append(head, body);
+      return card;
+    },
+    hydrate() {
+      const panel = this.panel();
+      const id = this.taskId();
+      if (!panel || !id) return;
+
+      panel.querySelectorAll("tr.wm-dc-saved").forEach((el) => el.remove());
+      const list = this.load(id);
+
+      const bar = document.getElementById("wm-diff-review-bar");
+      const countEl = document.getElementById("wm-dc-count");
+      const orphansEl = document.getElementById("wm-dc-orphans");
+
+      const orphans = [];
+      list.forEach((c) => {
+        const anchor = this.findRow(panel, c);
+        if (!anchor) {
+          orphans.push(c);
+          return;
+        }
+        let after = anchor;
+        while (after.nextElementSibling && after.nextElementSibling.classList.contains("wm-dc-saved")) {
+          after = after.nextElementSibling;
+        }
+        const tr = document.createElement("tr");
+        tr.className = "wm-dc-row wm-dc-saved";
+        const td = document.createElement("td");
+        td.colSpan = 3;
+        td.appendChild(this.makeCard(c));
+        tr.appendChild(td);
+        after.insertAdjacentElement("afterend", tr);
+      });
+
+      if (bar && countEl) {
+        bar.hidden = list.length === 0;
+        countEl.textContent = list.length + (list.length === 1 ? " comment" : " comments");
+      }
+      if (orphansEl) {
+        orphansEl.textContent = "";
+        orphansEl.hidden = orphans.length === 0;
+        orphans.forEach((c) => orphansEl.appendChild(this.makeCard(c)));
+      }
+    },
+    openComposer(anchorRow, existing) {
+      const panel = this.panel();
+      const id = this.taskId();
+      if (!panel || !id || !anchorRow) return;
+      panel.querySelectorAll("tr.wm-dc-composer-row").forEach((el) => el.remove());
+
+      const tr = document.createElement("tr");
+      tr.className = "wm-dc-row wm-dc-composer-row";
+      const td = document.createElement("td");
+      td.colSpan = 3;
+
+      const box = document.createElement("div");
+      box.className = "wm-dc-composer";
+
+      const ta = document.createElement("textarea");
+      ta.placeholder = "Write a review comment for this line… (Ctrl+Enter to save)";
+      ta.value = existing ? existing.body : "";
+
+      const actions = document.createElement("div");
+      actions.className = "wm-dc-actions";
+
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "wm-btn-ghost wm-btn-sm";
+      cancelBtn.textContent = "Cancel";
+      cancelBtn.addEventListener("click", () => tr.remove());
+
+      const saveBtn = document.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.className = "wm-btn-sm";
+      saveBtn.textContent = existing ? "Save comment" : "Add comment";
+
+      const commit = () => {
+        const text = ta.value.trim();
+        if (!text) return;
+        const list = this.load(id);
+        if (existing) {
+          const item = list.find((x) => x.id === existing.id);
+          if (item) item.body = text;
+        } else {
+          const codeCell = anchorRow.querySelector(".wm-dl-code");
+          const snippet = codeCell ? codeCell.textContent.trim().slice(0, 140) : "";
+          list.push({
+            id: "dc_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 6),
+            repo: anchorRow.dataset.repo || "",
+            file: anchorRow.dataset.file || "",
+            line: anchorRow.dataset.line || "",
+            side: anchorRow.dataset.side || "new",
+            snippet: snippet,
+            body: text,
+          });
+        }
+        this.save(id, list);
+        tr.remove();
+        this.hydrate();
+      };
+
+      saveBtn.addEventListener("click", commit);
+      ta.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+          e.preventDefault();
+          commit();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          tr.remove();
+        }
+      });
+
+      actions.append(cancelBtn, saveBtn);
+      box.append(ta, actions);
+      td.appendChild(box);
+      tr.appendChild(td);
+
+      let insertAfter = anchorRow;
+      while (insertAfter.nextElementSibling && insertAfter.nextElementSibling.classList.contains("wm-dc-saved")) {
+        insertAfter = insertAfter.nextElementSibling;
+      }
+      insertAfter.insertAdjacentElement("afterend", tr);
+      ta.focus();
+    },
+    formatMarkdown(list, note) {
+      const grouped = new Map();
+      list.forEach((c) => {
+        const key = c.repo ? c.repo + "/" + c.file : c.file;
+        if (!grouped.has(key)) grouped.set(key, []);
+        grouped.get(key).push(c);
+      });
+      const out = ["Please address the following diff review comments:"];
+      grouped.forEach((items, path) => {
+        out.push("", "### `" + path + "`");
+        items.forEach((c) => {
+          const loc = c.line ? "Line " + c.line + (c.side === "old" ? " (removed)" : "") : "General";
+          const code = c.snippet ? " (`" + c.snippet.replace(/`/g, "'") + "`)" : "";
+          out.push("- **" + loc + "**" + code + ":");
+          c.body.split("\n").forEach((ln) => out.push("  " + ln));
+        });
+      });
+      if (note) {
+        out.push("", "### Additional notes", note);
+      }
+      return out.join("\n");
+    },
+    async submit(btn) {
+      const id = this.taskId();
+      if (!id) return;
+      const list = this.load(id);
+      if (!list.length) return;
+      const noteInput = document.getElementById("wm-dc-note");
+      const note = noteInput ? noteInput.value.trim() : "";
+      const feedback = this.formatMarkdown(list, note);
+
+      const prevText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "Submitting…";
+      try {
+        const resp = await fetch("/api/sessions/" + encodeURIComponent(id) + "/request-changes", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CSRF-Token": getCsrfToken(),
+          },
+          body: JSON.stringify({ feedback: feedback }),
+        });
+        if (!resp.ok) {
+          let errMsg = "Failed to submit review (" + resp.status + ")";
+          try {
+            const errJson = await resp.json();
+            if (errJson && errJson.error) errMsg = errJson.error;
+          } catch (_e) { /* non-JSON */ }
+          toast(errMsg, "err");
+          return;
+        }
+        const n = list.length;
+        this.save(id, []);
+        if (noteInput) noteInput.value = "";
+        this.hydrate();
+        toast("Submitted " + n + (n === 1 ? " review comment" : " review comments") + " to agent.", "ok");
+        pendingChat = true;
+        refreshPanels();
+      } catch (_err) {
+        toast("Network error while submitting review comments.", "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = prevText;
+      }
+    },
+    setup() {
+      this.hydrate();
+      document.addEventListener("htmx:afterSwap", (e) => {
+        if (e.detail && e.detail.target && (e.detail.target.id === "diff-review-panel" || e.detail.target.querySelector?.("#diff-review-panel"))) {
+          this.hydrate();
+        }
+      });
+      document.addEventListener("click", (e) => {
+        const addBtn = e.target.closest("[data-add-diff-comment]");
+        if (addBtn) {
+          e.preventDefault();
+          const row = addBtn.closest("tr[data-diff-line]");
+          if (row) this.openComposer(row, null);
+          return;
+        }
+        const rmBtn = e.target.closest("[data-dc-remove]");
+        if (rmBtn) {
+          const id = this.taskId();
+          const cid = rmBtn.getAttribute("data-dc-remove");
+          if (id && cid) {
+            this.save(id, this.load(id).filter((c) => c.id !== cid));
+            this.hydrate();
+          }
+          return;
+        }
+        const editBtn = e.target.closest("[data-dc-edit]");
+        if (editBtn) {
+          const id = this.taskId();
+          const panel = this.panel();
+          const cid = editBtn.getAttribute("data-dc-edit");
+          if (id && panel && cid) {
+            const item = this.load(id).find((c) => c.id === cid);
+            if (item) {
+              const anchor = this.findRow(panel, item);
+              if (anchor) this.openComposer(anchor, item);
+            }
+          }
+          return;
+        }
+        if (e.target.closest("[data-dc-clear]")) {
+          const id = this.taskId();
+          if (id) {
+            this.save(id, []);
+            const noteInput = document.getElementById("wm-dc-note");
+            if (noteInput) noteInput.value = "";
+            this.hydrate();
+          }
+          return;
+        }
+        const submitBtn = e.target.closest("[data-dc-submit]");
+        if (submitBtn) {
+          this.submit(submitBtn);
+        }
+      });
+    },
+  };
+
+  document.addEventListener("DOMContentLoaded", function () {
+    Palette.setup();
+    DiffReview.setup();
+    // /sessions?new=1 opens the New Session dialog directly.
+    if (new URLSearchParams(location.search).get("new") === "1") {
+      const dlg = document.getElementById("new-session-dialog");
+      if (dlg) dlg.showModal();
+    }
+  });
+
+  // Exposed for templates (e.g. bulk prune button).
+  window.wm = { getCsrfToken: getCsrfToken, toast: toast };
+})();

@@ -1,0 +1,124 @@
+{% extends "base.html" %}
+{% import "partials/_ui.html" as ui %}
+{% block title %}Platform — Wintermute{% endblock %}
+{% block content %}
+<div class="wm-page" x-data="{ tab: new URLSearchParams(location.search).has('role') ? 'tools' : (location.hash.slice(1) || 'roles') }"
+     x-effect="history.replaceState(null, '', '#' + tab)">
+  <div class="wm-page-head">
+    <div>
+      <h1>Platform</h1>
+      <p>Read-only view of configured models, agent roles, pipelines, tools, and skills</p>
+    </div>
+  </div>
+
+  <div class="wm-tabs" role="tablist">
+    {% for id, label, n in [("roles", "Agent roles", agents | length), ("models", "Models", models | length), ("pipelines", "Pipelines", pipelines | length), ("tools", "Tools", tools | length), ("skills", "Skills", skills | length)] %}
+    <button type="button" class="wm-tab" role="tab" x-bind:aria-selected="tab === '{{ id }}'" x-on:click="tab = '{{ id }}'">{{ label }} <span class="wm-count">{{ n }}</span></button>
+    {% endfor %}
+  </div>
+
+  <section x-show="tab === 'roles'" x-cloak>
+    <div class="table-wrapper">
+      <table>
+        <thead><tr><th>Role</th><th>Model</th><th>Thinking</th><th class="wm-num">Token cap</th><th>Skills</th><th>Subagents</th></tr></thead>
+        <tbody>
+          {% for a in agents %}
+          <tr>
+            <td>
+              <div class="wm-title-cell">
+                <span class="wm-mono" style="font-weight: 600;">{{ a.role }}</span>
+                {% if a.description %}<span class="wm-sub">{{ a.description | compact(80) }}</span>{% endif %}
+              </div>
+            </td>
+            <td><span class="wm-chip wm-mono">{{ a.model }}</span>{% if a.read_only %} <span class="wm-chip">read-only</span>{% endif %}</td>
+            <td class="wm-muted">{{ a.thinking_level or "–" }}</td>
+            <td class="wm-num wm-mono">{{ a.max_total_tokens | tokens_short }}</td>
+            <td>
+              <div class="wm-chips">
+                {% for s in a.skills[:3] %}<span class="wm-chip">{{ s }}</span>{% endfor %}
+                {% if a.skills | length > 3 %}<span class="wm-chip" title="{{ a.skills[3:] | join(', ') }}">+{{ a.skills | length - 3 }}</span>{% endif %}
+                {% if not a.skills %}<span class="wm-faint">–</span>{% endif %}
+              </div>
+            </td>
+            <td class="wm-mono wm-muted wm-small">{{ a.allowed_subagents | join(", ") or "–" }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section x-show="tab === 'models'" x-cloak>
+    <div class="table-wrapper">
+      <table>
+        <thead><tr><th>Alias</th><th>Provider</th><th>Model ID</th><th>Endpoint</th></tr></thead>
+        <tbody>
+          {% for m in models %}
+          <tr>
+            <td class="wm-mono" style="font-weight: 600;">{{ m.alias }}</td>
+            <td>{{ m.provider }}{% if m.is_local %} <span class="wm-chip">local</span>{% endif %}</td>
+            <td class="wm-mono">{{ m.model }}</td>
+            <td class="wm-mono wm-faint wm-small">{{ m.base_url or "provider default" }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section x-show="tab === 'pipelines'" x-cloak>
+    {% for tpl in pipelines %}
+    <div class="wm-card">
+      <div class="wm-card-head">
+        <h2 class="wm-mono">{{ tpl.name }}</h2>
+        <span class="wm-faint wm-small">max {{ tpl.max_retries_per_gate }} retries per gate</span>
+      </div>
+      {% if tpl.description %}<p class="wm-muted wm-small">{{ tpl.description }}</p>{% endif %}
+      <div class="wm-pipeline">
+        {% for st in tpl.stages %}
+        <span class="wm-chip" title="{{ st.kind }}{% if st.validators %} · validators: {{ st.validators | join(', ') }}{% endif %}{% if st.on_fail_goto %} · on fail → {{ st.on_fail_goto }}{% endif %}">
+          <strong class="wm-mono">{{ st.name }}</strong>
+          <span class="wm-faint">{{ st.role or st.kind }}</span>
+        </span>
+        {% if not loop.last %}{{ ui.icon("chevron-right", 12) }}{% endif %}
+        {% endfor %}
+      </div>
+    </div>
+    {% endfor %}
+  </section>
+
+  <section x-show="tab === 'tools'" x-cloak>
+    <form class="wm-toolbar" method="GET" action="/admin/platform">
+      <label for="plat-role" class="visually-hidden">Role</label>
+      <select id="plat-role" name="role" class="wm-select-chip" onchange="this.form.requestSubmit()">
+        {% for r in roles %}<option value="{{ r }}" {% if selected_role == r %}selected{% endif %}>{{ r }}</option>{% endfor %}
+      </select>
+      <label for="plat-domain" class="visually-hidden">Domain</label>
+      <select id="plat-domain" name="domain" class="wm-select-chip" onchange="this.form.requestSubmit()">
+        <option value="">All domains</option>
+        {% for d in domains %}<option value="{{ d }}" {% if selected_domain == d %}selected{% endif %}>{{ d }}</option>{% endfor %}
+      </select>
+      <span class="wm-faint wm-small">Tools synthesized for <strong>{{ selected_role }}</strong>{% if selected_domain %} in {{ selected_domain }}{% endif %}</span>
+    </form>
+    <div class="table-wrapper">
+      <table>
+        <thead><tr><th>Tool</th><th>Description</th></tr></thead>
+        <tbody>
+          {% for t in tools %}<tr><td class="wm-mono wm-nowrap">{{ t.name }}</td><td class="wm-muted">{{ t.doc }}</td></tr>{% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section x-show="tab === 'skills'" x-cloak>
+    <div class="table-wrapper">
+      <table>
+        <thead><tr><th>Skill</th><th>Description</th></tr></thead>
+        <tbody>
+          {% for s in skills %}<tr><td class="wm-mono wm-nowrap">{{ s.name }}</td><td class="wm-muted">{{ s.description }}</td></tr>{% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+</div>
+{% endblock %}

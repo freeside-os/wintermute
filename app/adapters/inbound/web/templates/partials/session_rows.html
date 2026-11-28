@@ -1,0 +1,39 @@
+{% import "partials/_ui.html" as ui %}
+{% if not sessions %}
+<tr>
+  <td colspan="6"><div class="wm-empty">{{ ui.icon("sessions", 22) }}<span>No sessions match these filters.</span></div></td>
+</tr>
+{% else %}
+{% for s in sessions %}
+{%- set resumable = s.status in ["PAUSED", "PAUSED_BUDGET", "FAILED", "CANCELLED"] -%}
+{%- set terminal = s.status in ["COMPLETED", "CANCELLED", "FAILED"] -%}
+<tr class="wm-row-tone wm-tone-{{ s.status | tone }}" data-href="/sessions/{{ s.id }}">
+  <td>
+    <div class="wm-title-cell">
+      <a href="/sessions/{{ s.id }}">{{ s.title | compact(90) }}</a>
+      <span class="wm-sub">
+        <span>{{ s.domain or "auto" }}</span><span>·</span><span>{{ s.mode }}</span>
+        {% if s.message_count %}<span>·</span><span>{{ s.message_count }} msg{{ "s" if s.message_count != 1 }}</span>{% endif %}
+        {{ ui.id_chip(s.id) }}
+      </span>
+    </div>
+  </td>
+  <td class="wm-nowrap">
+    {{ ui.status(s.status) }}
+    {% if s.active_owner == "running" %}<span class="wm-dot wm-pulse wm-tone-run" title="Executing now" style="margin-inline-start: 0.3rem;"></span>{% endif %}
+  </td>
+  <td class="wm-num">{{ s.work_unit_count or "–" }}</td>
+  <td class="wm-num wm-mono">{{ s.total_usd | usd2 }}</td>
+  <td class="wm-num wm-muted">{{ ui.ago(s.updated_at) }}</td>
+  <td class="wm-num wm-nowrap">
+    {% if resumable %}
+    <button type="button" class="wm-btn-sm"
+            hx-post="/api/sessions/{{ s.id }}/resume?from=list" hx-swap="none">{{ ui.icon("play", 13) }} Resume</button>
+    {% elif not terminal %}
+    <button type="button" class="wm-btn-ghost wm-btn-sm"
+            hx-post="/api/sessions/{{ s.id }}/pause?from=list" hx-swap="none">{{ ui.icon("pause", 13) }} Pause</button>
+    {% endif %}
+  </td>
+</tr>
+{% endfor %}
+{% endif %}

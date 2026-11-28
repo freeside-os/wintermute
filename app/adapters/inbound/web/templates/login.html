@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}Sign in — Wintermute{% endblock %}
+{% block body_class %}wm-bare{% endblock %}
+{% block shell %}{% endblock %}
+{% block content %}
+<div class="wm-login">
+  <article class="wm-card">
+    <div class="wm-brand" style="padding: 0; margin-block-end: 1rem;"><span class="wm-brand-mark" aria-hidden="true"></span><span>Wintermute</span></div>
+    <h1 style="font-size: 1.1rem; margin-block-end: 0.3rem;">Sign in to Mission Control</h1>
+    <p class="wm-muted wm-small">Enter the configured <code>WINTERMUTE_WEB_TOKEN</code>.</p>
+    {% if error %}
+    <div class="wm-banner wm-tone-err" role="alert" style="margin-block-end: 0.75rem;">{{ error }}</div>
+    {% endif %}
+    <form method="POST" action="/login">
+      <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+      <input type="hidden" name="next" value="{{ next_url }}">
+      <label for="login-token">Access token</label>
+      <input id="login-token" name="token" type="password" autocomplete="current-password" required autofocus>
+      <button type="submit">Sign in</button>
+    </form>
+  </article>
+</div>
+{% endblock %}

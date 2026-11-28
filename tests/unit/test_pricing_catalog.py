@@ -6,7 +6,7 @@ import pytest
 
 from app.adapters.outbound.pricing_catalog import PricingCatalogAdapter
 from app.adapters.outbound.sqlite_storage import SQLiteStorageAdapter
-from app.bootstrap.config import load_config
+from app.bootstrap.config import ModelProfile, load_config
 
 
 @pytest.mark.asyncio
@@ -17,7 +17,14 @@ async def test_local_models_resolve_zero_cost(tmp_path: Path):
     await storage.initialize()
 
     adapter = PricingCatalogAdapter(config=cfg, storage=storage)
-    local_pricing = await adapter.resolve_pricing(cfg.models["local_coder"])
+    local_profile = ModelProfile(
+        alias="local_coder",
+        provider="openai_compat",
+        model="Qwen/Qwen2.5-Coder-32B-Instruct",
+        base_url="http://localhost:8000/v1",
+        lightweight=True,
+    )
+    local_pricing = await adapter.resolve_pricing(local_profile)
     assert local_pricing.input_cost_per_1m == 0.0
     assert local_pricing.output_cost_per_1m == 0.0
     assert local_pricing.source == "local_zero_cost"
@@ -37,8 +44,8 @@ async def test_models_dev_discovery_and_sqlite_cache(tmp_path: Path):
         return {
             "google": {
                 "models": {
-                    "gemini-4-argon": {
-                        "id": "gemini-4-argon",
+                    "gemini-4-neon": {
+                        "id": "gemini-4-neon",
                         "cost": {
                             "input": 2.5,
                             "output": 15.0,
@@ -46,12 +53,12 @@ async def test_models_dev_discovery_and_sqlite_cache(tmp_path: Path):
                             "reasoning": 15.0,
                         },
                     },
-                    "gemini-3.8-flash": {
-                        "id": "gemini-3.8-flash",
+                    "gemini-4-hydrogen": {
+                        "id": "gemini-4-hydrogen",
                         "cost": {
-                            "input": 0.2,
-                            "output": 0.8,
-                            "cache_read": 0.05,
+                            "input": 0.6,
+                            "output": 4.0,
+                            "cache_read": 0.15,
                         },
                     },
                 }
@@ -62,16 +69,16 @@ async def test_models_dev_discovery_and_sqlite_cache(tmp_path: Path):
         config=cfg, storage=storage, feed_fetcher=fake_fetcher
     )
     catalog = await adapter.sync_catalog()
-    assert catalog["gemini-4-argon"].input_cost_per_1m == 2.5
-    assert catalog["gemini-4-argon"].output_cost_per_1m == 15.0
-    assert catalog["gemini-3.8-flash"].cached_input_cost_per_1m == 0.05
+    assert catalog["gemini-4-neon"].input_cost_per_1m == 2.5
+    assert catalog["gemini-4-neon"].output_cost_per_1m == 15.0
+    assert catalog["gemini-4-hydrogen"].cached_input_cost_per_1m == 0.15
     assert len(calls) == 1
 
     # Fresh adapter reading from SQLite cache should not hit network
     adapter2 = PricingCatalogAdapter(
         config=cfg, storage=storage, feed_fetcher=fake_fetcher
     )
-    resolved = await adapter2.resolve_pricing(cfg.models["argon"])
+    resolved = await adapter2.resolve_pricing(cfg.models["neon"])
     assert resolved.input_cost_per_1m == 2.5
     assert len(calls) == 1
 
@@ -111,7 +118,7 @@ async def test_litellm_fallback_and_offline_tier_fallback(tmp_path: Path):
         feed_fetcher=offline_fetcher,
     )
     await offline_adapter.storage.initialize()
-    argon_fallback = await offline_adapter.resolve_pricing(cfg.models["argon"])
-    assert argon_fallback.source == "tier_fallback:pro"
-    assert argon_fallback.input_cost_per_1m > 0
+    neon_fallback = await offline_adapter.resolve_pricing(cfg.models["neon"])
+    assert neon_fallback.source == "tier_fallback:pro"
+    assert neon_fallback.input_cost_per_1m > 0
 

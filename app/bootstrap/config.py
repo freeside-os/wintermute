@@ -224,7 +224,6 @@ class WorkspaceConfig:
     skills_dirs: tuple[Path, ...]
     sub_repos: tuple[str, ...]
     agents_dirs: tuple[Path, ...] = ()
-    prefer_btrfs_cow: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,6 +233,7 @@ class PipelineConfig:
     domain_defaults: dict[str, str]
     domain_test_targets: dict[str, tuple[str, ...]]
     templates: dict[str, PipelineTemplate]
+    review_gate: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -271,6 +271,31 @@ class SkillDefinition:
 class ServerConfig:
     host: str
     port: int
+    web_token: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TelemetryConfig:
+    enabled: bool = True
+    service_name: str = "wintermute"
+    otlp_endpoint: str = "otlp.duck-hamlet.ts.net"
+    otlp_protocol: str = "grpc"
+    otlp_insecure: bool = True
+    export_interval_ms: int = 15_000
+    export_timeout_ms: int = 5_000
+    system_metrics_enabled: bool = True
+    sqlite_instrumentation_enabled: bool = True
+    httpx_instrumentation_enabled: bool = True
+    logging_enabled: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class NetworkConfig:
+    enabled: bool = True
+    timeout_seconds: float = 15.0
+    max_response_bytes: int = 262_144
+    allowed_domains: tuple[str, ...] = ()
+    denied_domains: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)
@@ -283,6 +308,8 @@ class WintermuteConfig:
     agents: dict[str, AgentRoleConfig]
     memory: MemoryConfig
     server: ServerConfig
+    telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
+    network: NetworkConfig = field(default_factory=NetworkConfig)
     skills: dict[str, SkillDefinition] = field(default_factory=dict)
     raw_data: dict[str, Any] = field(default_factory=dict)
     default_toml_path: Path = Path("wintermute/wintermute.toml")
@@ -360,6 +387,8 @@ class WintermuteConfig:
         self.agents = reloaded.agents
         self.memory = reloaded.memory
         self.server = reloaded.server
+        self.telemetry = reloaded.telemetry
+        self.network = reloaded.network
         self.skills = reloaded.skills
         self.raw_data = reloaded.raw_data
         return self
@@ -585,7 +614,6 @@ def load_config(
         agents_dirs=resolved_agents_dirs,
         skills_dirs=resolved_skills_dirs,
         sub_repos=tuple(ws_raw.get("sub_repos", ["bootstrap", "packages", "straylight", "docs", "wintermute", "installer", "fstools"])),
-        prefer_btrfs_cow=bool(ws_raw.get("prefer_btrfs_cow", True)),
     )
 
     pipe_raw = data.get("pipeline", {})
@@ -603,6 +631,7 @@ def load_config(
         domain_defaults=dict(pipe_raw.get("domain_defaults", {})),
         domain_test_targets={k: tuple(v) for k, v in pipe_raw.get("domain_test_targets", {}).items()},
         templates=templates,
+        review_gate=bool(pipe_raw.get("review_gate", True)),
     )
 
     conc_raw = data.get("concurrency", {})
@@ -628,7 +657,7 @@ def load_config(
         models[alias] = ModelProfile(
             alias=alias,
             provider=str(m_dict.get("provider", "gemini")),
-            model=str(m_dict.get("model", "gemini-3.8-flash")),
+            model=str(m_dict.get("model", "gemini-4-hydrogen")),
             base_url=m_dict.get("base_url"),
             api_key_env=m_dict.get("api_key_env"),
             vertex=bool(m_dict.get("vertex", False)),
@@ -659,7 +688,7 @@ def load_config(
         )
         agents[role_name] = AgentRoleConfig(
             role=role_name,
-            model=str(a_dict.get("model", "flash")),
+            model=str(a_dict.get("model", "hydrogen")),
             description=str(fm.get("description", a_dict.get("description", ""))),
             agent_file=agent_file,
             max_model_calls=int(a_dict.get("max_model_calls", 30)),
@@ -695,9 +724,63 @@ def load_config(
     )
 
     srv_raw = data.get("server", {})
+    raw_token = os.environ.get("WINTERMUTE_WEB_TOKEN") or srv_raw.get("token")
     server = ServerConfig(
         host=str(os.environ.get("WINTERMUTE_HOST", srv_raw.get("host", "127.0.0.1"))),
         port=int(os.environ.get("WINTERMUTE_PORT", srv_raw.get("port", 8420))),
+        web_token=str(raw_token).strip() if raw_token and str(raw_token).strip() else None,
+    )
+
+    tel_raw = data.get("telemetry", {})
+    otel_disabled_env = os.environ.get("OTEL_SDK_DISABLED", "").strip().lower()
+    tel_enabled_env = os.environ.get("WINTERMUTE_OTEL_ENABLED")
+    if otel_disabled_env in {"1", "true", "yes"}:
+        tel_enabled = False
+    elif tel_enabled_env is not None:
+        tel_enabled = tel_enabled_env.strip().lower() in {"1", "true", "yes"}
+    else:
+        tel_enabled = bool(tel_raw.get("enabled", True))
+    insecure_env = os.environ.get("WINTERMUTE_OTLP_INSECURE") or os.environ.get(
+        "OTEL_EXPORTER_OTLP_INSECURE"
+    )
+    tel_insecure = (
+        insecure_env.strip().lower() in {"1", "true", "yes"}
+        if insecure_env is not None
+        else bool(tel_raw.get("otlp_insecure", True))
+    )
+    telemetry = TelemetryConfig(
+        enabled=tel_enabled,
+        service_name=str(
+            os.environ.get("WINTERMUTE_OTEL_SERVICE_NAME")
+            or os.environ.get("OTEL_SERVICE_NAME")
+            or tel_raw.get("service_name", "wintermute")
+        ),
+        otlp_endpoint=str(
+            os.environ.get("WINTERMUTE_OTLP_ENDPOINT")
+            or os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT")
+            or tel_raw.get("otlp_endpoint", "otlp.duck-hamlet.ts.net")
+        ).strip(),
+        otlp_protocol=str(
+            os.environ.get("WINTERMUTE_OTLP_PROTOCOL")
+            or os.environ.get("OTEL_EXPORTER_OTLP_PROTOCOL")
+            or tel_raw.get("otlp_protocol", "grpc")
+        ).strip().lower(),
+        otlp_insecure=tel_insecure,
+        export_interval_ms=int(tel_raw.get("export_interval_ms", 15_000)),
+        export_timeout_ms=int(tel_raw.get("export_timeout_ms", 5_000)),
+        system_metrics_enabled=bool(tel_raw.get("system_metrics_enabled", True)),
+        sqlite_instrumentation_enabled=bool(tel_raw.get("sqlite_instrumentation_enabled", True)),
+        httpx_instrumentation_enabled=bool(tel_raw.get("httpx_instrumentation_enabled", True)),
+        logging_enabled=bool(tel_raw.get("logging_enabled", True)),
+    )
+
+    net_raw = data.get("network", {})
+    network = NetworkConfig(
+        enabled=bool(net_raw.get("enabled", True)),
+        timeout_seconds=float(net_raw.get("timeout_seconds", 15.0)),
+        max_response_bytes=int(net_raw.get("max_response_bytes", 262_144)),
+        allowed_domains=tuple(str(x).strip() for x in net_raw.get("allowed_domains", ()) if str(x).strip()),
+        denied_domains=tuple(str(x).strip() for x in net_raw.get("denied_domains", ()) if str(x).strip()),
     )
 
     skills = _load_skills(workspace.skills_dirs)
@@ -711,6 +794,8 @@ def load_config(
         agents=agents,
         memory=memory,
         server=server,
+        telemetry=telemetry,
+        network=network,
         skills=skills,
         raw_data=data,
         default_toml_path=default_path,

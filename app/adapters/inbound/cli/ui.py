@@ -12,7 +12,14 @@ from rich.text import Text
 
 from app.bootstrap.config import WintermuteConfig
 from app.domain.cost import ModelPricing, TokenUsage
-from app.domain.models import KnowledgeEntry, SessionSummary, Task, TaskMessage, WorkUnit
+from app.domain.models import (
+    KnowledgeEntry,
+    SessionSummary,
+    Task,
+    TaskMessage,
+    TaskStatus,
+    WorkUnit,
+)
 
 
 def render_pipeline_stepper(
@@ -51,11 +58,11 @@ def _format_budget_line(
     extra_note: str = "",
 ) -> str:
     left = max(0.0, limit - spent)
-    left_style = "red" if left <= 0 else "green"
+    left_style = "indian_red" if left <= 0 else "medium_purple3"
     note = f", {extra_note}" if extra_note else ""
     return (
-        f"{label}: [bold]${spent:.4f}[/bold] / ${limit:.2f} USD "
-        f"([{left_style}]${left:.4f} left[/{left_style}]{note})"
+        f"[dim]{label}:[/dim] [medium_purple2]${spent:.4f}[/medium_purple2] "
+        f"[dim]/ ${limit:.2f} USD ([/dim][{left_style}]${left:.4f} left[/{left_style}][dim]{note})[/dim]"
     )
 
 
@@ -82,18 +89,20 @@ def render_cost_panel(
             lines.append(
                 _format_budget_line("Daily Budget", spent=daily_usd_spent, limit=max_daily_usd)
             )
-        lines.append(f"Monthly Spend{month_suffix}: [bold]${monthly_usd_spent:.4f}[/bold] USD")
+        lines.append(
+            f"[dim]Monthly Spend{month_suffix}:[/dim] [medium_purple2]${monthly_usd_spent:.4f}[/medium_purple2] [dim]USD[/dim]"
+        )
         return Panel(
             "\n".join(lines),
-            title="Cost & Budget",
-            border_style="yellow",
+            title="[medium_purple3]Cost & Budget[/medium_purple3]",
+            border_style="medium_purple4",
             box=box.ROUNDED,
         )
     base_limit = task.max_usd if task.max_usd is not None else max_task_usd
     effective_limit = base_limit + task.extra_usd_granted
     topup_note = f"+${task.extra_usd_granted:.2f} top-up" if task.extra_usd_granted > 0 else ""
     lines = [
-        f"Session: [bold]{task.id}[/bold] ({task.status.value})",
+        f"[dim]Session:[/dim] [medium_purple2]{task.id}[/medium_purple2] [dim]({task.status.value})[/dim]",
         _format_budget_line(
             "Session Budget",
             spent=total_usd,
@@ -105,21 +114,125 @@ def render_cost_panel(
         lines.append(
             _format_budget_line("Daily Budget", spent=daily_usd_spent, limit=max_daily_usd)
         )
-    lines.append(f"Monthly Spend{month_suffix}: [bold]${monthly_usd_spent:.4f}[/bold] USD")
     lines.append(
-        f"Tokens: total={usage.total_tokens:,} "
+        f"[dim]Monthly Spend{month_suffix}:[/dim] [medium_purple2]${monthly_usd_spent:.4f}[/medium_purple2] [dim]USD[/dim]"
+    )
+    lines.append(
+        f"[dim]Tokens: total={usage.total_tokens:,} "
         f"(in={usage.prompt_tokens:,}, cached={usage.cached_tokens:,}, "
-        f"out={usage.candidate_tokens:,}, think={usage.thoughts_tokens:,})"
+        f"out={usage.candidate_tokens:,}, think={usage.thoughts_tokens:,})[/dim]"
     )
     if per_role_usd:
         breakdown = ", ".join(
             f"{role}: ${cost:.4f}" for role, cost in sorted(per_role_usd.items())
         )
-        lines.append(f"By Role: {breakdown}")
+        lines.append(f"[dim]By Role: {breakdown}[/dim]")
     return Panel(
         "\n".join(lines),
-        title="Cost & Budget",
-        border_style="yellow",
+        title="[medium_purple3]Cost & Budget[/medium_purple3]",
+        border_style="medium_purple4",
+        box=box.ROUNDED,
+    )
+
+
+def split_summary_and_question(summary: str) -> tuple[str, str | None, str | None]:
+    """Separate conversational body from any WorkUnit ledger table and extract a trailing agent question."""
+    raw = (summary or "").strip()
+    if not raw:
+        return "", None, None
+
+    ledger_marker = "### WorkUnit Status Ledger"
+    if ledger_marker in raw:
+        before, after = raw.split(ledger_marker, 1)
+        body = before.strip()
+        ledger = f"{ledger_marker}\n{after.strip()}"
+    else:
+        body = raw
+        ledger = None
+
+    question: str | None = None
+    paragraphs = [p.strip() for p in body.split("\n\n") if p.strip()]
+    for p in reversed(paragraphs):
+        # Skip markdown headers, code fences, or table rows
+        if p.startswith(("#", "```", "|")):
+            continue
+        lines = [ln.strip() for ln in p.splitlines() if ln.strip() and not ln.strip().startswith("|")]
+        if not lines:
+            continue
+        last_line = lines[-1]
+        if last_line.endswith("?"):
+            question = " ".join(lines) if len(lines) <= 3 else last_line
+            break
+
+    return body or raw, ledger, question
+
+
+def render_compact_work_unit_panel(work_units: Sequence[WorkUnit]) -> Panel | None:
+    """Render a compact, non-cluttering WorkUnit rollup collapsing bulk completed items."""
+    if not work_units:
+        return None
+    completed = [w for w in work_units if w.status == "COMPLETED"]
+    active_or_blocked = [w for w in work_units if w.status != "COMPLETED"]
+
+    counts: dict[str, int] = {}
+    for w in work_units:
+        st = w.status or "PENDING"
+        counts[st] = counts.get(st, 0) + 1
+    rollup = ", ".join(f"{k}: {v}" for k, v in sorted(counts.items()))
+
+    lines: list[str] = [f"[dim]Rollup ({len(work_units)} total):[/dim] [medium_purple2]{rollup}[/medium_purple2]"]
+    if completed:
+        if len(completed) > 4:
+            names: list[str] = []
+            for w in completed:
+                t = (w.target or w.domain).removeprefix("packages/")
+                if t not in names:
+                    names.append(t)
+            preview = ", ".join(names[:8])
+            if len(names) > 8:
+                preview += f", +{len(names) - 8} more"
+            lines.append(
+                f"  [medium_purple2]✔ {len(completed)} completed:[/medium_purple2] [dim]{preview}[/dim]"
+            )
+        else:
+            for w in completed:
+                t = (w.target or "general").removeprefix("packages/")
+                sha = w.commit_sha[:7] if w.commit_sha else "no-op"
+                lines.append(
+                    f"  [medium_purple2]✔ {w.id}[/medium_purple2] [dim]({w.domain}/{t}, {sha})[/dim]"
+                )
+
+    for w in active_or_blocked:
+        t = (w.target or "general").removeprefix("packages/")
+        stage = w.current_stage_name or "pending"
+        first_line = ""
+        if w.summary:
+            s_lines = [ln.strip() for ln in w.summary.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+            if s_lines:
+                first_line = f" — {s_lines[0][:90]}"
+        badge_style = "orchid1" if w.status == "ESCALATED" else "indian_red"
+        lines.append(
+            f"  [{badge_style}]• {w.id} [{w.status}][/{badge_style}] "
+            f"[white]{w.domain}/{t}[/white] [dim](stage={stage}){first_line}[/dim]"
+        )
+
+    return Panel(
+        "\n".join(lines),
+        title="[medium_purple3]WorkUnits[/medium_purple3]",
+        border_style="medium_purple4",
+        box=box.ROUNDED,
+    )
+
+
+def render_agent_question_panel(question: str) -> Panel:
+    """Render a prominent callout panel for an agent question right above the user prompt."""
+    text = Text()
+    text.append("? ", style="bright_magenta bold")
+    text.append(question.strip(), style="bold bright_white")
+    return Panel(
+        text,
+        title="[bright_magenta bold]Question from Wintermute[/bright_magenta bold]",
+        border_style="bright_magenta",
         box=box.ROUNDED,
     )
 
@@ -128,23 +241,27 @@ def render_status_panel(
     task: Task | None,
     work_units: Sequence[WorkUnit],
     config: WintermuteConfig,
+    *,
+    owner_label: str | None = None,
 ) -> Panel:
     """Render current task, configuration flags, and work-unit states."""
     lines = [
         f"Workspace: {config.workspace.workspace_root}",
         "Fast-Path: opt-in (--fast-path, /fast-path, or `fast_path:` prefix; Tech Lead default)",
-        f"Btrfs CoW: {'enabled' if config.workspace.prefer_btrfs_cow else 'disabled'}",
     ]
     if task is None:
         lines.append("Active Session: [dim]none[/dim]")
     else:
+        owner_suffix = f" | Owner: [cyan]{owner_label}[/cyan]" if owner_label else ""
         lines.extend(
             [
                 f"Active Session: [bold]{task.id}[/bold] — {task.title}",
-                f"Status: [bold]{task.status.value}[/bold] | Domain: {task.domain or 'auto'} | Pipeline: {task.pipeline_template or 'auto'}",
+                f"Status: [bold]{task.status.value}[/bold]{owner_suffix} | Domain: {task.domain or 'auto'} | Pipeline: {task.pipeline_template or 'auto'}",
                 f"Conversation ID: {task.conversation_id or '-'}",
             ]
         )
+        if task.pending_question:
+            lines.append(f"Pending Question: [bright_magenta]{task.pending_question}[/bright_magenta]")
         if task.worktree_path:
             lines.append(f"Worktree: {task.worktree_path}")
         if work_units:
@@ -277,7 +394,10 @@ def render_history_panel(entries: Sequence[str], *, limit: int = 20) -> Panel:
 
 
 def render_sessions_table(
-    sessions: Sequence[SessionSummary], *, active_task_id: str | None = None
+    sessions: Sequence[SessionSummary],
+    *,
+    active_task_id: str | None = None,
+    owned_task_ids: Mapping[str, str] | None = None,
 ) -> Table:
     """Render stored cross-process sessions ordered by most recent activity."""
     table = Table(title="Stored Wintermute Sessions", box=box.ROUNDED)
@@ -298,11 +418,13 @@ def render_sessions_table(
         if len(title) > 54:
             title = f"{title[:53]}…"
         updated = task.updated_at.replace("T", " ")[:19]
+        owner = (owned_task_ids or {}).get(task.id)
+        status_str = f"{task.status.value} [{owner}]" if owner else task.status.value
         table.add_row(
             marker,
             task.id,
             title,
-            task.status.value,
+            status_str,
             task.domain or "auto",
             str(summary.message_count),
             str(summary.work_unit_count),
@@ -325,12 +447,22 @@ def render_session_resume_panel(
     orchestration_cost: tuple[float, int] | None = None,
     max_messages: int = 8,
     max_work_units: int | None = 5,
+    owner_label: str | None = None,
 ) -> Panel:
     """Render a compact recap of session state, costs, WorkUnits, and transcript."""
     text = Text()
     text.append("  Session: ", style="cyan bold")
     text.append(f"{task.id}", style="bold white")
     text.append(f" ({task.status.value}) — {task.title}\n", style="white")
+    if owner_label:
+        text.append("  Active Owner: ", style="cyan bold")
+        text.append(f"{owner_label}\n", style="yellow bold")
+    if task.pending_question:
+        text.append("  Pending Input: ", style="bright_magenta bold")
+        text.append(f"{task.pending_question}\n", style="white")
+    if task.status == TaskStatus.READY_FOR_REVIEW and task.review_summary:
+        text.append("  Review Ready: ", style="cyan bold")
+        text.append(f"{task.review_summary[:180]}\n", style="white")
     text.append("  Updated: ", style="cyan bold")
     text.append(
         f"{task.updated_at.replace('T', ' ')[:19]} UTC | "
@@ -434,7 +566,7 @@ def render_help_panel() -> Panel:
         ("/wu-resume [id] [hint]", "Resume incomplete WorkUnit from its paused/failed stage"),
         ("/wu-retry [id] [hint]", "Retry a WorkUnit from stage 0 (clears stage/gate progress)"),
         ("/cost [id]", "Show session, daily, & monthly USD spend, limits, and tokens"),
-        ("/budget +<amt> | daily [+]<amt>", "Grant session USD budget or set/add daily USD limit"),
+        ("/budget +<amt> | daily [+]<amt> | reset", "Grant session budget, set/add daily limit, or reset month budget/expenses"),
         ("/diff", "Show git status & diff stats in the workspace/worktree"),
         ("/tools [role] [domain]", "List synthesized tools for a role/domain"),
         ("/memory [query]", "Search or list knowledge base entries"),

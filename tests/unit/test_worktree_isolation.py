@@ -44,7 +44,7 @@ async def test_lazy_worktree_materialization_diff_and_commit(tmp_path: Path):
 
     default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
     cfg = load_config(workspace_root=ws, default_toml_path=default_toml)
-    wt = WorktreeManagerAdapter(config=cfg, btrfs_detector=lambda _: False)
+    wt = WorktreeManagerAdapter(config=cfg)
 
     info = await wt.ensure_worktree("task_iso")
     assert "packages" in info.symlinked_sub_repos
@@ -86,7 +86,7 @@ async def test_build_root_falls_back_to_wintermute_builds_when_unwritable(tmp_pa
     try:
         default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
         cfg = load_config(workspace_root=ws, default_toml_path=default_toml)
-        wt = WorktreeManagerAdapter(config=cfg, btrfs_detector=lambda _: False)
+        wt = WorktreeManagerAdapter(config=cfg)
 
         info = await wt.ensure_worktree("task_perm")
         assert Path(info.build_root) == cfg.workspace.worktrees_dir.parent / "builds" / "task_perm"
@@ -96,4 +96,51 @@ async def test_build_root_falls_back_to_wintermute_builds_when_unwritable(tmp_pa
         assert not Path(info.build_root).exists()
     finally:
         unwritable_parent.chmod(0o755)
+
+
+@pytest.mark.asyncio
+async def test_worktree_provisions_shared_sandbox_and_build_symlinks(tmp_path: Path):
+    ws = tmp_path / "ws"
+    _init_git_repo(ws / "packages", "README.md", "packages\n")
+    host_build = ws / "build"
+    (host_build / "packages").mkdir(parents=True, exist_ok=True)
+    (host_build / "sandbox-root.tgz").write_bytes(b"sandbox-bytes")
+    (host_build / "straylight").write_text("#!/bin/sh\n", encoding="utf-8")
+    (host_build / "fstools").write_text("#!/bin/sh\n", encoding="utf-8")
+    (host_build / "packages" / "musl-1.2.5.tar.gz").write_bytes(b"musl-pkg")
+
+    default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
+    cfg = load_config(workspace_root=ws, default_toml_path=default_toml)
+    wt = WorktreeManagerAdapter(config=cfg)
+
+    # Pre-seed a stale dangling host symlink in build_root/packages to verify self-healing
+    stale_dir = ws / "build" / "workspace" / "task_sandbox_link" / "packages"
+    stale_dir.mkdir(parents=True, exist_ok=True)
+    (stale_dir / "musl-1.2.5.tar.gz").symlink_to("/nonexistent/host/musl-1.2.5.tar.gz")
+
+    info = await wt.ensure_worktree("task_sandbox_link")
+    wt_root = Path(info.root_path)
+    build_root = Path(info.build_root)
+
+    # Worktree root has a `build` symlink pointing to the task's build_root
+    assert (wt_root / "build").is_symlink()
+    assert (wt_root / "build").resolve() == build_root.resolve()
+
+    # Shared host build artifacts are symlinked; package tarballs are hardlinked (not symlinked)
+    assert (build_root / "sandbox-root.tgz").is_symlink()
+    assert (build_root / "sandbox-root.tgz").read_bytes() == b"sandbox-bytes"
+    assert (build_root / "straylight").is_symlink()
+    assert (build_root / "fstools").is_symlink()
+    pkg_tar_dst = build_root / "packages" / "musl-1.2.5.tar.gz"
+    assert pkg_tar_dst.exists()
+    assert not pkg_tar_dst.is_symlink()
+    assert pkg_tar_dst.stat().st_ino == (host_build / "packages" / "musl-1.2.5.tar.gz").stat().st_ino
+
+    # Cleanup removes the task worktree & build_root without deleting host artifacts
+    await wt.cleanup_worktree("task_sandbox_link")
+    assert not wt_root.exists()
+    assert not build_root.exists()
+    assert (host_build / "sandbox-root.tgz").read_bytes() == b"sandbox-bytes"
+    assert (host_build / "packages" / "musl-1.2.5.tar.gz").read_bytes() == b"musl-pkg"
+
 

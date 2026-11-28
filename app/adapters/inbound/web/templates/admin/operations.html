@@ -1,0 +1,97 @@
+{% extends "base.html" %}
+{% import "partials/_ui.html" as ui %}
+{% block title %}Operations — Wintermute{% endblock %}
+{% block content %}
+{%- set orphans = worktrees | selectattr("orphaned") | selectattr("prunable") | list -%}
+{%- set held = build_locks | selectattr("in_use") | list -%}
+<div class="wm-page">
+  <div class="wm-page-head">
+    <div>
+      <h1>Operations</h1>
+      <p>Scheduler concurrency, recipe build locks, and on-disk worktrees</p>
+    </div>
+  </div>
+
+  <div class="wm-stat-inline" aria-label="Scheduler utilization">
+    <span>Running <strong>{{ scheduler.running_count }} / {{ scheduler.max_concurrent_tasks }}</strong></span>
+    <span>Queued <strong>{{ scheduler.queued_count }}</strong></span>
+    <span>Subagents per session <strong>{{ scheduler.max_concurrent_subagents_per_task }}</strong></span>
+    <span>Live SSE subscribers <strong>{{ scheduler.sse_subscribers }}</strong></span>
+  </div>
+
+  <section class="wm-card">
+    <div class="wm-card-head">
+      <h2>Build locks</h2>
+      <span class="wm-faint wm-small">{% if held %}{{ held | length }} held{% else %}all idle{% endif %}</span>
+    </div>
+    <div class="wm-lock-strip">
+      {% for lk in build_locks %}
+      <span class="wm-lock {% if lk.in_use %}is-held{% endif %} {% if lk.waiters %}has-waiters{% endif %}"
+            title="{{ lk.in_use }}/{{ lk.limit }} in use · {{ lk.waiters }} waiting{% if lk.holders %} · held by {{ lk.holders | join(', ') }}{% endif %}">
+        {{ ui.icon("lock", 13) }} {{ lk.recipe }}
+        <span class="wm-faint">{{ lk.in_use }}/{{ lk.limit }}{% if lk.waiters %} · <span style="color: var(--wm-warn);">{{ lk.waiters }} waiting</span>{% endif %}</span>
+      </span>
+      {% endfor %}
+    </div>
+  </section>
+
+  <section class="wm-card wm-card-flush" x-data="{ busy: false }">
+    <div class="wm-card-head" style="padding-block-end: 0.75rem;">
+      <h2>Worktrees &amp; build directories <span class="wm-count">{{ worktrees | length }}</span></h2>
+      {% if orphans %}
+      <button type="button" class="wm-btn-danger wm-btn-sm" x-bind:disabled="busy"
+              x-on:click="if (!confirm('Prune {{ orphans | length }} orphaned director{{ 'y' if orphans | length == 1 else 'ies' }}?')) return;
+                          busy = true;
+                          Promise.all({{ orphans | map(attribute='task_id') | list | tojson | forceescape }}.map(id =>
+                            fetch('/api/admin/worktrees/' + encodeURIComponent(id) + '/prune', { method: 'POST', headers: { 'X-CSRF-Token': wm.getCsrfToken() } })
+                              .then(async r => ({ ok: r.ok, body: await r.json().catch(() => ({})) }))
+                          )).then(res => {
+                            const errs = res.filter(x => !x.ok).map(x => x.body.error || 'Prune failed');
+                            errs.forEach(msg => wm.toast(msg, 'err'));
+                            if (res.some(x => x.ok)) location.reload();
+                          }).finally(() => { busy = false; })">
+        {{ ui.icon("trash", 13) }} Prune {{ orphans | length }} orphaned
+      </button>
+      {% endif %}
+    </div>
+    {% if not worktrees %}
+    <div class="wm-empty">{{ ui.icon("folder", 22) }}<span>No worktrees or isolated build directories on disk.</span></div>
+    {% else %}
+    <ul class="wm-list">
+      {% for wt in worktrees %}
+      {% set tone = "warn" if wt.orphaned else (wt.session_status | tone) %}
+      <li class="wm-row-tone wm-tone-{{ tone }}">
+        <div class="wm-title-cell wm-grow">
+          {% if not wt.orphaned %}
+          <a href="/sessions/{{ wt.task_id }}">{{ wt.session_title | compact(70) }}</a>
+          {% else %}
+          <span style="font-weight: 550;">Orphaned directory</span>
+          {% endif %}
+          <span class="wm-sub">
+            {{ ui.id_chip(wt.task_id) }}
+            {% if wt.materialized_repos %}<span>·</span><span>{{ wt.materialized_repos | join(", ") }}</span>{% endif %}
+          </span>
+        </div>
+        <div class="wm-paths" style="flex: 0 1 36%;">
+          {% if wt.worktree_path %}<span title="{{ wt.worktree_path }}" data-copy="{{ wt.worktree_path }}" style="cursor: copy;">wt  {{ wt.worktree_path | short_path(3) }}</span>{% endif %}
+          {% if wt.build_path %}<span title="{{ wt.build_path }}" data-copy="{{ wt.build_path }}" style="cursor: copy;">bld {{ wt.build_path | short_path(3) }}</span>{% endif %}
+        </div>
+        {% if wt.orphaned %}<span class="wm-status wm-tone-warn"><span class="wm-dot"></span>orphaned</span>{% else %}{{ ui.status(wt.session_status) }}{% endif %}
+        <div style="inline-size: 5.5rem; text-align: end;">
+          {% if wt.prunable %}
+          <form method="POST" action="/api/admin/worktrees/{{ wt.task_id }}/prune" hx-post="/api/admin/worktrees/{{ wt.task_id }}/prune"
+                hx-confirm="Prune worktree and build directory for {{ wt.task_id }}?">
+            <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+            <button type="submit" class="wm-btn-ghost wm-btn-sm">Prune</button>
+          </form>
+          {% else %}
+          <span class="wm-faint wm-small" title="Active sessions can't be pruned">{{ ui.icon("lock", 12) }} active</span>
+          {% endif %}
+        </div>
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

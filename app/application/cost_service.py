@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, replace
+from typing import Any
 
 from app.application.ports import BudgetScope, PricingCatalogPort, StoragePort
 from app.bootstrap.config import ModelProfile, WintermuteConfig
+from app.bootstrap.telemetry import wintermute_metrics
 from app.domain.cost import BudgetVerdict, CostLedgerEntry, TokenUsage
 from app.domain.models import AgentRole, Task, TaskEvent, TaskStatus, new_id, utcnow_iso
 
@@ -82,9 +85,22 @@ class CostController:
             usd_cost=usd_cost,
         )
         await self.storage.record_cost_entry(entry)
+        wintermute_metrics.record_usage_and_cost(
+            role=role.value,
+            model_id=model_profile.model,
+            prompt_tokens=usage.prompt_tokens,
+            cached_tokens=usage.cached_tokens,
+            candidate_tokens=usage.candidate_tokens,
+            thoughts_tokens=usage.thoughts_tokens,
+            usd_cost=usd_cost,
+        )
 
         verdict = await self.check_budget(task)
         if not verdict.allowed and self.config.cost.policy.pause_on_budget_exceeded:
+            scope = (
+                "task" if verdict.task_usd_spent >= verdict.task_usd_limit else "daily"
+            )
+            wintermute_metrics.record_budget_pause(scope=scope)
             task.status = TaskStatus.PAUSED_BUDGET
             task.updated_at = utcnow_iso()
             await self.storage.upsert_task(task)
@@ -169,4 +185,21 @@ class CostController:
         self._apply_daily_limit(new_limit)
         await self.storage.set_setting("max_daily_usd", f"{new_limit:.6f}")
         return new_limit
+
+    async def reset_current_month_budget(
+        self, month_prefix: str | None = None
+    ) -> dict[str, Any]:
+        """Forget all current-month expenses and any extra task/daily budget added."""
+        summary = await self.storage.reset_current_month_budget(month_prefix)
+        cost_raw = self.config.raw_data.get("cost", {})
+        baseline_daily = float(
+            os.environ.get(
+                "WINTERMUTE_MAX_DAILY_USD",
+                cost_raw.get("max_daily_usd", 25.0),
+            )
+        )
+        self._apply_daily_limit(baseline_daily)
+        summary["max_daily_usd"] = baseline_daily
+        summary["max_task_usd"] = self.config.cost.policy.max_task_usd
+        return summary
 

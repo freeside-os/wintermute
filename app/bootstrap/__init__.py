@@ -1,5 +1,7 @@
 """Bootstrap and configuration loading for Wintermute."""
 
+from typing import Any
+
 from app.bootstrap.config import (
     AgentRoleConfig,
     ConcurrencyConfig,
@@ -12,7 +14,6 @@ from app.bootstrap.config import (
     WorkspaceConfig,
     load_config,
 )
-from app.bootstrap.container import AppContainer, build_container
 
 __all__ = [
     "AgentRoleConfig",
@@ -28,4 +29,13 @@ __all__ = [
     "build_container",
     "load_config",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name in {"AppContainer", "build_container"}:
+        from app.bootstrap import container
+
+        return getattr(container, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 

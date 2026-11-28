@@ -2,30 +2,32 @@
 
 from __future__ import annotations
 
-import hashlib
-import math
 import os
-import re
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
 from app.application.ports import StoragePort
 from app.bootstrap.config import WintermuteConfig
+from app.bootstrap.telemetry import (
+    get_tracer,
+    record_span_exception,
+    wintermute_metrics,
+)
+from app.domain.cost import compute_deterministic_embedding
 from app.domain.models import KnowledgeEntry, new_id
 
 EmbeddingFn = Callable[[str, int], Awaitable[list[float]]]
 
-_TOKEN_RE = re.compile(r"[A-Za-z0-9_./:-]+")
 
-
-async def compute_gemini_or_deterministic_embedding(
+async def _compute_embedding_with_source(
     text: str,
     dimensions: int = 768,
     *,
     model: str = "gemini-embedding-001",
-) -> list[float]:
-    """Use Gemini embeddings when authenticated online, with deterministic offline fallback."""
+) -> tuple[list[float], str]:
+    """Return (embedding, source_label) using Gemini when available else deterministic."""
     has_key = bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
     if has_key and not os.environ.get("PYTEST_CURRENT_TEST"):
         try:
@@ -39,31 +41,22 @@ async def compute_gemini_or_deterministic_embedding(
             )
             embeddings = getattr(resp, "embeddings", None) or []
             if embeddings and getattr(embeddings[0], "values", None):
-                return list(embeddings[0].values)
+                return list(embeddings[0].values), "gemini"
         except Exception:
             pass
-    return compute_deterministic_embedding(text, dimensions=dimensions)
+    return compute_deterministic_embedding(text, dimensions=dimensions), "deterministic"
 
 
-def compute_deterministic_embedding(text: str, dimensions: int = 768) -> list[float]:
-    """Generate a normalized deterministic embedding vector for offline/local use."""
-    if dimensions <= 0:
-        raise ValueError("dimensions must be positive")
-    vec = [0.0] * dimensions
-    tokens = _TOKEN_RE.findall(text.lower())
-    if not tokens:
-        return vec
-
-    for tok in tokens:
-        digest = hashlib.blake2b(tok.encode("utf-8"), digest_size=8).digest()
-        idx = int.from_bytes(digest[:4], "little") % dimensions
-        sign = 1.0 if (digest[4] & 1) == 0 else -1.0
-        weight = 1.0 + min(len(tok), 24) * 0.05
-        vec[idx] += sign * weight
-
-    norm = math.sqrt(sum(v * v for v in vec))
-    if norm > 0:
-        vec = [v / norm for v in vec]
+async def compute_gemini_or_deterministic_embedding(
+    text: str,
+    dimensions: int = 768,
+    *,
+    model: str = "gemini-embedding-001",
+) -> list[float]:
+    """Use Gemini embeddings when authenticated online, with deterministic offline fallback."""
+    vec, _ = await _compute_embedding_with_source(
+        text, dimensions=dimensions, model=model
+    )
     return vec
 
 
@@ -73,15 +66,19 @@ class KnowledgeService:
     storage: StoragePort
     embedder: EmbeddingFn | None = None
 
-    async def _embed(self, text: str) -> list[float]:
+    async def _embed_with_source(self, text: str) -> tuple[list[float], str]:
         dims = self.config.memory.embedding_dimensions
         if self.embedder is not None:
-            return await self.embedder(text, dims)
-        return await compute_gemini_or_deterministic_embedding(
+            return await self.embedder(text, dims), "custom"
+        return await _compute_embedding_with_source(
             text,
             dimensions=dims,
             model=self.config.memory.embedding_model,
         )
+
+    async def _embed(self, text: str) -> list[float]:
+        vec, _ = await self._embed_with_source(text)
+        return vec
 
     async def search(
         self,
@@ -90,18 +87,48 @@ class KnowledgeService:
         domain: str | None = None,
         target: str | None = None,
         limit: int | None = None,
+        _operation: str = "search",
     ) -> list[KnowledgeEntry]:
         if not self.config.memory.enabled:
             return []
         effective_limit = limit or self.config.memory.auto_prime_limit
-        query_emb = await self._embed(query)
-        return await self.storage.search_knowledge(
-            query,
-            query_embedding=query_emb,
-            domain=domain,
-            target=target,
-            limit=effective_limit,
-        )
+        tracer = get_tracer()
+        with tracer.start_as_current_span(f"wintermute.kb.{_operation}") as span:
+            span.set_attribute("kb.operation", _operation)
+            span.set_attribute("kb.domain", domain or "all")
+            if target:
+                span.set_attribute("kb.target", target)
+            span.set_attribute("kb.limit", effective_limit)
+            t0 = time.perf_counter()
+            try:
+                query_emb, emb_source = await self._embed_with_source(query)
+                span.set_attribute("kb.embedding_source", emb_source)
+                hits = await self.storage.search_knowledge(
+                    query,
+                    query_embedding=query_emb,
+                    domain=domain,
+                    target=target,
+                    limit=effective_limit,
+                )
+                duration_ms = (time.perf_counter() - t0) * 1000.0
+                span.set_attribute("kb.hit_count", len(hits))
+                backend = (
+                    "sqlite_vec"
+                    if getattr(self.storage, "_vec_enabled", False)
+                    else "python_cosine"
+                )
+                wintermute_metrics.record_kb_query(
+                    operation=_operation,
+                    domain=domain or "all",
+                    backend=backend,
+                    embedding_source=emb_source,
+                    hit_count=len(hits),
+                    duration_ms=duration_ms,
+                )
+                return hits
+            except Exception as exc:
+                record_span_exception(span, exc)
+                raise
 
     async def prime_context(
         self,
@@ -121,6 +148,7 @@ class KnowledgeService:
             domain=domain,
             target=target,
             limit=eff_limit,
+            _operation="prime",
         )
         if not entries:
             return ""
@@ -147,63 +175,110 @@ class KnowledgeService:
         outcome: str = "success",
         capture_type: str = "explicit",
     ) -> KnowledgeEntry:
-        embedding = await self._embed(f"{domain} {target} {issue}\n{resolution}")
-        entry = KnowledgeEntry(
-            id=new_id("know"),
-            domain=domain,
-            target=target,
-            issue=issue.strip(),
-            resolution=resolution.strip(),
-            outcome=outcome,
-            capture_type=capture_type,
-            embedding=embedding,
-        )
-        await self.storage.upsert_knowledge(entry)
+        tracer = get_tracer()
+        with tracer.start_as_current_span("wintermute.kb.record") as span:
+            span.set_attribute("kb.operation", "record")
+            span.set_attribute("kb.domain", domain)
+            span.set_attribute("kb.target", target)
+            span.set_attribute("kb.capture_type", capture_type)
+            span.set_attribute("kb.outcome", outcome)
+            t0 = time.perf_counter()
+            try:
+                embedding, emb_source = await self._embed_with_source(
+                    f"{domain} {target} {issue}\n{resolution}"
+                )
+                span.set_attribute("kb.embedding_source", emb_source)
+                entry = KnowledgeEntry(
+                    id=new_id("know"),
+                    domain=domain,
+                    target=target,
+                    issue=issue.strip(),
+                    resolution=resolution.strip(),
+                    outcome=outcome,
+                    capture_type=capture_type,
+                    embedding=embedding,
+                )
+                await self.storage.upsert_knowledge(entry)
+                duration_ms = (time.perf_counter() - t0) * 1000.0
+                wintermute_metrics.record_kb_write(
+                    operation="record",
+                    domain=domain,
+                    capture_type=capture_type,
+                    embedding_source=emb_source,
+                    duration_ms=duration_ms,
+                )
 
-        existing = await self.storage.list_knowledge(
-            domain=domain,
-            target=target,
-            limit=self.config.memory.consolidate_threshold + 10,
-        )
-        if len(existing) >= self.config.memory.consolidate_threshold:
-            consolidated = await self.consolidate_target(domain, target)
-            if consolidated is not None:
-                return consolidated
-        return entry
+                existing = await self.storage.list_knowledge(
+                    domain=domain,
+                    target=target,
+                    limit=self.config.memory.consolidate_threshold + 10,
+                )
+                if len(existing) >= self.config.memory.consolidate_threshold:
+                    consolidated = await self.consolidate_target(domain, target)
+                    if consolidated is not None:
+                        return consolidated
+                return entry
+            except Exception as exc:
+                record_span_exception(span, exc)
+                raise
 
     async def consolidate_target(self, domain: str, target: str) -> KnowledgeEntry | None:
-        entries = await self.storage.list_knowledge(domain=domain, target=target, limit=100)
-        if len(entries) <= 1:
-            return entries[0] if entries else None
+        tracer = get_tracer()
+        with tracer.start_as_current_span("wintermute.kb.consolidate") as span:
+            span.set_attribute("kb.operation", "consolidate")
+            span.set_attribute("kb.domain", domain)
+            span.set_attribute("kb.target", target)
+            t0 = time.perf_counter()
+            try:
+                entries = await self.storage.list_knowledge(
+                    domain=domain, target=target, limit=100
+                )
+                span.set_attribute("kb.source_count", len(entries))
+                if len(entries) <= 1:
+                    return entries[0] if entries else None
 
-        seen_issues: list[str] = []
-        seen_resolutions: list[str] = []
-        for entry in entries:
-            for part in entry.issue.split(" | "):
-                cleaned = part.strip()
-                if cleaned and cleaned not in seen_issues:
-                    seen_issues.append(cleaned)
-            for part in entry.resolution.split(" | "):
-                cleaned = part.strip()
-                if cleaned and cleaned not in seen_resolutions:
-                    seen_resolutions.append(cleaned)
+                seen_issues: list[str] = []
+                seen_resolutions: list[str] = []
+                for entry in entries:
+                    for part in entry.issue.split(" | "):
+                        cleaned = part.strip()
+                        if cleaned and cleaned not in seen_issues:
+                            seen_issues.append(cleaned)
+                    for part in entry.resolution.split(" | "):
+                        cleaned = part.strip()
+                        if cleaned and cleaned not in seen_resolutions:
+                            seen_resolutions.append(cleaned)
 
-        merged_issue = " | ".join(seen_issues)
-        merged_resolution = " | ".join(seen_resolutions)
-        embedding = await self._embed(f"{domain} {target} {merged_issue}\n{merged_resolution}")
+                merged_issue = " | ".join(seen_issues)
+                merged_resolution = " | ".join(seen_resolutions)
+                embedding, emb_source = await self._embed_with_source(
+                    f"{domain} {target} {merged_issue}\n{merged_resolution}"
+                )
+                span.set_attribute("kb.embedding_source", emb_source)
 
-        consolidated = KnowledgeEntry(
-            id=new_id("know"),
-            domain=domain,
-            target=target,
-            issue=merged_issue,
-            resolution=merged_resolution,
-            outcome="success",
-            capture_type="consolidated",
-            embedding=embedding,
-        )
-        await self.storage.replace_target_knowledge(domain, target, consolidated)
-        return consolidated
+                consolidated = KnowledgeEntry(
+                    id=new_id("know"),
+                    domain=domain,
+                    target=target,
+                    issue=merged_issue,
+                    resolution=merged_resolution,
+                    outcome="success",
+                    capture_type="consolidated",
+                    embedding=embedding,
+                )
+                await self.storage.replace_target_knowledge(domain, target, consolidated)
+                duration_ms = (time.perf_counter() - t0) * 1000.0
+                wintermute_metrics.record_kb_write(
+                    operation="consolidate",
+                    domain=domain,
+                    capture_type="consolidated",
+                    embedding_source=emb_source,
+                    duration_ms=duration_ms,
+                )
+                return consolidated
+            except Exception as exc:
+                record_span_exception(span, exc)
+                raise
 
     def build_memory_tools(
         self,

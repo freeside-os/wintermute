@@ -1,0 +1,956 @@
+"""HTTP, HTMX, and SSE routes for Mission Control sessions, WorkUnits, HITL, and diff review."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hmac
+from collections.abc import AsyncIterable
+from typing import Any
+
+from blacksheep import Application, Cookie, CookieSameSiteMode, Request, Response, redirect
+from blacksheep import json as json_response
+from blacksheep.server.sse import ServerSentEvent, ServerSentEventsResponse
+from jinja2 import Environment
+
+from app.adapters.inbound.web.rendering import is_htmx, render_template
+from app.adapters.inbound.web.security import (
+    AUTH_COOKIE_NAME,
+    sign_auth_cookie,
+    validate_safe_id,
+)
+from app.bootstrap.container import AppContainer
+from app.domain.models import TaskStatus, utcnow_iso
+
+
+async def _parse_body(request: Request) -> dict[str, Any]:
+    if request.declares_json():
+        data = await request.json()
+        return data if isinstance(data, dict) else {}
+    form = await request.form()
+    if isinstance(form, dict):
+        out: dict[str, Any] = {}
+        for k, v in form.items():
+            if isinstance(v, list) and len(v) == 1:
+                out[k] = v[0]
+            else:
+                out[k] = v
+        return out
+    return {}
+
+
+def _as_bool(val: Any, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    return str(val).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _query_param(request: Request, name: str, default: str = "") -> str:
+    vals = request.query.get(name)
+    if not vals:
+        return default
+    return str(vals[0])
+
+
+def _extract_last_event_id(request: Request) -> int:
+    raw_hdr = request.get_first_header(b"last-event-id")
+    raw = raw_hdr.decode("utf-8", errors="replace").strip() if raw_hdr else ""
+    if not raw:
+        raw = _query_param(request, "since", "0").strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
+
+
+def _task_to_dict(task: Any, *, msg_count: int = 0, wu_count: int = 0, total_usd: float = 0.0) -> dict[str, Any]:
+    return {
+        "id": task.id,
+        "title": task.title,
+        "prompt": task.prompt,
+        "status": task.status.value,
+        "mode": task.mode,
+        "domain": task.domain,
+        "target": task.target,
+        "pipeline_template": task.pipeline_template,
+        "conversation_id": task.conversation_id,
+        "worktree_path": task.worktree_path,
+        "branch_name": task.branch_name,
+        "touched_repos": list(task.touched_repos),
+        "max_usd": task.max_usd,
+        "extra_usd_granted": task.extra_usd_granted,
+        "review_gate": task.review_gate,
+        "pending_question": task.pending_question,
+        "review_summary": task.review_summary,
+        "error_message": task.error_message,
+        "created_at": task.created_at,
+        "updated_at": task.updated_at,
+        "message_count": msg_count,
+        "work_unit_count": wu_count,
+        "total_usd": total_usd,
+    }
+
+
+def _work_unit_to_dict(
+    wu: Any,
+    *,
+    usd_cost: float = 0.0,
+    total_tokens: int = 0,
+    stages: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": wu.id,
+        "task_id": wu.task_id,
+        "title": wu.title,
+        "domain": wu.domain,
+        "target": wu.target,
+        "pipeline_template": wu.pipeline_template,
+        "complexity": wu.complexity,
+        "skills": list(wu.skills),
+        "current_stage_idx": wu.current_stage_idx,
+        "current_stage_name": wu.current_stage_name,
+        "gate_attempts": dict(wu.gate_attempts),
+        "commit_sha": wu.commit_sha,
+        "status": wu.status,
+        "summary": wu.summary,
+        "usd_cost": usd_cost,
+        "total_tokens": total_tokens,
+        "stages": stages or [],
+    }
+
+
+# Live-refreshable fragments of the session detail page (GET /sessions/{id}?partial=...).
+_DETAIL_PARTIALS = {
+    "header": "partials/session_header.html",
+    "work_units": "partials/work_units_panel.html",
+    "chat_log": "partials/chat_log.html",
+}
+
+_WU_ATTENTION_RANK = {
+    "ESCALATED": 0,
+    "FAILED": 1,
+    "RUNNING": 2,
+    "PENDING": 3,
+    "COMPLETED": 4,
+}
+
+# Session list quick-filter groups (the "tabs" on the Sessions page).
+SESSION_GROUPS: dict[str, set[TaskStatus]] = {
+    "active": {TaskStatus.RUNNING, TaskStatus.QUEUED},
+    "attention": {
+        TaskStatus.WAITING_FOR_INPUT,
+        TaskStatus.READY_FOR_REVIEW,
+        TaskStatus.PAUSED,
+        TaskStatus.PAUSED_BUDGET,
+        TaskStatus.FAILED,
+    },
+    "done": {TaskStatus.COMPLETED, TaskStatus.CANCELLED},
+}
+
+# Session statuses surfaced in the global "Needs you" inbox, with tone + reason.
+_ATTENTION_STATUSES: dict[TaskStatus, tuple[str, str]] = {
+    TaskStatus.WAITING_FOR_INPUT: ("warn", "needs your input"),
+    TaskStatus.READY_FOR_REVIEW: ("warn", "ready for review"),
+    TaskStatus.PAUSED_BUDGET: ("err", "budget exhausted"),
+    TaskStatus.FAILED: ("err", "failed"),
+}
+
+
+async def _load_shell_context(container: AppContainer) -> dict[str, Any]:
+    """Global sidebar context: attention inbox, running sessions, spend + slot meters."""
+    sched = container.scheduler.get_status()
+    policy = container.config.cost.policy
+    day_label = utcnow_iso()[:10]
+    daily_usd = await container.storage.get_daily_usd_spent(day_label)
+    tasks = await container.storage.list_tasks(limit=100)
+    running_set = set(sched["running_task_ids"])
+
+    attention: list[dict[str, Any]] = []
+    for t in tasks:
+        hit = _ATTENTION_STATUSES.get(t.status)
+        # Failed sessions only nag for 24h; older failures live in the Sessions list.
+        if hit and not (t.status == TaskStatus.FAILED and (t.updated_at or "")[:10] < day_label):
+            attention.append(
+                {"href": f"/sessions/{t.id}", "title": t.title, "tone": hit[0], "reason": hit[1]}
+            )
+            continue
+        if t.status.is_terminal:
+            continue
+        with contextlib.suppress(Exception):
+            escalated = [
+                wu for wu in await container.storage.list_work_units(t.id)
+                if wu.status == "ESCALATED"
+            ]
+            if escalated:
+                n = len(escalated)
+                attention.append(
+                    {
+                        "href": f"/sessions/{t.id}#wu={escalated[0].id}",
+                        "title": t.title,
+                        "tone": "warn",
+                        "reason": f"{n} escalated work unit{'s' if n != 1 else ''}",
+                    }
+                )
+
+    known_ids = {t.id for t in tasks}
+    with contextlib.suppress(Exception):
+        orphans = [
+            e for e in await container.worktree_manager.list_disk_worktrees()
+            if e.get("task_id") not in known_ids
+        ]
+        if orphans:
+            attention.append(
+                {
+                    "href": "/admin/operations",
+                    "title": f"{len(orphans)} orphaned worktree{'s' if len(orphans) != 1 else ''}",
+                    "tone": "muted",
+                    "reason": "safe to prune",
+                }
+            )
+
+    if policy.max_daily_usd > 0 and daily_usd >= 0.8 * policy.max_daily_usd:
+        attention.insert(
+            0,
+            {
+                "href": "/admin/budget",
+                "title": "Daily budget",
+                "tone": "err" if daily_usd >= policy.max_daily_usd else "warn",
+                "reason": f"${daily_usd:.2f} of ${policy.max_daily_usd:.2f} used",
+            },
+        )
+
+    return {
+        "attention": attention,
+        "running": [{"id": t.id, "title": t.title} for t in tasks if t.id in running_set],
+        "scheduler": sched,
+        "daily_usd": daily_usd,
+        "max_daily_usd": policy.max_daily_usd,
+    }
+
+
+async def _load_session_detail_context(
+    container: AppContainer, task_id: str
+) -> dict[str, Any]:
+    task = await container.single_agent_service.resolve_session(task_id)
+    work_units = await container.storage.list_work_units(task.id)
+    messages = await container.storage.list_task_messages(task.id, limit=300)
+    events_with_seq = await container.storage.list_events_since(
+        task.id, after_seq=0, limit=200
+    )
+    (
+        total_usd,
+        usage,
+        per_role_usd,
+        per_wu_costs,
+        orch_cost,
+    ) = await container.single_agent_service.get_task_detailed_cost_breakdown(task.id)
+
+    policy = container.config.cost.policy
+    base_limit = task.max_usd if task.max_usd is not None else policy.max_task_usd
+    effective_limit = base_limit + task.extra_usd_granted
+    remaining_usd = max(0.0, effective_limit - total_usd)
+
+    wu_items: list[dict[str, Any]] = []
+    for wu in work_units:
+        tpl = container.config.resolve_template_for_domain(
+            wu.domain, override=wu.pipeline_template or None
+        )
+        wu_usd, wu_tokens = per_wu_costs.get(wu.id, (0.0, 0))
+        wu_items.append(
+            _work_unit_to_dict(
+                wu,
+                usd_cost=wu_usd,
+                total_tokens=wu_tokens,
+                stages=[s.name for s in tpl.stages],
+            )
+        )
+
+    pending_interaction = container.scheduler.get_pending_interaction(task.id)
+    questions: list[dict[str, Any]] = (
+        list(pending_interaction.questions) if pending_interaction else []
+    )
+    if not questions and task.status == TaskStatus.WAITING_FOR_INPUT:
+        for _, ev in reversed(events_with_seq):
+            if ev.event_type == "TASK_WAITING_FOR_INPUT" and ev.metadata.get("questions"):
+                questions = list(ev.metadata["questions"])
+                break
+        if not questions and task.pending_question:
+            questions = [{"question": task.pending_question, "options": [], "is_multi_select": False}]
+
+    diffs: list[dict[str, Any]] = []
+    if task.worktree_path or task.status in {
+        TaskStatus.READY_FOR_REVIEW,
+        TaskStatus.COMPLETED,
+        TaskStatus.PAUSED,
+    }:
+        with contextlib.suppress(Exception):
+            diffs = await container.worktree_manager.get_structured_diff(task.id)
+
+    sched = container.scheduler.get_status()
+    wu_sorted = sorted(
+        wu_items, key=lambda w: _WU_ATTENTION_RANK.get(str(w["status"]).upper(), 5)
+    )
+    for w in wu_items:
+        total = len(w["stages"])
+        w["progress_total"] = total
+        w["progress_done"] = (
+            total if str(w["status"]).upper() == "COMPLETED"
+            else min(w["current_stage_idx"], total)
+        )
+    diff_changes = sum(
+        1 for d in diffs if d.get("has_changes") or d.get("commits") or d.get("status_lines")
+    )
+    return {
+        "task": task,
+        "work_units": wu_items,
+        "work_units_sorted": wu_sorted,
+        "default_wu": wu_sorted[0]["id"] if wu_sorted else "",
+        "diff_changes": diff_changes,
+        "messages": messages,
+        "events": events_with_seq,
+        "last_seq": events_with_seq[-1][0] if events_with_seq else 0,
+        "total_usd": total_usd,
+        "effective_limit": effective_limit,
+        "remaining_usd": remaining_usd,
+        "usage": usage,
+        "per_role_usd": per_role_usd,
+        "orch_usd": orch_cost[0],
+        "orch_tokens": orch_cost[1],
+        "questions": questions,
+        "diffs": diffs,
+        "is_running": task.id in sched["running_task_ids"],
+        "is_queued": task.id in sched["queued_task_ids"],
+    }
+
+
+def register_session_routes(
+    app: Application,
+    container: AppContainer,
+    jinja_env: Environment,
+    *,
+    web_token: str | None,
+    cookie_secret: str,
+) -> None:
+    @app.router.get("/health")
+    async def health(_request: Request) -> Response:
+        return json_response(
+            {
+                "status": "ok",
+                "timestamp": utcnow_iso(),
+                "scheduler": container.scheduler.get_status(),
+                "auth_required": bool(web_token),
+            }
+        )
+
+    @app.router.get("/login")
+    async def login_page(request: Request) -> Response:
+        return render_template(
+            jinja_env,
+            request,
+            "login.html",
+            {
+                "next_url": _query_param(request, "next", "/"),
+                "error": _query_param(request, "error", ""),
+            },
+        )
+
+    @app.router.post("/login")
+    async def login_submit(request: Request) -> Response:
+        body = await _parse_body(request)
+        submitted = str(body.get("token") or "").strip()
+        next_url = str(body.get("next") or "/").strip() or "/"
+        if not next_url.startswith("/") or next_url.startswith("//"):
+            next_url = "/"
+        if not web_token or hmac.compare_digest(submitted, web_token):
+            resp = redirect(next_url)
+            if web_token:
+                resp.set_cookie(
+                    Cookie(
+                        name=AUTH_COOKIE_NAME,
+                        value=sign_auth_cookie(web_token, cookie_secret),
+                        path="/",
+                        http_only=True,
+                        same_site=CookieSameSiteMode.LAX,
+                    )
+                )
+            return resp
+        return render_template(
+            jinja_env,
+            request,
+            "login.html",
+            {"next_url": next_url, "error": "Invalid access token."},
+            status=401,
+        )
+
+    @app.router.post("/logout")
+    async def logout(_request: Request) -> Response:
+        resp = redirect("/login")
+        resp.unset_cookie(AUTH_COOKIE_NAME)
+        return resp
+
+    async def _list_sessions_data(request: Request) -> dict[str, Any]:
+        search = _query_param(request, "q", "").strip() or None
+        raw_status = _query_param(request, "status", "").strip().upper()
+        domain = _query_param(request, "domain", "").strip() or None
+        mode = _query_param(request, "mode", "").strip() or None
+        try:
+            limit = max(1, min(200, int(_query_param(request, "limit", "50"))))
+        except ValueError:
+            limit = 50
+
+        status_enum: TaskStatus | None = None
+        if raw_status:
+            with contextlib.suppress(ValueError):
+                status_enum = TaskStatus(raw_status)
+        group = _query_param(request, "group", "").strip().lower()
+        group_statuses = SESSION_GROUPS.get(group) if not status_enum else None
+
+        tasks = await container.storage.list_tasks(
+            status=status_enum,
+            limit=200 if group_statuses else limit,
+            search=search,
+            domain=domain,
+            mode=mode,
+        )
+        if group_statuses:
+            tasks = [t for t in tasks if t.status in group_statuses][:limit]
+        stats = await container.storage.get_session_stats([t.id for t in tasks])
+        sched = container.scheduler.get_status()
+        running_set = set(sched["running_task_ids"])
+        queued_set = set(sched["queued_task_ids"])
+
+        items = []
+        for t in tasks:
+            msg_cnt, wu_cnt, total_usd = stats.get(t.id, (0, 0, 0.0))
+            d = _task_to_dict(t, msg_count=msg_cnt, wu_count=wu_cnt, total_usd=total_usd)
+            d["active_owner"] = (
+                "running"
+                if t.id in running_set
+                else ("queued" if t.id in queued_set else "")
+            )
+            items.append(d)
+
+        return {
+            "sessions": items,
+            "scheduler": sched,
+            "filters": {
+                "q": search or "",
+                "status": raw_status,
+                "domain": domain or "",
+                "mode": mode or "",
+                "group": group if group in SESSION_GROUPS else "",
+            },
+            "statuses": [s.value for s in TaskStatus],
+            "domains": list(container.config.workspace.sub_repos),
+            "templates": sorted(container.config.pipeline.templates),
+            "models": sorted(container.config.models),
+        }
+
+    @app.router.get("/")
+    @app.router.get("/sessions")
+    async def sessions_index(request: Request) -> Response:
+        data = await _list_sessions_data(request)
+        if is_htmx(request) and _query_param(request, "partial") == "rows":
+            return render_template(jinja_env, request, "partials/session_rows.html", data)
+        return render_template(jinja_env, request, "sessions/index.html", data)
+
+    @app.router.get("/api/sessions")
+    async def api_list_sessions(request: Request) -> Response:
+        data = await _list_sessions_data(request)
+        return json_response({"sessions": data["sessions"], "scheduler": data["scheduler"]})
+
+    @app.router.post("/api/sessions")
+    async def api_create_session(request: Request) -> Response:
+        body = await _parse_body(request)
+        prompt = str(body.get("prompt") or "").strip()
+        if not prompt:
+            return json_response({"error": "Prompt is required."}, status=400)
+        title = str(body.get("title") or "").strip() or None
+        domain = str(body.get("domain") or "").strip() or None
+        target = str(body.get("target") or "").strip() or None
+        pipeline_template = str(body.get("pipeline_template") or "").strip() or None
+        model_override = str(body.get("model_override") or "").strip() or None
+        mode = str(body.get("mode") or "multi").strip().lower()
+        fast_path = _as_bool(body.get("fast_path"), default=False)
+        use_worktree = _as_bool(body.get("use_worktree"), default=True)
+        review_gate_raw = body.get("review_gate")
+        review_gate = (
+            _as_bool(review_gate_raw)
+            if review_gate_raw is not None and str(review_gate_raw).strip() != ""
+            else None
+        )
+        max_usd: float | None = None
+        if body.get("max_usd") not in (None, ""):
+            try:
+                max_usd = float(body["max_usd"])
+            except (TypeError, ValueError):
+                return json_response({"error": "Invalid max_usd value."}, status=400)
+        raw_skills = body.get("skills")
+        if isinstance(raw_skills, list):
+            skills = [str(s).strip() for s in raw_skills if str(s).strip()]
+        elif isinstance(raw_skills, str):
+            skills = [s.strip() for s in raw_skills.split(",") if s.strip()]
+        else:
+            skills = []
+
+        try:
+            task = await container.scheduler.create_and_enqueue_session(
+                prompt,
+                title=title,
+                domain=domain,
+                target=target,
+                pipeline_template=pipeline_template,
+                skills=skills,
+                fast_path=fast_path,
+                mode="single" if fast_path else mode,
+                use_worktree=use_worktree,
+                review_gate=review_gate,
+                model_override=model_override,
+                max_usd=max_usd,
+            )
+        except (ValueError, KeyError) as exc:
+            return json_response({"error": str(exc)}, status=400)
+
+        if is_htmx(request):
+            resp = Response(204)
+            resp.add_header(b"HX-Redirect", f"/sessions/{task.id}".encode())
+            return resp
+        return json_response({"session": _task_to_dict(task)}, status=201)
+
+    @app.router.get("/ui/shell")
+    async def ui_shell_status(request: Request) -> Response:
+        ctx = await _load_shell_context(container)
+        return render_template(jinja_env, request, "partials/shell_status.html", ctx)
+
+    @app.router.get("/sessions/{task_id}")
+    async def session_detail_page(request: Request, task_id: str) -> Response:
+        try:
+            validate_safe_id(task_id, label="session_id")
+            ctx = await _load_session_detail_context(container, task_id)
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=400)
+        except KeyError as exc:
+            return json_response({"error": str(exc)}, status=404)
+        partial = _query_param(request, "partial", "")
+        if is_htmx(request) and partial in _DETAIL_PARTIALS:
+            return render_template(jinja_env, request, _DETAIL_PARTIALS[partial], ctx)
+        return render_template(jinja_env, request, "sessions/detail.html", ctx)
+
+    @app.router.get("/api/sessions/{task_id}")
+    async def api_get_session(request: Request, task_id: str) -> Response:
+        try:
+            validate_safe_id(task_id, label="session_id")
+            ctx = await _load_session_detail_context(container, task_id)
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=400)
+        except KeyError as exc:
+            return json_response({"error": str(exc)}, status=404)
+
+        task = ctx["task"]
+        return json_response(
+            {
+                "session": _task_to_dict(
+                    task,
+                    msg_count=len(ctx["messages"]),
+                    wu_count=len(ctx["work_units"]),
+                    total_usd=ctx["total_usd"],
+                ),
+                "work_units": ctx["work_units"],
+                "messages": [
+                    {
+                        "id": m.id,
+                        "sender": m.sender,
+                        "content": m.content,
+                        "created_at": m.created_at,
+                    }
+                    for m in ctx["messages"]
+                ],
+                "events": [
+                    {
+                        "seq": seq,
+                        "id": ev.id,
+                        "source": ev.source,
+                        "event_type": ev.event_type,
+                        "content": ev.content,
+                        "metadata": ev.metadata,
+                        "timestamp": ev.timestamp,
+                    }
+                    for seq, ev in ctx["events"]
+                ],
+                "cost": {
+                    "total_usd": ctx["total_usd"],
+                    "effective_limit_usd": ctx["effective_limit"],
+                    "remaining_usd": ctx["remaining_usd"],
+                    "per_role_usd": ctx["per_role_usd"],
+                    "orchestration_usd": ctx["orch_usd"],
+                    "orchestration_tokens": ctx["orch_tokens"],
+                    "total_tokens": ctx["usage"].total_tokens,
+                },
+                "pending_questions": ctx["questions"],
+                "scheduler": container.scheduler.get_status(),
+            }
+        )
+
+    @app.router.patch("/api/sessions/{task_id}")
+    @app.router.post("/api/sessions/{task_id}/rename")
+    async def api_rename_session(request: Request, task_id: str) -> Response:
+        body = await _parse_body(request)
+        title = str(body.get("title") or "").strip()
+        try:
+            validate_safe_id(task_id, label="session_id")
+            task = await container.single_agent_service.rename_session(task_id, title)
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=400)
+        except KeyError as exc:
+            return json_response({"error": str(exc)}, status=404)
+
+        if is_htmx(request):
+            ctx = await _load_session_detail_context(container, task.id)
+            return render_template(jinja_env, request, "partials/session_header.html", ctx)
+        return json_response({"session": _task_to_dict(task)})
+
+    @app.router.post("/api/sessions/{task_id}/messages")
+    async def api_send_message(request: Request, task_id: str) -> Response:
+        body = await _parse_body(request)
+        content = str(body.get("content") or body.get("prompt") or "").strip()
+        fast_path_raw = body.get("fast_path")
+        fast_path = (
+            _as_bool(fast_path_raw)
+            if fast_path_raw is not None and str(fast_path_raw).strip() != ""
+            else None
+        )
+        model_override = str(body.get("model_override") or "").strip() or None
+        try:
+            validate_safe_id(task_id, label="session_id")
+            task = await container.scheduler.send_message(
+                task_id, content, fast_path=fast_path, model_override=model_override
+            )
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=400)
+        except KeyError as exc:
+            return json_response({"error": str(exc)}, status=404)
+        except RuntimeError as exc:
+            return json_response({"error": str(exc)}, status=409)
+
+        if is_htmx(request):
+            ctx = await _load_session_detail_context(container, task.id)
+            return render_template(jinja_env, request, "partials/session_chat.html", ctx)
+        return json_response({"session": _task_to_dict(task)}, status=202)
+
+    @app.router.post("/api/sessions/{task_id}/answer")
+    async def api_answer_interaction(request: Request, task_id: str) -> Response:
+        body = await _parse_body(request)
+        raw_answers = body.get("answers")
+        answers: list[str]
+        if isinstance(raw_answers, list):
+            answers = [str(x).strip() for x in raw_answers if str(x).strip()]
+        elif isinstance(raw_answers, str) and raw_answers.strip():
+            answers = [raw_answers.strip()]
+        else:
+            choices = body.get("choice")
+            if isinstance(choices, list):
+                answers = [", ".join(str(c).strip() for c in choices if str(c).strip())]
+            elif isinstance(choices, str) and choices.strip():
+                answers = [choices.strip()]
+            else:
+                ans = str(body.get("answer") or "").strip()
+                answers = [ans] if ans else []
+
+        try:
+            validate_safe_id(task_id, label="session_id")
+            task = await container.scheduler.answer_interaction(task_id, answers)
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=400)
+        except KeyError as exc:
+            return json_response({"error": str(exc)}, status=404)
+        except RuntimeError as exc:
+            return json_response({"error": str(exc)}, status=409)
+
+        if is_htmx(request):
+            ctx = await _load_session_detail_context(container, task.id)
+            return render_template(jinja_env, request, "partials/session_chat.html", ctx)
+        return json_response({"session": _task_to_dict(task), "answered": True})
+
+    @app.router.post("/api/sessions/{task_id}/pause")
+    async def api_pause_session(request: Request, task_id: str) -> Response:
+        try:
+            validate_safe_id(task_id, label="session_id")
+            task = await container.scheduler.pause_session(task_id)
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=400)
+        except KeyError as exc:
+            return json_response({"error": str(exc)}, status=404)
+        except RuntimeError as exc:
+            return json_response({"error": str(exc)}, status=409)
+        if is_htmx(request):
+            if _query_param(request, "from") == "list":
+                return Response(204, headers=[(b"HX-Trigger", b"wm:sessions-refresh")])
+            ctx = await _load_session_detail_context(container, task.id)
+            return render_template(jinja_env, request, "partials/session_header.html", ctx)
+        return json_response({"session": _task_to_dict(task)})
+
+    @app.router.post("/api/sessions/{task_id}/resume")
+    async def api_resume_session(request: Request, task_id: str) -> Response:
+        body = await _parse_body(request)
+        prompt = str(body.get("prompt") or "").strip() or None
+        try:
+            validate_safe_id(task_id, label="session_id")
+            task = await container.scheduler.resume_session(task_id, prompt=prompt)
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=400)
+        except KeyError as exc:
+            return json_response({"error": str(exc)}, status=404)
+        except RuntimeError as exc:
+            return json_response({"error": str(exc)}, status=409)
+        if is_htmx(request):
+            if _query_param(request, "from") == "list":
+                return Response(204, headers=[(b"HX-Trigger", b"wm:sessions-refresh")])
+            ctx = await _load_session_detail_context(container, task.id)
+            return render_template(jinja_env, request, "partials/session_header.html", ctx)
+        return json_response({"session": _task_to_dict(task)}, status=202)
+
+    @app.router.post("/api/sessions/{task_id}/cancel")
+    async def api_cancel_session(request: Request, task_id: str) -> Response:
+        try:
+            validate_safe_id(task_id, label="session_id")
+            task = await container.scheduler.cancel_session(task_id)
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=400)
+        except KeyError as exc:
+            return json_response({"error": str(exc)}, status=404)
+        if is_htmx(request):
+            ctx = await _load_session_detail_context(container, task.id)
+            return render_template(jinja_env, request, "partials/session_header.html", ctx)
+        return json_response({"session": _task_to_dict(task)})
+
+    @app.router.delete("/api/sessions/{task_id}")
+    @app.router.post("/api/sessions/{task_id}/delete")
+    async def api_delete_session(request: Request, task_id: str) -> Response:
+        body = await _parse_body(request)
+        q_cleanup = _query_param(request, "cleanup_worktree", "")
+        cleanup_wt = (
+            _as_bool(q_cleanup, default=True)
+            if q_cleanup != ""
+            else _as_bool(body.get("cleanup_worktree"), default=True)
+        )
+        try:
+            validate_safe_id(task_id, label="session_id")
+            existing = await container.single_agent_service.resolve_session(task_id)
+            sched = container.scheduler.get_status()
+            if (
+                existing.id in sched["running_task_ids"]
+                or existing.id in sched["queued_task_ids"]
+            ):
+                await container.scheduler.cancel_session(existing.id)
+            deleted = await container.single_agent_service.delete_session(
+                existing.id, cleanup_worktree=cleanup_wt
+            )
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=400)
+        except KeyError as exc:
+            return json_response({"error": str(exc)}, status=404)
+
+        if is_htmx(request):
+            resp = Response(204)
+            resp.add_header(b"HX-Redirect", b"/sessions")
+            return resp
+        return json_response({"deleted": deleted.id, "cleanup_worktree": cleanup_wt})
+
+    @app.router.post("/api/work-units/{wu_id}/resume")
+    async def api_resume_work_unit(request: Request, wu_id: str) -> Response:
+        body = await _parse_body(request)
+        hint = str(body.get("hint") or "").strip() or None
+        try:
+            validate_safe_id(wu_id, label="work_unit_id")
+            task = await container.scheduler.enqueue_work_unit_resume(
+                wu_id, from_start=False, hint=hint
+            )
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=400)
+        except KeyError as exc:
+            return json_response({"error": str(exc)}, status=404)
+        except RuntimeError as exc:
+            return json_response({"error": str(exc)}, status=409)
+        if is_htmx(request):
+            ctx = await _load_session_detail_context(container, task.id)
+            return render_template(jinja_env, request, "partials/work_units_panel.html", ctx)
+        return json_response({"task_id": task.id, "work_unit_id": wu_id, "status": task.status.value}, status=202)
+
+    @app.router.post("/api/work-units/{wu_id}/retry")
+    async def api_retry_work_unit(request: Request, wu_id: str) -> Response:
+        body = await _parse_body(request)
+        hint = str(body.get("hint") or "").strip() or None
+        try:
+            validate_safe_id(wu_id, label="work_unit_id")
+            task = await container.scheduler.enqueue_work_unit_resume(
+                wu_id, from_start=True, hint=hint
+            )
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=400)
+        except KeyError as exc:
+            return json_response({"error": str(exc)}, status=404)
+        except RuntimeError as exc:
+            return json_response({"error": str(exc)}, status=409)
+        if is_htmx(request):
+            ctx = await _load_session_detail_context(container, task.id)
+            return render_template(jinja_env, request, "partials/work_units_panel.html", ctx)
+        return json_response({"task_id": task.id, "work_unit_id": wu_id, "status": task.status.value}, status=202)
+
+    @app.router.get("/api/work-units/{wu_id}/logs")
+    async def api_work_unit_logs(_request: Request, wu_id: str) -> Response:
+        try:
+            validate_safe_id(wu_id, label="work_unit_id")
+            logs = await container.single_agent_service.get_work_unit_logs(wu_id)
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=400)
+        except KeyError as exc:
+            return json_response({"error": str(exc)}, status=404)
+        return json_response({"work_unit_id": wu_id, "logs": logs})
+
+    @app.router.get("/api/sessions/{task_id}/diff")
+    async def api_session_diff(request: Request, task_id: str) -> Response:
+        repo = _query_param(request, "repo", "").strip()
+        try:
+            validate_safe_id(task_id, label="session_id")
+            sub_repos: list[str] | None = None
+            if repo:
+                validate_safe_id(repo, label="repo")
+                if repo not in container.config.workspace.sub_repos:
+                    return json_response({"error": f"Unknown sub-repo '{repo}'."}, status=400)
+                sub_repos = [repo]
+            task = await container.single_agent_service.resolve_session(task_id)
+            diffs = await container.worktree_manager.get_structured_diff(
+                task.id, sub_repos=sub_repos
+            )
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=400)
+        except KeyError as exc:
+            return json_response({"error": str(exc)}, status=404)
+
+        if is_htmx(request):
+            return render_template(
+                jinja_env,
+                request,
+                "partials/diff_panel.html",
+                {"task": task, "diffs": diffs},
+            )
+        return json_response({"task_id": task.id, "diffs": diffs})
+
+    @app.router.post("/api/sessions/{task_id}/request-changes")
+    async def api_request_changes(request: Request, task_id: str) -> Response:
+        body = await _parse_body(request)
+        feedback = str(body.get("feedback") or "").strip()
+        try:
+            validate_safe_id(task_id, label="session_id")
+            task = await container.scheduler.send_message(task_id, feedback)
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=400)
+        except KeyError as exc:
+            return json_response({"error": str(exc)}, status=404)
+        except RuntimeError as exc:
+            return json_response({"error": str(exc)}, status=409)
+        if is_htmx(request):
+            ctx = await _load_session_detail_context(container, task.id)
+            return render_template(jinja_env, request, "partials/session_header.html", ctx)
+        return json_response({"session": _task_to_dict(task)}, status=202)
+
+    @app.router.post("/api/sessions/{task_id}/approve")
+    async def api_approve_and_land(request: Request, task_id: str) -> Response:
+        body = await _parse_body(request)
+        strategy = str(body.get("strategy") or "ff").strip().lower()
+        cleanup_wt = _as_bool(body.get("cleanup_worktree"), default=True)
+        try:
+            validate_safe_id(task_id, label="session_id")
+            res = await container.single_agent_service.approve_and_land(
+                task_id, strategy=strategy, cleanup_worktree=cleanup_wt
+            )
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=400)
+        except KeyError as exc:
+            return json_response({"error": str(exc)}, status=404)
+        except RuntimeError as exc:
+            return json_response({"error": str(exc)}, status=409)
+
+        task = res["task"]
+        if is_htmx(request):
+            ctx = await _load_session_detail_context(container, task.id)
+            return render_template(jinja_env, request, "partials/session_header.html", ctx)
+        return json_response(
+            {"session": _task_to_dict(task), "merge_results": res["merge_results"]}
+        )
+
+    def _sse_stream(request: Request, task_id: str | None) -> ServerSentEventsResponse:
+        after_seq = _extract_last_event_id(request)
+        replay_only = _as_bool(_query_param(request, "replay_only", "0"))
+
+        async def _provider() -> AsyncIterable[ServerSentEvent]:
+            last_sent_seq = after_seq
+            async with container.event_bus.subscribe(task_id) as queue:
+                historical = await container.storage.list_events_since(
+                    task_id, after_seq=after_seq, limit=200
+                )
+                for seq, ev in historical:
+                    last_sent_seq = max(last_sent_seq, seq)
+                    payload = {
+                        "seq": seq,
+                        "id": ev.id,
+                        "task_id": ev.task_id,
+                        "source": ev.source,
+                        "event_type": ev.event_type,
+                        "content": ev.content,
+                        "metadata": ev.metadata,
+                        "timestamp": ev.timestamp,
+                    }
+                    yield ServerSentEvent(
+                        data=payload,
+                        event="wintermute",
+                        id=str(seq),
+                    )
+                if replay_only:
+                    return
+
+                while not container.event_bus.closed:
+                    try:
+                        live = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    except TimeoutError:
+                        if container.event_bus.closed:
+                            return
+                        yield ServerSentEvent(data="", comment="keepalive")
+                        continue
+                    except asyncio.CancelledError:
+                        return
+                    if live is None:
+                        return
+                    if live.seq is not None and live.seq <= last_sent_seq:
+                        continue
+                    if live.seq is not None:
+                        last_sent_seq = live.seq
+                    payload = {
+                        "seq": live.seq,
+                        "task_id": live.task_id,
+                        "event_type": live.event_type,
+                        "payload": live.payload,
+                        "content": live.payload.get("content", ""),
+                        "timestamp": live.timestamp,
+                    }
+                    yield ServerSentEvent(
+                        data=payload,
+                        event="wintermute",
+                        id=str(live.seq) if live.seq is not None else None,
+                    )
+
+        return ServerSentEventsResponse(_provider)
+
+    @app.router.get("/api/events")
+    async def api_global_events(request: Request) -> Response:
+        return _sse_stream(request, None)
+
+    @app.router.get("/api/sessions/{task_id}/events")
+    async def api_session_events(request: Request, task_id: str) -> Response:
+        try:
+            validate_safe_id(task_id, label="session_id")
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=400)
+        return _sse_stream(request, task_id)

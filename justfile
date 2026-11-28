@@ -34,9 +34,13 @@ tools *args:
 memory *args:
     uv run python -m app.cli memory "$@"
 
+# Inspect or reset Wintermute cost budgets and monthly expenses
+budget *args:
+    uv run python -m app.cli budget "$@"
+
 # Start the Wintermute web mission-control server
 serve host="127.0.0.1" port="8420":
-    uv run uvicorn app.adapters.inbound.web:app --host {{ host }} --port {{ port }}
+    uv run uvicorn app.adapters.inbound.web:app --host {{ host }} --port {{ port }} --timeout-graceful-shutdown 3
 
 # Run wintermute unit and integration tests
 test:

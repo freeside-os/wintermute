@@ -1,0 +1,190 @@
+{% extends "base.html" %}
+{% import "partials/_ui.html" as ui %}
+{% block title %}Budget — Wintermute{% endblock %}
+{% block content %}
+{%- set used_ids = (configured_model_ids + (breakdowns.by_model | map(attribute="model_id") | list)) | unique | list -%}
+<div class="wm-page">
+  <div class="wm-page-head">
+    <div>
+      <h1>Budget</h1>
+      <p>Spend governance, session top-ups, and model pricing</p>
+    </div>
+    <div class="wm-page-actions">
+      <form method="POST" action="/api/admin/pricing/refresh" hx-post="/api/admin/pricing/refresh">
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+        <button type="submit" class="wm-btn-ghost wm-btn-sm">{{ ui.icon("refresh", 13) }} Refresh pricing</button>
+      </form>
+      <button type="button" class="wm-btn-ghost wm-btn-sm" command="show-modal" commandfor="budget-settings-dialog">{{ ui.icon("settings", 13) }} Limits</button>
+    </div>
+  </div>
+
+  <section class="wm-grid-3" aria-label="Spend overview" style="margin-block-end: 1rem;">
+    <div class="wm-card wm-stat" style="margin: 0;">
+      <span class="wm-stat-label">Today · {{ day_label }}</span>
+      <span class="wm-stat-value">{{ daily_usd_spent | usd2 }} <small>of {{ max_daily_usd | usd2 }}</small></span>
+      {{ ui.meter(daily_usd_spent, max_daily_usd) }}
+    </div>
+    <div class="wm-card wm-stat" style="margin: 0;">
+      <span class="wm-stat-label">This month · {{ month_label }}</span>
+      <span class="wm-stat-value">{{ monthly_usd_spent | usd2 }}</span>
+      {% if monthly_history %}
+      {% set hist_max = monthly_history | map(attribute="total_usd") | max %}
+      <div class="wm-spark" aria-label="Monthly spend history">
+        {% for m in monthly_history | reverse %}
+        <span title="{{ m.month }} · {{ m.total_usd | usd2 }}" style="block-size: {{ '%.0f'|format(pct(m.total_usd, hist_max) if hist_max else 0) }}%"></span>
+        {% endfor %}
+      </div>
+      {% endif %}
+    </div>
+    <div class="wm-card wm-stat" style="margin: 0;">
+      <span class="wm-stat-label">Default session limit</span>
+      <span class="wm-stat-value">{{ max_task_usd | usd2 }}</span>
+      <span class="wm-faint wm-small">Per session, before top-ups</span>
+    </div>
+  </section>
+
+  <section class="wm-card wm-card-flush">
+    <div class="wm-card-head"><h2>Session budgets</h2><span class="wm-faint wm-small">{{ session_budgets | length }} recent</span></div>
+    {% if not session_budgets %}
+    <div class="wm-empty">No sessions yet.</div>
+    {% else %}
+    <table class="wm-table" style="margin-block-start: 0.6rem;">
+      <thead><tr><th>Session</th><th>Status</th><th style="inline-size: 28%;">Spent / limit</th><th class="wm-num">Remaining</th><th class="wm-num">Top-up</th></tr></thead>
+      <tbody>
+        {% for sb in session_budgets %}
+        <tr>
+          <td><div class="wm-title-cell"><a href="/sessions/{{ sb.id }}">{{ sb.title | compact(56) }}</a></div></td>
+          <td>{{ ui.status(sb.status) }}</td>
+          <td>
+            <div class="wm-stack" style="gap: 0.3rem;">
+              <span class="wm-mono wm-small">{{ sb.spent_usd | usd2 }} <span class="wm-faint">/ {{ sb.limit_usd | usd2 }}</span></span>
+              {{ ui.meter(sb.spent_usd, sb.limit_usd) }}
+            </div>
+          </td>
+          <td class="wm-num wm-mono">{{ sb.remaining_usd | usd2 }}</td>
+          <td class="wm-num">
+            <details class="wm-menu" style="display: inline-block;">
+              <summary class="wm-btn-ghost wm-btn-sm" role="button">{{ ui.icon("plus", 12) }} Grant</summary>
+              <div class="wm-menu-panel wm-menu-wide" style="min-inline-size: 240px;">
+                <form class="wm-inline-form" method="POST" action="/api/sessions/{{ sb.id }}/budget" hx-post="/api/sessions/{{ sb.id }}/budget">
+                  <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+                  <label for="topup-{{ sb.id }}" class="visually-hidden">Top-up USD for {{ sb.id }}</label>
+                  <input id="topup-{{ sb.id }}" name="amount" type="number" step="0.50" min="0.10" value="5.00" style="inline-size: 96px;">
+                  <button type="submit" class="wm-btn-sm">Grant USD</button>
+                </form>
+              </div>
+            </details>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+  </section>
+
+  <div class="wm-grid-2">
+    {% for title, rows, key in [("Cost by role", breakdowns.by_role, "role"), ("Cost by model", breakdowns.by_model, "model_id")] %}
+    <section class="wm-card">
+      <h2>{{ title }}</h2>
+      {% if not rows %}
+      <p class="wm-faint wm-small">No spend recorded yet.</p>
+      {% else %}
+      {% set mx = rows | map(attribute="usd_cost") | max %}
+      <ul class="wm-bars">
+        {% for r in rows | sort(attribute="usd_cost", reverse=True) %}
+        <li>
+          <span class="{% if key == 'model_id' %}wm-mono{% endif %}">{{ r[key] }}</span>
+          <span class="wm-mono">{{ r.usd_cost | usd }}</span>
+          {{ ui.meter(r.usd_cost, mx, "run") }}
+          <span class="wm-faint">{{ r.turns }} turn{{ "s" if r.turns != 1 }} · {{ r.total_tokens | tokens_short }} tokens</span>
+        </li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </section>
+    {% endfor %}
+  </div>
+
+  <section class="wm-card wm-card-flush">
+    <div class="wm-card-head"><h2>Pricing for models in use</h2><span class="wm-faint wm-small">USD per 1M tokens</span></div>
+    <table class="wm-table" style="margin-block-start: 0.6rem;">
+      <thead><tr><th>Model</th><th class="wm-num">Input</th><th class="wm-num">Cached</th><th class="wm-num">Output</th><th class="wm-num">Thinking</th><th>Source</th><th class="wm-num">Fetched</th></tr></thead>
+      <tbody>
+        {% set ns = namespace(n=0) %}
+        {% for p in pricing_cache if p.model_id in used_ids %}
+        {% set ns.n = ns.n + 1 %}
+        <tr>
+          <td class="wm-mono">{{ p.model_id }}</td>
+          <td class="wm-num wm-mono">{{ p.input_cost_per_1m | usd2 }}</td>
+          <td class="wm-num wm-mono">{{ p.cached_input_cost_per_1m | usd2 }}</td>
+          <td class="wm-num wm-mono">{{ p.output_cost_per_1m | usd2 }}</td>
+          <td class="wm-num wm-mono">{{ p.thinking_cost_per_1m | usd2 }}</td>
+          <td class="wm-muted wm-small">{{ p.source }}</td>
+          <td class="wm-num wm-faint">{{ ui.ago(p.fetched_at) }}</td>
+        </tr>
+        {% endfor %}
+        {% if ns.n == 0 %}
+        <tr><td colspan="7" class="wm-faint">No cached pricing matches the configured models ({{ configured_model_ids | join(", ") }}).</td></tr>
+        {% endif %}
+      </tbody>
+    </table>
+
+    <details class="wm-disclosure" style="padding: 0.75rem 1.1rem; border-block-start: 1px solid var(--wm-border);"
+             x-data="{ q: '' }">
+      <summary>{{ ui.icon("chevron-down", 14, "wm-chev") }} All cached pricing <span class="wm-count">{{ pricing_cache | length }}</span></summary>
+      <div class="wm-searchbar" style="margin-block: 0.75rem;">
+        {{ ui.icon("search", 14) }}
+        <input type="search" placeholder="Filter models…" aria-label="Filter cached pricing" x-model.debounce.200ms="q"
+               x-effect="const needle = q.toLowerCase(); $root.querySelectorAll('tbody tr').forEach(r => r.hidden = needle && !r.dataset.k.includes(needle))">
+      </div>
+      <div class="table-wrapper" style="max-block-size: 480px;">
+        <table>
+          <thead><tr><th>Model</th><th class="wm-num">Input</th><th class="wm-num">Cached</th><th class="wm-num">Output</th><th class="wm-num">Thinking</th><th>Source</th></tr></thead>
+          <tbody>
+            {% for p in pricing_cache %}
+            <tr data-k="{{ (p.model_id ~ ' ' ~ p.source) | lower }}">
+              <td class="wm-mono">{{ p.model_id }}</td>
+              <td class="wm-num wm-mono">{{ p.input_cost_per_1m | usd2 }}</td>
+              <td class="wm-num wm-mono">{{ p.cached_input_cost_per_1m | usd2 }}</td>
+              <td class="wm-num wm-mono">{{ p.output_cost_per_1m | usd2 }}</td>
+              <td class="wm-num wm-mono">{{ p.thinking_cost_per_1m | usd2 }}</td>
+              <td class="wm-muted wm-small">{{ p.source }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </details>
+  </section>
+</div>
+
+<dialog id="budget-settings-dialog" aria-labelledby="budget-settings-title">
+  <article>
+    <header>
+      <h2 id="budget-settings-title">Budget limits</h2>
+      <button type="button" class="wm-btn-ghost wm-btn-icon wm-btn-sm" command="close" commandfor="budget-settings-dialog" aria-label="Close">{{ ui.icon("x", 14) }}</button>
+    </header>
+    <form method="POST" action="/api/admin/budget/daily" hx-post="/api/admin/budget/daily">
+      <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+      <label for="daily-amount">Daily spend ceiling (USD)</label>
+      <div class="wm-inline-form">
+        <input id="daily-amount" name="amount" type="number" step="1.00" min="0.50" value="{{ max_daily_usd }}" required style="inline-size: 140px;">
+        <label for="daily-additive" style="margin: 0;"><input id="daily-additive" name="additive" type="checkbox" value="true"> Add to current limit</label>
+        <button type="submit" class="wm-btn-sm">Save</button>
+      </div>
+      <p class="wm-faint wm-small" style="margin-block-start: 0.4rem;">Sessions paused by the daily ceiling resume automatically when it's raised.</p>
+    </form>
+
+    <div class="wm-danger-zone">
+      <h3>Danger zone</h3>
+      <p class="wm-small wm-muted">Resetting clears the recorded spend for {{ month_label }}. Use after a billing correction.</p>
+      <form method="POST" action="/api/admin/budget/reset" hx-post="/api/admin/budget/reset"
+            hx-confirm="Reset all recorded spend for {{ month_label }}?">
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+        <input type="hidden" name="month" value="{{ month_label }}">
+        <button type="submit" class="wm-btn-danger wm-btn-sm">{{ ui.icon("trash", 13) }} Reset {{ month_label }} spend</button>
+      </form>
+    </div>
+  </article>
+</dialog>
+{% endblock %}

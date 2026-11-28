@@ -6,6 +6,7 @@ skills:
   - packages-audit
 allowed_tools:
   - "@read_only"
+  - escalate_to_tech_lead
   - search_memory
   - view_file
   - list_directory
@@ -13,6 +14,7 @@ allowed_tools:
   - find_file
   - search_web
   - read_url_content
+  - http_fetch
   - run_command
 denied_tools:
   - edit_file

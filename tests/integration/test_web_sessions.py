@@ -1,0 +1,539 @@
+"""Integration tests for Web Mission Control session, WorkUnit, SSE, HITL, and diff review routes."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+from blacksheep.contents import JSONContent
+from blacksheep.testing import TestClient
+
+from app.adapters.inbound.web import create_app
+from app.application.event_bus import EventBus
+from app.application.ports import StageTurnResult
+from app.bootstrap.config import load_config
+from app.bootstrap.container import AppContainer, build_container
+from app.domain.cost import TokenUsage
+from app.domain.models import AgentRole, TaskEvent
+
+
+def _init_git_repo(repo_dir: Path, filename: str, content: str) -> None:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    (repo_dir / filename).write_text(content, encoding="utf-8")
+    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@freeside.local"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Freeside Test"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "--no-gpg-sign", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+
+
+def _fake_dump(_ws: Path) -> dict[str, Any]:
+    return {
+        "recipes": {},
+        "modules": {
+            "pkg": {
+                "recipes": {
+                    "verify": {"name": "verify", "doc": "verify", "parameters": [{"name": "pkg_name"}]},
+                    "resolve": {"name": "resolve", "doc": "resolve", "parameters": [{"name": "pkg_name"}]},
+                    "build": {"name": "build", "doc": "build", "parameters": [{"name": "pkg_name"}]},
+                    "logs": {"name": "logs", "doc": "logs", "parameters": [{"name": "pkg_name"}]},
+                }
+            },
+            "docs": {"recipes": {}},
+            "git": {"recipes": {"status": {"name": "status", "doc": "status", "parameters": []}}},
+        },
+    }
+
+
+def _make_web_container(tmp_path: Path) -> tuple[AppContainer, dict[str, Any]]:
+    _init_git_repo(tmp_path / "docs", "README.md", "# Docs\n")
+    (tmp_path / ".wintermute").mkdir(parents=True, exist_ok=True)
+    default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
+    cfg = load_config(workspace_root=tmp_path, default_toml_path=default_toml)
+    state: dict[str, Any] = {"ask_hitl": False}
+
+    async def turn_runner(ctx: dict[str, Any]) -> StageTurnResult:
+        role: AgentRole = ctx["role"]
+        usage = TokenUsage(prompt_tokens=400, candidate_tokens=150, total_tokens=550)
+        if state["ask_hitl"] and role == AgentRole.COORDINATOR:
+            state["ask_hitl"] = False
+            icb = ctx.get("interaction_callback")
+            assert icb is not None
+            answers = await icb(
+                [
+                    {
+                        "question": "Proceed with fast or thorough mode?",
+                        "options": [
+                            {"id": "fast", "text": "Fast"},
+                            {"id": "thorough", "text": "Thorough"},
+                        ],
+                        "is_multi_select": False,
+                    }
+                ]
+            )
+            return StageTurnResult(response_text=f"User chose {answers[0]}.", usage=usage)
+        if role == AgentRole.REVIEWER:
+            return StageTurnResult(response_text="LGTM", usage=usage, files_modified=False)
+        if role in {AgentRole.JUNIOR_CODER, AgentRole.SENIOR_CODER, AgentRole.DOC_WRITER}:
+            target_md = Path(ctx["worktree_path"]) / "docs" / "README.md"
+            target_md.parent.mkdir(parents=True, exist_ok=True)
+            target_md.write_text("# Docs Updated\n", encoding="utf-8")
+            return StageTurnResult(response_text="Updated README.", usage=usage, files_modified=True)
+        if role == AgentRole.COORDINATOR:
+            for tool in ctx["tools"]:
+                if getattr(tool, "__name__", "") == "dispatch_work_unit":
+                    msg = await tool(domain="docs", pipeline_template="standard_change", fast_path=True)
+                    return StageTurnResult(response_text=f"Dispatched: {msg}", usage=usage)
+        return StageTurnResult(response_text="Completed turn.", usage=usage)
+
+    async def cmd_runner(cmd: list[str], cwd: Path, env: dict[str, str]) -> tuple[int, str, str]:
+        if len(cmd) > 1 and cmd[1] == "pkg::logs":
+            return 0, "build log line 1\nbuild log line 2", ""
+        return 0, "ok", ""
+
+    container = build_container(
+        config=cfg,
+        turn_runner=turn_runner,
+        command_runner=cmd_runner,
+        dump_provider=_fake_dump,
+    )
+    return container, state
+
+
+async def _get_csrf_headers(client: TestClient) -> dict[str, str]:
+    resp = await client.get("/health")
+    assert resp.status == 200
+    csrf_cookie = resp.cookies.get("wintermute_csrf")
+    assert csrf_cookie is not None
+    return {
+        "X-CSRF-Token": csrf_cookie.value,
+        "Cookie": f"wintermute_csrf={csrf_cookie.value}",
+    }
+
+
+@pytest.mark.asyncio
+async def test_web_session_lifecycle_hitl_diff_and_approve(tmp_path: Path) -> None:
+    container, state = _make_web_container(tmp_path)
+    app = create_app(container=container, sync_pricing=False, enable_telemetry_middleware=False)
+    await app.start()
+    try:
+        client = TestClient(app)
+        csrf_hdr = await _get_csrf_headers(client)
+
+        # 1. Mission Control HTML index
+        index_resp = await client.get("/")
+        assert index_resp.status == 200
+        index_html = await index_resp.text()
+        assert "Wintermute Mission Control" in index_html
+
+        # 2. Create a HITL session via API
+        state["ask_hitl"] = True
+        create_resp = await client.post(
+            "/api/sessions",
+            content=JSONContent({"prompt": "Update docs guide", "domain": "docs", "mode": "multi"}),
+            headers=csrf_hdr,
+        )
+        assert create_resp.status == 201
+        created = (await create_resp.json())["session"]
+        task_id = created["id"]
+
+        # Wait for WAITING_FOR_INPUT
+        for _ in range(50):
+            detail_r = await client.get(f"/api/sessions/{task_id}")
+            detail_j = await detail_r.json()
+            if detail_j["session"]["status"] == "WAITING_FOR_INPUT":
+                break
+            await asyncio.sleep(0.02)
+        assert detail_j["session"]["status"] == "WAITING_FOR_INPUT"
+        assert detail_j["pending_questions"]
+
+        # Submit inline HITL answer
+        ans_resp = await client.post(
+            f"/api/sessions/{task_id}/answer",
+            content=JSONContent({"answers": ["Fast"]}),
+            headers=csrf_hdr,
+        )
+        assert ans_resp.status == 200
+
+        for _ in range(50):
+            detail_r = await client.get(f"/api/sessions/{task_id}")
+            detail_j = await detail_r.json()
+            if detail_j["session"]["status"] in {"COMPLETED", "READY_FOR_REVIEW"}:
+                break
+            await asyncio.sleep(0.02)
+
+        # 3. Create a fast-path worktree session that produces READY_FOR_REVIEW diff
+        fp_resp = await client.post(
+            "/api/sessions",
+            content=JSONContent(
+                {
+                    "prompt": "Update docs README",
+                    "domain": "docs",
+                    "pipeline_template": "standard_change",
+                    "fast_path": True,
+                    "use_worktree": True,
+                    "review_gate": True,
+                }
+            ),
+            headers=csrf_hdr,
+        )
+        assert fp_resp.status == 201
+        fp_id = (await fp_resp.json())["session"]["id"]
+
+        for _ in range(60):
+            d_r = await client.get(f"/api/sessions/{fp_id}")
+            d_j = await d_r.json()
+            if d_j["session"]["status"] == "READY_FOR_REVIEW":
+                break
+            await asyncio.sleep(0.02)
+        assert d_j["session"]["status"] == "READY_FOR_REVIEW"
+        assert len(d_j["work_units"]) == 1
+        wu_id = d_j["work_units"][0]["id"]
+        assert d_j["cost"]["total_usd"] > 0.0
+
+        # HTML detail page renders cleanly
+        html_detail = await client.get(f"/sessions/{fp_id}")
+        assert html_detail.status == 200
+        detail_html = await html_detail.text()
+        assert fp_id in detail_html
+        assert 'id="wu-details"' in detail_html and wu_id in detail_html
+
+        # Live-refresh fragments (HTMX only) + work-unit panel carries OOB details
+        hx = {"HX-Request": "true"}
+        for partial, marker in (
+            ("header", 'id="session-header"'),
+            ("work_units", 'hx-swap-oob="true"'),
+            ("chat_log", 'id="chat-log"'),
+        ):
+            frag = await client.get(f"/sessions/{fp_id}?partial={partial}", headers=hx)
+            assert frag.status == 200
+            frag_html = await frag.text()
+            assert marker in frag_html
+            assert "<html" not in frag_html
+
+        # Global sidebar status: READY_FOR_REVIEW session lands in the "Needs you" inbox
+        shell = await client.get("/ui/shell", headers=hx)
+        assert shell.status == 200
+        shell_html = await shell.text()
+        assert f"/sessions/{fp_id}" in shell_html
+        assert "ready for review" in shell_html
+
+        # Quick-filter groups on the sessions list
+        attn = await client.get("/sessions?partial=rows&group=attention", headers=hx)
+        assert fp_id in await attn.text()
+        done = await client.get("/sessions?partial=rows&group=done", headers=hx)
+        assert fp_id not in await done.text()
+
+        # Rename session
+        ren_r = await client.patch(
+            f"/api/sessions/{fp_id}",
+            content=JSONContent({"title": "Docs README Update"}),
+            headers=csrf_hdr,
+        )
+        assert ren_r.status == 200
+        assert (await ren_r.json())["session"]["title"] == "Docs README Update"
+
+        # Inspect diff
+        diff_r = await client.get(f"/api/sessions/{fp_id}/diff?repo=docs")
+        assert diff_r.status == 200
+        diffs = (await diff_r.json())["diffs"]
+        assert diffs and diffs[0]["repo"] == "docs"
+        assert diffs[0]["has_changes"] is True
+
+        # Request Changes -> runs follow-up and returns to READY_FOR_REVIEW
+        rc_r = await client.post(
+            f"/api/sessions/{fp_id}/request-changes",
+            content=JSONContent({"feedback": "Also polish heading"}),
+            headers=csrf_hdr,
+        )
+        assert rc_r.status == 202
+        for _ in range(60):
+            d_r2 = await client.get(f"/api/sessions/{fp_id}")
+            if (await d_r2.json())["session"]["status"] == "READY_FOR_REVIEW":
+                break
+            await asyncio.sleep(0.02)
+
+        # Approve & Land
+        app_r = await client.post(
+            f"/api/sessions/{fp_id}/approve",
+            content=JSONContent({"strategy": "ff", "cleanup_worktree": True}),
+            headers=csrf_hdr,
+        )
+        assert app_r.status == 200
+        assert (await app_r.json())["session"]["status"] == "COMPLETED"
+        assert (tmp_path / "docs" / "README.md").read_text(encoding="utf-8") == "# Docs Updated\n"
+
+        # Retry WorkUnit + inspect logs
+        logs_r = await client.get(f"/api/work-units/{wu_id}/logs")
+        assert logs_r.status == 200
+        retry_r = await client.post(
+            f"/api/work-units/{wu_id}/retry",
+            content=JSONContent({"hint": "Verify once more"}),
+            headers=csrf_hdr,
+        )
+        assert retry_r.status == 202
+        for _ in range(60):
+            s_r = await client.get(f"/api/sessions/{fp_id}")
+            if (await s_r.json())["session"]["status"] in {"COMPLETED", "READY_FOR_REVIEW"}:
+                break
+            await asyncio.sleep(0.02)
+
+        # Search/filter sessions & delete session
+        list_r = await client.get("/api/sessions?q=Docs+README&domain=docs")
+        assert list_r.status == 200
+        assert any(s["id"] == fp_id for s in (await list_r.json())["sessions"])
+
+        del_r = await client.delete(
+            f"/api/sessions/{fp_id}?cleanup_worktree=true",
+            headers=csrf_hdr,
+        )
+        assert del_r.status == 200
+        assert (await client.get(f"/api/sessions/{fp_id}")).status == 404
+    finally:
+        await app.stop()
+
+
+@pytest.mark.asyncio
+async def test_web_sse_replay_last_event_id_and_work_unit_resume(tmp_path: Path) -> None:
+    container, _ = _make_web_container(tmp_path)
+    app = create_app(container=container, sync_pricing=False, enable_telemetry_middleware=False, start_scheduler=False)
+    await app.start()
+    try:
+        client = TestClient(app)
+        t = await container.scheduler.create_and_enqueue_session(
+            "SSE check", domain="docs", use_worktree=False
+        )
+        seq1 = await container.storage.append_event(
+            TaskEvent(id="evt_1", task_id=t.id, source="test", event_type="STAGE_STARTED", content="stage 1")
+        )
+        seq2 = await container.storage.append_event(
+            TaskEvent(id="evt_2", task_id=t.id, source="test", event_type="GATE_PASSED", content="gate 1")
+        )
+
+        # Replay from seq 0
+        sse_all = await client.get(f"/api/sessions/{t.id}/events?replay_only=1")
+        assert sse_all.status == 200
+        text_all = await sse_all.text()
+        assert "STAGE_STARTED" in text_all
+        assert "GATE_PASSED" in text_all
+
+        # Replay using Last-Event-ID = seq1 -> only seq2 returned
+        sse_inc = await client.get(
+            f"/api/sessions/{t.id}/events?replay_only=1",
+            headers={"Last-Event-ID": str(seq1)},
+        )
+        assert sse_inc.status == 200
+        text_inc = await sse_inc.text()
+        assert "STAGE_STARTED" not in text_inc
+        assert "GATE_PASSED" in text_inc
+        assert f"id: {seq2}" in text_inc
+        inc_frames = [
+            json.loads(line[len("data: ") :])
+            for line in text_inc.splitlines()
+            if line.startswith("data: ")
+        ]
+        assert len(inc_frames) == 1
+        assert isinstance(inc_frames[0], dict)
+        assert inc_frames[0]["event_type"] == "GATE_PASSED"
+        assert inc_frames[0]["content"] == "gate 1"
+
+        # Global stream also supports replay
+        sse_global = await client.get(f"/api/events?since={seq1}&replay_only=1")
+        assert sse_global.status == 200
+        assert "GATE_PASSED" in await sse_global.text()
+
+        # Verify bounded EventBus backpressure (drops oldest when full)
+        bus = EventBus(default_maxsize=2)
+        async with bus.subscribe(t.id) as q:
+            bus.publish(t.id, "E1", {"n": 1})
+            bus.publish(t.id, "E2", {"n": 2})
+            bus.publish(t.id, "E3", {"n": 3})
+            ev_a = q.get_nowait()
+            ev_b = q.get_nowait()
+            assert [ev_a.event_type, ev_b.event_type] == ["E2", "E3"]
+    finally:
+        await app.stop()
+
+
+@pytest.mark.asyncio
+async def test_web_live_sse_streaming_delivers_live_events(tmp_path: Path) -> None:
+    container, _ = _make_web_container(tmp_path)
+    app = create_app(
+        container=container,
+        sync_pricing=False,
+        enable_telemetry_middleware=False,
+        start_scheduler=False,
+    )
+    await app.start()
+    try:
+        t = await container.scheduler.create_and_enqueue_session(
+            "Live SSE", domain="docs", use_worktree=False
+        )
+        chunks: list[bytes] = []
+        done = asyncio.Event()
+
+        async def _send(msg: dict[str, Any]) -> None:
+            if msg["type"] == "http.response.body":
+                body = msg.get("body", b"")
+                if body:
+                    chunks.append(body)
+                if b"LIVE_TEST_EVENT" in b"".join(chunks):
+                    done.set()
+
+        async def _receive() -> dict[str, Any]:
+            await done.wait()
+            return {"type": "http.disconnect"}
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "path": f"/api/sessions/{t.id}/events",
+            "raw_path": f"/api/sessions/{t.id}/events".encode(),
+            "query_string": b"",
+            "headers": [],
+            "scheme": "http",
+            "server": ("127.0.0.1", 8420),
+        }
+
+        async def _emit_after_connect() -> None:
+            for _ in range(30):
+                if container.event_bus.subscriber_count(t.id) > 0:
+                    break
+                await asyncio.sleep(0.01)
+            await container.storage.append_event(
+                TaskEvent(
+                    id="evt_live",
+                    task_id=t.id,
+                    source="test",
+                    event_type="LIVE_TEST_EVENT",
+                    content="hello live sse",
+                )
+            )
+            await asyncio.wait_for(done.wait(), timeout=2.0)
+
+        asgi_task = asyncio.create_task(app(scope, _receive, _send))
+        try:
+            await _emit_after_connect()
+            joined = b"".join(chunks).decode("utf-8", errors="replace")
+            assert "LIVE_TEST_EVENT" in joined
+            assert "hello live sse" in joined
+            live_frames = [
+                json.loads(line[len("data: ") :])
+                for line in joined.splitlines()
+                if line.startswith("data: ")
+            ]
+            assert any(
+                isinstance(frame, dict)
+                and frame.get("event_type") == "LIVE_TEST_EVENT"
+                and frame.get("content") == "hello live sse"
+                for frame in live_frames
+            )
+        finally:
+            asgi_task.cancel()
+            try:
+                await asgi_task
+            except asyncio.CancelledError:
+                pass
+    finally:
+        await app.stop()
+
+
+@pytest.mark.asyncio
+async def test_web_sessions_list_pause_and_resume_actions(tmp_path: Path) -> None:
+    container, _ = _make_web_container(tmp_path)
+    app = create_app(
+        container=container,
+        sync_pricing=False,
+        enable_telemetry_middleware=False,
+        start_scheduler=False,
+    )
+    await app.start()
+    try:
+        client = TestClient(app)
+        csrf = await _get_csrf_headers(client)
+        hx_csrf = {**csrf, "HX-Request": "true"}
+
+        t = await container.scheduler.create_and_enqueue_session(
+            "List Controls", domain="docs", use_worktree=False
+        )
+
+        rows_r = await client.get("/sessions?partial=rows")
+        assert rows_r.status == 200
+        rows_html = await rows_r.text()
+        assert f"/api/sessions/{t.id}/pause?from=list" in rows_html
+
+        pause_r = await client.post(
+            f"/api/sessions/{t.id}/pause?from=list",
+            headers=hx_csrf,
+        )
+        assert pause_r.status == 204
+        assert pause_r.headers.get_first(b"hx-trigger") == b"wm:sessions-refresh"
+
+        rows_paused = await (await client.get("/sessions?partial=rows")).text()
+        assert f"/api/sessions/{t.id}/resume?from=list" in rows_paused
+
+        resume_r = await client.post(
+            f"/api/sessions/{t.id}/resume?from=list",
+            headers=hx_csrf,
+        )
+        assert resume_r.status == 204
+        assert resume_r.headers.get_first(b"hx-trigger") == b"wm:sessions-refresh"
+    finally:
+        await app.stop()
+
+
+@pytest.mark.asyncio
+async def test_web_sse_stream_exits_cleanly_on_event_bus_close(tmp_path: Path) -> None:
+    container, _ = _make_web_container(tmp_path)
+    app = create_app(
+        container=container,
+        sync_pricing=False,
+        enable_telemetry_middleware=False,
+        start_scheduler=False,
+    )
+    await app.start()
+    try:
+        t = await container.scheduler.create_and_enqueue_session(
+            "SSE Shutdown", domain="docs", use_worktree=False
+        )
+        ended = asyncio.Event()
+
+        async def _send(msg: dict[str, Any]) -> None:
+            if msg["type"] == "http.response.body" and not msg.get("more_body", False):
+                ended.set()
+
+        async def _receive() -> dict[str, Any]:
+            await ended.wait()
+            return {"type": "http.disconnect"}
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "path": f"/api/sessions/{t.id}/events",
+            "raw_path": f"/api/sessions/{t.id}/events".encode(),
+            "query_string": b"",
+            "headers": [],
+            "scheme": "http",
+            "server": ("127.0.0.1", 8420),
+        }
+
+        asgi_task = asyncio.create_task(app(scope, _receive, _send))
+        for _ in range(30):
+            if container.event_bus.subscriber_count(t.id) > 0:
+                break
+            await asyncio.sleep(0.01)
+        assert container.event_bus.subscriber_count(t.id) == 1
+
+        container.event_bus.close()
+        await asyncio.wait_for(asgi_task, timeout=2.0)
+        assert container.event_bus.subscriber_count(t.id) == 0
+    finally:
+        await app.stop()

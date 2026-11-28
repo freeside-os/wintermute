@@ -1,0 +1,46 @@
+{% import "partials/_ui.html" as ui %}
+<div id="chat-log" class="wm-chat-log">
+  {% if not messages %}
+  <div class="wm-msg wm-msg-user">
+    <div class="wm-msg-header"><strong>Initial prompt</strong> · {{ ui.ago(task.created_at) }}</div>
+    <div class="wm-msg-body wm-md">{{ task.prompt | md }}</div>
+  </div>
+  {% else %}
+  {% for msg in messages %}
+  <div class="wm-msg {% if msg.sender == 'user' %}wm-msg-user{% else %}wm-msg-assistant{% endif %}">
+    <div class="wm-msg-header"><strong>{{ "You" if msg.sender == "user" else "Wintermute" }}</strong> · {{ ui.ago(msg.created_at) }}</div>
+    <div class="wm-msg-body wm-md">{{ msg.content | md }}</div>
+  </div>
+  {% endfor %}
+  {% endif %}
+
+  {% if task.status.value == "WAITING_FOR_INPUT" and questions %}
+  <div class="wm-hitl-box" role="region" aria-label="Agent clarification required">
+    <h3>{{ ui.icon("message", 14) }} Wintermute needs your input</h3>
+    <form method="POST" action="/api/sessions/{{ task.id }}/answer"
+          hx-post="/api/sessions/{{ task.id }}/answer" hx-target="#session-chat" hx-swap="outerHTML">
+      <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+      {% for q in questions %}
+      {% set q_idx = loop.index %}
+      <div class="wm-md wm-hitl-q">{{ q.question | md }}</div>
+      {% if q.options %}
+      <fieldset>
+        <legend class="visually-hidden">Choose option(s)</legend>
+        {% for opt in q.options %}
+        {% set opt_val = opt.text or opt.id %}
+        <label for="opt-{{ q_idx }}-{{ loop.index }}">
+          <input id="opt-{{ q_idx }}-{{ loop.index }}" name="choice"
+                 type="{{ 'checkbox' if q.is_multi_select else 'radio' }}" value="{{ opt_val }}">
+          {{ opt_val }}
+        </label>
+        {% endfor %}
+      </fieldset>
+      {% endif %}
+      {% endfor %}
+      <label for="hitl-answer" class="visually-hidden">Custom reply</label>
+      <input id="hitl-answer" name="answer" type="text" placeholder="…or type a custom reply">
+      <button type="submit" class="wm-btn-sm">Submit answer</button>
+    </form>
+  </div>
+  {% endif %}
+</div>

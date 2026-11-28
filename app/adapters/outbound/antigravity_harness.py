@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
+
+from opentelemetry import trace
 
 from app.application.ports import (
     AgentHarnessPort,
@@ -18,17 +22,32 @@ from app.application.ports import (
     StopGateCallback,
 )
 from app.bootstrap.config import AgentRoleConfig, ModelProfile, WintermuteConfig
+from app.bootstrap.telemetry import (
+    get_tracer,
+    record_span_exception,
+    wintermute_metrics,
+)
 from app.domain.cost import TokenUsage
 from app.domain.models import AgentRole, Task, WorkUnit
 
 TurnRunner = Callable[[dict[str, Any]], Awaitable[StageTurnResult]]
 
-_BLOCKED_RAW_COMMANDS = ("cargo ", "pytest", "straylight", "fstools")
+_BLOCKED_RAW_COMMANDS = (
+    "cargo ",
+    "pytest",
+    "straylight",
+    "fstools",
+    "bootstrap",
+    "build-sandbox",
+    "sandbox::build",
+    "sandbox build",
+    "docker build",
+)
 _CONVERSATION_ID_RE = re.compile(r"^[a-zA-Z0-9-]+$")
 
 
 def should_block_raw_command(args: dict[str, Any]) -> bool:
-    """Policy predicate blocking raw cargo/pytest/straylight/fstools shell calls."""
+    """Policy predicate blocking raw cargo/pytest/straylight/fstools and bootstrap/sandbox build shell calls."""
     cmd = str(args.get("CommandLine") or args.get("command") or "").strip().lower()
     if not cmd:
         return False
@@ -175,6 +194,7 @@ async def stream_chat_response(
     event_callback: EventCallback | None,
     role: str,
     worktree_path: str | None = None,
+    model_id: str = "",
 ) -> str:
     """Drain ChatResponse.chunks, collect assistant text, and emit concise telemetry."""
     from google.antigravity import types  # type: ignore[import-not-found]
@@ -184,7 +204,21 @@ async def stream_chat_response(
     step_text_buf: list[str] = []
     current_step_idx: int | None = None
     last_intent: str | None = None
-    pending_calls: dict[str, tuple[str, str]] = {}
+    pending_calls: dict[str, tuple[str, str, float]] = {}
+    stream_start = time.perf_counter()
+    ttft_recorded = False
+    active_span = trace.get_current_span()
+
+    def _maybe_record_ttft() -> None:
+        nonlocal ttft_recorded
+        if ttft_recorded:
+            return
+        ttft_recorded = True
+        ttft_ms = (time.perf_counter() - stream_start) * 1000.0
+        if active_span.is_recording():
+            active_span.set_attribute("wintermute.ttft_ms", round(ttft_ms, 2))
+        if model_id:
+            wintermute_metrics.record_ttft(role=role, model_id=model_id, ttft_ms=ttft_ms)
 
     def _reset_step(next_step: int) -> None:
         nonlocal current_step_idx
@@ -222,13 +256,16 @@ async def stream_chat_response(
 
     async for chunk in response.chunks:
         if isinstance(chunk, types.Thought):
+            _maybe_record_ttft()
             _reset_step(chunk.step_index)
             thought_buf.append(chunk.text)
         elif isinstance(chunk, types.Text):
+            _maybe_record_ttft()
             all_text_parts.append(chunk.text)
             _reset_step(chunk.step_index)
             step_text_buf.append(chunk.text)
         elif isinstance(chunk, types.ToolCall):
+            _maybe_record_ttft()
             _emit_pre_tool_intent()
             tool_name = str(getattr(chunk, "name", "unknown"))
             raw_args = getattr(chunk, "args", None)
@@ -239,7 +276,7 @@ async def stream_chat_response(
             )
             call_id = getattr(chunk, "id", None)
             if call_id:
-                pending_calls[str(call_id)] = (tool_name, args_summary)
+                pending_calls[str(call_id)] = (tool_name, args_summary, time.perf_counter())
             if event_callback is not None:
                 event_callback(
                     "TOOL_CALL_STARTED",
@@ -247,22 +284,42 @@ async def stream_chat_response(
                 )
         elif isinstance(chunk, types.ToolResult):
             call_id = getattr(chunk, "id", None)
-            tool_name, args_summary = (
-                pending_calls.pop(str(call_id), (str(getattr(chunk, "name", "unknown")), ""))
-                if call_id
-                else (str(getattr(chunk, "name", "unknown")), "")
-            )
+            if call_id and str(call_id) in pending_calls:
+                tool_name, args_summary, started_at = pending_calls.pop(str(call_id))
+                duration_ms = (time.perf_counter() - started_at) * 1000.0
+            else:
+                tool_name = str(getattr(chunk, "name", "unknown"))
+                args_summary = ""
+                duration_ms = None
             err = getattr(chunk, "error", None)
-            if err and event_callback is not None:
-                event_callback(
-                    "TOOL_CALL_FAILED",
-                    {
-                        "tool": tool_name,
-                        "args": args_summary,
-                        "error": _compact_text(err, max_len=140),
-                        "role": role,
-                    },
-                )
+            wintermute_metrics.record_tool_call(
+                tool=tool_name,
+                role=role,
+                status="error" if err else "ok",
+                duration_ms=duration_ms,
+            )
+            if err:
+                compact_err = _compact_text(err, max_len=140)
+                if active_span.is_recording():
+                    active_span.add_event(
+                        "tool.failed",
+                        {
+                            "tool.name": tool_name,
+                            "tool.args": args_summary,
+                            "tool.error": compact_err,
+                            "role": role,
+                        },
+                    )
+                if event_callback is not None:
+                    event_callback(
+                        "TOOL_CALL_FAILED",
+                        {
+                            "tool": tool_name,
+                            "args": args_summary,
+                            "error": compact_err,
+                            "role": role,
+                        },
+                    )
 
     return "".join(all_text_parts)
 
@@ -272,6 +329,12 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
     config: WintermuteConfig
     turn_runner: TurnRunner | None = None
     _cancelled_tasks: set[str] = field(default_factory=set)
+    _active_turns: dict[str, set[asyncio.Task[Any]]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+
+    def uncancel_task(self, task_id: str) -> None:
+        self._cancelled_tasks.discard(task_id)
 
     def build_sdk_agent_config(
         self,
@@ -411,10 +474,31 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
         # Build deny-first exact allowlist followed by deny_all().
         policies: list[Any] = []
         if not researcher_gated_run_cmd:
+
+            def _raw_cmd_denied(args: dict[str, Any]) -> bool:
+                blocked = should_block_raw_command(args)
+                if blocked:
+                    wintermute_metrics.record_policy_denial(
+                        tool="run_command",
+                        policy_name="block_raw_build_commands",
+                        role=role.value,
+                    )
+                    cur_span = trace.get_current_span()
+                    if cur_span.is_recording():
+                        cur_span.add_event(
+                            "policy.denied",
+                            {
+                                "tool": "run_command",
+                                "policy": "block_raw_build_commands",
+                                "role": role.value,
+                            },
+                        )
+                return blocked
+
             policies.append(
                 policy.deny(
                     "run_command",
-                    when=should_block_raw_command,
+                    when=_raw_cmd_denied,
                     reason="Raw cargo/pytest/straylight/fstools shell commands are blocked; use synthesized just_* tools.",
                     name="block_raw_build_commands",
                 )
@@ -572,6 +656,31 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
 
             agent_hooks.append(_on_interaction)
 
+        if self.config.telemetry.enabled:
+
+            @hooks.on_compaction
+            async def _on_compaction(step: Any) -> None:
+                wintermute_metrics.record_compaction(role=role.value)
+                cur_span = trace.get_current_span()
+                if cur_span.is_recording():
+                    cur_span.add_event(
+                        "agent.compaction",
+                        {
+                            "role": role.value,
+                            "step_index": int(getattr(step, "step_index", -1)),
+                        },
+                    )
+
+            agent_hooks.append(_on_compaction)
+            try:
+                from google.antigravity.utils.otel import (  # type: ignore[import-not-found]
+                    get_otel_hooks,
+                )
+
+                agent_hooks.extend(get_otel_hooks(agent_name=role.value))
+            except Exception:
+                pass
+
         enabled_builtin_tools.sort(key=lambda bt: bt.value)
 
         if model_profile.lightweight:
@@ -711,86 +820,167 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
 
         role_cfg = self.config.agents[role.value]
         model_profile = self.config.models[model_override or role_cfg.model]
-        sdk_cfg = self.build_sdk_agent_config(
-            role=role,
-            tools=tools,
-            worktree_path=worktree_path,
-            read_only=read_only,
-            stop_gate=stop_gate,
-            budget_scope=budget_scope,
-            model_override=model_override,
-            thinking_level_override=thinking_level_override,
-            conversation_id=conversation_id,
-            pre_write_callback=pre_write_callback,
-            interaction_callback=interaction_callback,
-            event_callback=event_callback,
-        )
+        tracer = get_tracer()
+        with tracer.start_as_current_span("wintermute.harness.turn") as span:
+            span.set_attribute("wintermute.task_id", task.id)
+            if work_unit is not None:
+                span.set_attribute("wintermute.work_unit_id", work_unit.id)
+            span.set_attribute("gen_ai.agent.name", role.value)
+            span.set_attribute("gen_ai.request.model", model_profile.model)
+            span.set_attribute("wintermute.model.alias", model_profile.alias)
+            span.set_attribute("wintermute.read_only", bool(read_only))
+            span.set_attribute("wintermute.budget_scope", budget_scope.value)
+            turn_t0 = time.perf_counter()
+            cur_async_task = asyncio.current_task()
+            if cur_async_task is not None:
+                self._active_turns.setdefault(task.id, set()).add(cur_async_task)
+            try:
+                sdk_cfg = self.build_sdk_agent_config(
+                    role=role,
+                    tools=tools,
+                    worktree_path=worktree_path,
+                    read_only=read_only,
+                    stop_gate=stop_gate,
+                    budget_scope=budget_scope,
+                    model_override=model_override,
+                    thinking_level_override=thinking_level_override,
+                    conversation_id=conversation_id,
+                    pre_write_callback=pre_write_callback,
+                    interaction_callback=interaction_callback,
+                    event_callback=event_callback,
+                )
 
-        if self.turn_runner is not None:
-            result = await self.turn_runner(
-                {
-                    "task": task,
-                    "work_unit": work_unit,
-                    "role": role,
-                    "prompt": prompt,
-                    "tools": tools,
-                    "worktree_path": worktree_path,
-                    "read_only": read_only,
-                    "stop_gate": stop_gate,
-                    "budget_scope": budget_scope,
-                    "model_override": model_override,
-                    "thinking_level_override": thinking_level_override,
-                    "conversation_id": conversation_id,
-                    "sdk_config": sdk_cfg,
-                }
-            )
-            if not result.conversation_id:
-                result.conversation_id = conversation_id
-            return result
+                if self.turn_runner is not None:
+                    result = await self.turn_runner(
+                        {
+                            "task": task,
+                            "work_unit": work_unit,
+                            "role": role,
+                            "prompt": prompt,
+                            "tools": tools,
+                            "worktree_path": worktree_path,
+                            "read_only": read_only,
+                            "stop_gate": stop_gate,
+                            "budget_scope": budget_scope,
+                            "model_override": model_override,
+                            "thinking_level_override": thinking_level_override,
+                            "conversation_id": conversation_id,
+                            "interaction_callback": interaction_callback,
+                            "sdk_config": sdk_cfg,
+                        }
+                    )
+                    if not result.conversation_id:
+                        result.conversation_id = conversation_id
+                    turn_ms = (time.perf_counter() - turn_t0) * 1000.0
+                    span.set_attribute("gen_ai.usage.input_tokens", result.usage.prompt_tokens)
+                    span.set_attribute("gen_ai.usage.cached_tokens", result.usage.cached_tokens)
+                    span.set_attribute("gen_ai.usage.output_tokens", result.usage.candidate_tokens)
+                    span.set_attribute("gen_ai.usage.thoughts_tokens", result.usage.thoughts_tokens)
+                    span.set_attribute("gen_ai.usage.total_tokens", result.usage.total_tokens)
+                    span.set_attribute("wintermute.turn.stop_reason", result.stop_reason)
+                    wintermute_metrics.record_agent_turn(
+                        role=role.value,
+                        model_id=result.model_id or model_profile.model,
+                        stop_reason=result.stop_reason,
+                        duration_ms=turn_ms,
+                    )
+                    return result
 
-        for target in getattr(sdk_cfg, "models", None) or ():
-            endpoint = getattr(target, "endpoint", None)
-            if endpoint is not None and hasattr(endpoint, "validate_endpoint"):
-                endpoint.validate_endpoint()
+                for target in getattr(sdk_cfg, "models", None) or ():
+                    endpoint = getattr(target, "endpoint", None)
+                    if endpoint is not None and hasattr(endpoint, "validate_endpoint"):
+                        endpoint.validate_endpoint()
 
-        from google.antigravity import Agent  # type: ignore[import-not-found]
+                from google.antigravity import Agent  # type: ignore[import-not-found]
 
-        async with Agent(config=sdk_cfg) as agent:
-            response = await agent.chat(prompt)
-            text = await stream_chat_response(
-                response,
-                event_callback=event_callback,
-                role=role.value,
-                worktree_path=worktree_path,
-            )
-            usage_meta = getattr(agent.conversation, "total_usage", None)
-            usage = TokenUsage(
-                prompt_tokens=int(getattr(usage_meta, "prompt_token_count", 0) or 0),
-                cached_tokens=int(
-                    getattr(usage_meta, "cached_content_token_count", 0) or 0
-                ),
-                candidate_tokens=int(
-                    getattr(usage_meta, "candidates_token_count", 0) or 0
-                ),
-                thoughts_tokens=int(
-                    getattr(usage_meta, "thoughts_token_count", 0) or 0
-                ),
-                total_tokens=int(getattr(usage_meta, "total_token_count", 0) or 0),
-            )
-            stop_reason = str(getattr(response, "stop_reason", "UNSPECIFIED"))
-            resolved_conv_id = (
-                getattr(agent, "conversation_id", None)
-                or conversation_id
-            )
-            return StageTurnResult(
-                response_text=text,
-                usage=usage,
-                stop_reason=stop_reason,
-                model_alias=model_profile.alias,
-                model_id=model_profile.model,
-                conversation_id=resolved_conv_id,
-            )
+                async with Agent(config=sdk_cfg) as agent:
+                    response = await agent.chat(prompt)
+                    text = await stream_chat_response(
+                        response,
+                        event_callback=event_callback,
+                        role=role.value,
+                        worktree_path=worktree_path,
+                        model_id=model_profile.model,
+                    )
+                    usage_meta = getattr(agent.conversation, "total_usage", None)
+                    usage = TokenUsage(
+                        prompt_tokens=int(getattr(usage_meta, "prompt_token_count", 0) or 0),
+                        cached_tokens=int(
+                            getattr(usage_meta, "cached_content_token_count", 0) or 0
+                        ),
+                        candidate_tokens=int(
+                            getattr(usage_meta, "candidates_token_count", 0) or 0
+                        ),
+                        thoughts_tokens=int(
+                            getattr(usage_meta, "thoughts_token_count", 0) or 0
+                        ),
+                        total_tokens=int(getattr(usage_meta, "total_token_count", 0) or 0),
+                    )
+                    stop_reason = str(getattr(response, "stop_reason", "UNSPECIFIED"))
+                    resolved_conv_id = (
+                        getattr(agent, "conversation_id", None)
+                        or conversation_id
+                    )
+                    compaction_indices = getattr(
+                        agent.conversation, "compaction_indices", ()
+                    )
+                    sdk_turns = int(getattr(agent.conversation, "turn_count", 0) or 0)
+                    traj_usages = getattr(
+                        agent.conversation, "trajectory_usages", None
+                    ) or {}
+                    span.set_attribute("gen_ai.usage.input_tokens", usage.prompt_tokens)
+                    span.set_attribute("gen_ai.usage.cached_tokens", usage.cached_tokens)
+                    span.set_attribute("gen_ai.usage.output_tokens", usage.candidate_tokens)
+                    span.set_attribute("gen_ai.usage.thoughts_tokens", usage.thoughts_tokens)
+                    span.set_attribute("gen_ai.usage.total_tokens", usage.total_tokens)
+                    span.set_attribute("wintermute.turn.stop_reason", stop_reason)
+                    span.set_attribute(
+                        "wintermute.turn.compaction_count", len(compaction_indices)
+                    )
+                    span.set_attribute("wintermute.turn.sdk_turns", sdk_turns)
+                    if len(traj_usages) > 1:
+                        span.set_attribute(
+                            "wintermute.turn.trajectory_count", len(traj_usages)
+                        )
+                        for traj_id, t_usage in traj_usages.items():
+                            span.add_event(
+                                "subagent.trajectory_usage",
+                                {
+                                    "trajectory_id": str(traj_id),
+                                    "total_tokens": int(
+                                        getattr(t_usage, "total_token_count", 0) or 0
+                                    ),
+                                },
+                            )
+                    turn_ms = (time.perf_counter() - turn_t0) * 1000.0
+                    wintermute_metrics.record_agent_turn(
+                        role=role.value,
+                        model_id=model_profile.model,
+                        stop_reason=stop_reason,
+                        duration_ms=turn_ms,
+                    )
+                    return StageTurnResult(
+                        response_text=text,
+                        usage=usage,
+                        stop_reason=stop_reason,
+                        model_alias=model_profile.alias,
+                        model_id=model_profile.model,
+                        conversation_id=resolved_conv_id,
+                    )
+            except Exception as exc:
+                record_span_exception(span, exc)
+                raise
+            finally:
+                if cur_async_task is not None:
+                    turns = self._active_turns.get(task.id)
+                    if turns is not None:
+                        turns.discard(cur_async_task)
+                        if not turns:
+                            self._active_turns.pop(task.id, None)
 
     async def cancel_task(self, task_id: str) -> None:
         self._cancelled_tasks.add(task_id)
+        for t in list(self._active_turns.get(task_id, ())):
+            if not t.done():
+                t.cancel()
 

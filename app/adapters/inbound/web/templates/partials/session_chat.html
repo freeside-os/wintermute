@@ -1,0 +1,25 @@
+{% import "partials/_ui.html" as ui %}
+<div id="session-chat">
+  <div class="wm-chat-scroll" data-autoscroll>
+    {% include "partials/chat_log.html" %}
+  </div>
+
+  <div class="wm-composer">
+    <form method="POST" action="/api/sessions/{{ task.id }}/messages"
+          hx-post="/api/sessions/{{ task.id }}/messages" hx-target="#session-chat" hx-swap="outerHTML">
+      <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+      <label for="chat-prompt" class="visually-hidden">Follow-up or steering prompt</label>
+      <textarea id="chat-prompt" name="content" rows="2" data-enter-submit="true" required
+                placeholder="Steer, clarify, or follow up…"></textarea>
+      <div class="wm-row-between">
+        <label for="chat-fast-path" title="Skip coordinator & tech lead for this turn">
+          <input id="chat-fast-path" name="fast_path" type="checkbox" value="true"> Fast-path
+        </label>
+        <span class="wm-row">
+          <kbd>Ctrl ↵</kbd>
+          <button type="submit" class="wm-btn-sm">Send</button>
+        </span>
+      </div>
+    </form>
+  </div>
+</div>

@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shlex
-import subprocess
 import sys
-from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +16,9 @@ from rich.console import Console
 from rich.panel import Panel
 
 from app.adapters.inbound.cli.ui import (
+    render_agent_question_panel,
     render_chat_welcome_panel,
+    render_compact_work_unit_panel,
     render_cost_panel,
     render_help_panel,
     render_history_panel,
@@ -28,6 +30,7 @@ from app.adapters.inbound.cli.ui import (
     render_sessions_table,
     render_status_panel,
     render_tools_table,
+    split_summary_and_question,
 )
 from app.application.ports import EventCallback, InteractionCallback
 from app.application.single_agent_service import SingleAgentRunResult
@@ -125,12 +128,85 @@ async def _ensure_container(ctx: click.Context) -> AppContainer:
         config_path=Path(config_opt) if config_opt else None,
     )
     await container.initialize()
+    ctx.call_on_close(container.shutdown)
     return container
+
+
+class CliThinkingProgress:
+    """Manages a live Rich thinking spinner during LLM and tool execution."""
+
+    def __init__(self, console: Console, *, enabled: bool | None = None) -> None:
+        self.console = console
+        self.enabled = (
+            bool(console.is_terminal and sys.stdout.isatty())
+            if enabled is None
+            else bool(enabled)
+        )
+        self._status: Any = None
+        self.current_message: str = "Thinking…"
+        self.active: bool = False
+        self.history: list[str] = []
+
+    def start(self, message: str = "Thinking…") -> None:
+        self.current_message = message
+        self.history.append(message)
+        if not self.enabled:
+            self.active = True
+            return
+        if self._status is None:
+            self._status = self.console.status(
+                f"[medium_purple2]{message}[/medium_purple2]",
+                spinner="dots",
+                spinner_style="medium_purple1",
+            )
+            self._status.start()
+        else:
+            self._status.update(f"[medium_purple2]{message}[/medium_purple2]")
+        self.active = True
+
+    def update(self, message: str) -> None:
+        self.current_message = message
+        self.history.append(message)
+        if self._status is not None and self.active:
+            self._status.update(f"[medium_purple2]{message}[/medium_purple2]")
+
+    def pause(self) -> None:
+        if self._status is not None and self.active:
+            self._status.stop()
+        self.active = False
+
+    def resume(self, message: str | None = None) -> None:
+        if message:
+            self.current_message = message
+            self.history.append(message)
+        if not self.enabled:
+            self.active = True
+            return
+        if self._status is not None and not self.active:
+            self._status.update(f"[medium_purple2]{self.current_message}[/medium_purple2]")
+            self._status.start()
+            self.active = True
+
+    def stop(self) -> None:
+        if self._status is not None:
+            try:
+                self._status.stop()
+            except Exception:
+                pass
+            self._status = None
+        self.active = False
+
+    def __enter__(self) -> CliThinkingProgress:
+        self.start("Thinking…")
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.stop()
 
 
 def _render_run_result(
     console: Console, container: AppContainer, result: SingleAgentRunResult
-) -> None:
+) -> str | None:
     tpl = container.config.resolve_template_for_domain(
         result.route.domain, override=result.route.pipeline_template
     )
@@ -153,18 +229,38 @@ def _render_run_result(
                 failed_stage=failed_stage,
             )
         )
-    border = "green" if result.completed else ("yellow" if result.task.status == TaskStatus.PAUSED_BUDGET else "red")
+
+    body_text, ledger_text, question_text = split_summary_and_question(
+        result.summary or ""
+    )
+    if result.work_units and (ledger_text or len(result.work_units) > 1):
+        compact_wu_panel = render_compact_work_unit_panel(result.work_units)
+        if compact_wu_panel is not None:
+            console.print(compact_wu_panel)
+
+    if result.completed:
+        border = "medium_purple1"
+    elif result.task.status == TaskStatus.PAUSED_BUDGET or question_text:
+        border = "orchid1"
+    else:
+        border = "indian_red"
+
     console.print(
         Panel(
-            result.summary or "(no summary)",
-            title=f"Session {result.task.id} [{result.task.status.value}]",
+            body_text or "(no summary)",
+            title=f"[medium_purple1 bold]Session {result.task.id} [{result.task.status.value}][/medium_purple1 bold]",
             border_style=border,
         )
     )
+    return question_text
 
 
 async def _render_task_cost(
-    console: Console, container: AppContainer, task: Task | None
+    console: Console,
+    container: AppContainer,
+    task: Task | None,
+    *,
+    trailing_question: str | None = None,
 ) -> None:
     policy = container.config.cost.policy
     daily_usd_spent = await container.storage.get_daily_usd_spent()
@@ -184,6 +280,8 @@ async def _render_task_cost(
                 month_label=month_label,
             )
         )
+        if trailing_question:
+            console.print(render_agent_question_panel(trailing_question))
         return
     total_usd, usage, per_role = await container.single_agent_service.get_task_cost_breakdown(
         task.id
@@ -202,122 +300,123 @@ async def _render_task_cost(
             month_label=month_label,
         )
     )
+    if trailing_question:
+        console.print(render_agent_question_panel(trailing_question))
 
 
-def _run_git_diff(target_dir: Path, sub_repos: Sequence[str] = ()) -> str:
-    if not target_dir.exists():
-        return f"Directory does not exist: {target_dir}"
-    candidates: list[tuple[str, Path]] = []
-    if (target_dir / ".git").exists():
-        candidates.append(("root", target_dir))
-    for repo in sub_repos:
-        repo_dir = target_dir / repo
-        if repo_dir.exists() and (repo_dir / ".git").exists():
-            candidates.append((repo, repo_dir))
-    if not candidates:
-        candidates.append((target_dir.name, target_dir))
+def _make_cli_event_callback(
+    console: Console, progress: CliThinkingProgress | None = None
+) -> EventCallback:
+    active_role_holder: dict[str, str] = {"role": "agent"}
 
-    chunks: list[str] = []
-    for label, repo_dir in candidates:
-        status_proc = subprocess.run(
-            ["git", "-C", str(repo_dir), "status", "--short"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        diff_proc = subprocess.run(
-            ["git", "-C", str(repo_dir), "diff", "--stat"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        out = "\n".join(
-            p.strip() for p in (status_proc.stdout, diff_proc.stdout) if p.strip()
-        )
-        if out:
-            chunks.append(f"=== {label} ===\n{out}")
-    return "\n\n".join(chunks) or "Working tree clean (no diff)."
-
-
-def _make_cli_event_callback(console: Console) -> EventCallback:
     def _on_event(event_type: str, payload: dict[str, Any]) -> None:
         if event_type == "route":
             dom = payload.get("domain") or ",".join(payload.get("domains", []))
+            mode = payload.get("mode") or "swarm"
             console.print(
-                f"[dim]→ Route: {payload.get('mode')} | domain={dom} | "
+                f"[dim]→ Route: {mode} | domain={dom} | "
                 f"pipeline={payload.get('pipeline_template')}[/dim]"
             )
+            if progress is not None:
+                progress.update(f"Thinking ({mode} · {dom})…")
         elif event_type == "STAGE_STARTED":
+            role = payload.get("role") or payload.get("stage") or "agent"
+            active_role_holder["role"] = str(role)
             role_part = f"role={payload['role']}, " if payload.get("role") else ""
             console.print(
-                f"  ↳ Stage [cyan]{payload.get('stage')}[/cyan] ({role_part}{payload.get('kind')})"
+                f"  ↳ Stage [medium_purple1]{payload.get('stage')}[/medium_purple1] ({role_part}{payload.get('kind')})"
             )
+            if progress is not None:
+                progress.update(f"Thinking ({role})…")
         elif event_type == "AGENT_INTENT":
             summary = payload.get("summary")
+            role = payload.get("role") or active_role_holder["role"]
             if summary:
                 console.print(f"    [dim]💭 {summary}[/dim]")
+                if progress is not None:
+                    progress.update(f"Thinking ({role}): {summary[:72]}")
         elif event_type == "TOOL_CALL_STARTED":
             tool_name = payload.get("tool")
             args = payload.get("args")
             args_part = f"({args})" if args else "()"
             console.print(f"    • [dim]{tool_name}[/dim]{args_part}")
+            if progress is not None and tool_name:
+                progress.update(f"Running {tool_name}…")
         elif event_type == "TOOL_CALL_FAILED":
             tool_name = payload.get("tool")
             args = payload.get("args")
             err = payload.get("error") or "failed"
             args_part = f"({args})" if args else "()"
-            console.print(f"    [red]✗ {tool_name}{args_part}:[/red] {err}")
+            console.print(f"    [indian_red]✗ {tool_name}{args_part}:[/indian_red] {err}")
+            if progress is not None:
+                progress.update(f"Thinking ({active_role_holder['role']})…")
         elif event_type == "TOOL_CALL_COMPLETED":
             err = payload.get("error")
             args = payload.get("args")
             args_part = f"({args})" if args else ""
-            suffix = f" [red](error: {err})[/red]" if err else ""
+            suffix = f" [indian_red](error: {err})[/indian_red]" if err else ""
             console.print(f"    • Tool [dim]{payload.get('tool')}{args_part}[/dim]{suffix}")
+            if progress is not None:
+                progress.update(f"Thinking ({active_role_holder['role']})…")
         elif event_type == "GATE_PASSED":
             vals = ", ".join(payload.get("validators", [])) or payload.get("stage")
-            console.print(f"    [green]✓ Gate passed:[/green] {vals}")
+            console.print(f"    [medium_purple1]✓ Gate passed:[/medium_purple1] {vals}")
         elif event_type == "GATE_FAILED":
             vals = ", ".join(payload.get("validators", [])) or payload.get("stage")
             console.print(
-                f"    [red]✗ Gate failed:[/red] {vals} (attempt {payload.get('attempt')})"
+                f"    [indian_red]✗ Gate failed:[/indian_red] {vals} (attempt {payload.get('attempt')})"
             )
             err_summary = payload.get("error_summary")
             if err_summary:
                 console.print(f"      [dim]{err_summary}[/dim]")
         elif event_type == "STAGE_STOP_GATE_REJECTED":
-            console.print(f"    [yellow]⚠ Stop gate:[/yellow] {payload.get('content')}")
+            console.print(f"    [orchid1]⚠ Stop gate:[/orchid1] {payload.get('content')}")
         elif event_type == "WORK_UNIT_COMMITTED":
             console.print(
-                f"  [green]✓ Committed:[/green] {payload.get('commit_sha') or 'no-op'}"
+                f"  [medium_purple1]✓ Committed:[/medium_purple1] {payload.get('commit_sha') or 'no-op'}"
+            )
+        elif event_type == "WORK_UNIT_RESOLVED":
+            console.print(
+                f"  [medium_purple1]✓ Resolved:[/medium_purple1] {payload.get('target') or payload.get('work_unit_id')} (no changes needed)"
             )
         elif event_type == "WORK_UNIT_ESCALATED":
-            console.print(f"  [yellow]↑ Escalated:[/yellow] {payload.get('reason')}")
+            console.print(f"  [orchid1]↑ Escalated:[/orchid1] {payload.get('reason')}")
         elif event_type == "TASK_WAITING_FOR_INPUT":
-            console.print(f"  [cyan]? Waiting for input:[/cyan] {payload.get('content')}")
+            if progress is not None:
+                progress.pause()
+            console.print(f"  [bright_magenta bold]? Waiting for input:[/bright_magenta bold] {payload.get('content')}")
         elif event_type == "TASK_FAILED":
-            console.print("  [red]✗ Session failed[/red]")
+            console.print("  [indian_red]✗ Session failed[/indian_red]")
 
     return _on_event
 
 
-def _make_cli_interaction_callback(console: Console) -> InteractionCallback:
+def _make_cli_interaction_callback(
+    console: Console, progress: CliThinkingProgress | None = None
+) -> InteractionCallback:
     async def _ask_user(questions: list[dict[str, Any]]) -> list[str]:
+        if progress is not None:
+            progress.pause()
         answers: list[str] = []
-        for q in questions:
-            q_text = str(q.get("question") or "Agent requests input:")
-            options = list(q.get("options") or [])
-            console.print(Panel(q_text, title="Agent Question", border_style="cyan"))
-            for idx, opt in enumerate(options, start=1):
-                label = opt.get("text") or opt.get("id") or ""
-                console.print(f"  {idx}. {label}")
-            raw_ans = str(
-                click.prompt("Answer", default="", show_default=False)
-            ).strip()
-            if raw_ans.isdigit() and options:
-                choice_idx = int(raw_ans) - 1
-                if 0 <= choice_idx < len(options):
-                    raw_ans = str(options[choice_idx].get("text") or options[choice_idx].get("id") or raw_ans)
-            answers.append(raw_ans)
+        try:
+            for q in questions:
+                q_text = str(q.get("question") or "Agent requests input:")
+                options = list(q.get("options") or [])
+                console.print(render_agent_question_panel(q_text))
+                for idx, opt in enumerate(options, start=1):
+                    label = opt.get("text") or opt.get("id") or ""
+                    console.print(f"  [bright_magenta bold]{idx}.[/bright_magenta bold] {label}")
+                raw_ans = str(
+                    click.prompt("Answer", default="", show_default=False)
+                ).strip()
+                if raw_ans.isdigit() and options:
+                    choice_idx = int(raw_ans) - 1
+                    if 0 <= choice_idx < len(options):
+                        raw_ans = str(options[choice_idx].get("text") or options[choice_idx].get("id") or raw_ans)
+                answers.append(raw_ans)
+        finally:
+            if progress is not None:
+                progress.resume("Thinking…")
         return answers
 
     return _ask_user
@@ -387,6 +486,57 @@ def cli(ctx: click.Context, workspace: str | None, config: str | None) -> None:
         ctx.obj = {"workspace": workspace, "config": config}
 
 
+async def _get_active_server_lease(container: AppContainer) -> dict[str, Any] | None:
+    """Return active `wintermute serve` lease metadata if its PID and heartbeat are live."""
+    raw = await container.storage.get_setting("active_server_lease")
+    if not raw:
+        return None
+    try:
+        lease = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(lease, dict):
+        return None
+    pid = lease.get("pid")
+    if isinstance(pid, int) and pid > 0:
+        try:
+            import psutil
+
+            if not psutil.pid_exists(pid):
+                return None
+        except Exception:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return None
+    hb = lease.get("heartbeat_at")
+    if isinstance(hb, str) and hb:
+        try:
+            dt = datetime.fromisoformat(hb)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
+            if (datetime.now(UTC) - dt).total_seconds() > 60.0:
+                return None
+        except ValueError:
+            pass
+    return lease
+
+
+def _owned_task_map(lease: dict[str, Any] | None) -> dict[str, str]:
+    if not lease:
+        return {}
+    pid = lease.get("pid", "?")
+    host = lease.get("host", "127.0.0.1")
+    port = lease.get("port", 8420)
+    label = f"web@{host}:{port} pid={pid}"
+    owned: dict[str, str] = {}
+    for tid in lease.get("running_task_ids") or ():
+        owned[str(tid)] = label
+    for tid in lease.get("queued_task_ids") or ():
+        owned.setdefault(str(tid), f"queued {label}")
+    return owned
+
+
 async def _load_and_render_session(
     console: Console,
     container: AppContainer,
@@ -405,6 +555,8 @@ async def _load_and_render_session(
         per_wu_costs,
         orch_cost,
     ) = await container.single_agent_service.get_task_detailed_cost_breakdown(task.id)
+    lease = await _get_active_server_lease(container)
+    owner_label = _owned_task_map(lease).get(task.id)
     console.print(
         render_session_resume_panel(
             task,
@@ -418,6 +570,7 @@ async def _load_and_render_session(
             orchestration_cost=orch_cost,
             max_messages=message_limit,
             max_work_units=max_work_units,
+            owner_label=owner_label,
         )
     )
     return task
@@ -435,7 +588,20 @@ async def _print_sessions_list(
     if not sessions:
         console.print("[dim]No stored sessions found.[/dim]")
         return
-    console.print(render_sessions_table(sessions, active_task_id=active_task_id))
+    lease = await _get_active_server_lease(container)
+    owned = _owned_task_map(lease)
+    if lease:
+        console.print(
+            f"[dim]Active web server: http://{lease.get('host', '127.0.0.1')}:{lease.get('port', 8420)} "
+            f"(pid={lease.get('pid')})[/dim]"
+        )
+    console.print(
+        render_sessions_table(
+            sessions,
+            active_task_id=active_task_id,
+            owned_task_ids=owned,
+        )
+    )
 
 
 @cli.command("chat")
@@ -461,7 +627,7 @@ async def _print_sessions_list(
 @click.option(
     "--worktree/--no-worktree",
     default=None,
-    help="Enable or disable worktree/Btrfs CoW isolation.",
+    help="Enable or disable git worktree isolation.",
 )
 @click.option("--model", "model_override", default=None, help="Temporary model alias override.")
 @click.option(
@@ -489,8 +655,14 @@ def chat_cmd(
     if continue_latest and not resume_task_id:
         resume_task_id = "latest"
 
+    async def _init_chat() -> AppContainer:
+        c = await _ensure_container(ctx)
+        if c.telemetry is not None:
+            c.telemetry.start_loop_lag_monitor()
+        return c
+
     with asyncio.Runner() as runner:
-        container = runner.run(_ensure_container(ctx))
+        container = runner.run(_init_chat())
         console = _console()
         active_task: Task | None = None
         last_result: SingleAgentRunResult | None = None
@@ -504,8 +676,9 @@ def chat_cmd(
             except KeyError as exc:
                 raise click.ClickException(str(exc)) from exc
 
-        event_cb = _make_cli_event_callback(console)
-        interaction_cb = _make_cli_interaction_callback(console)
+        progress = CliThinkingProgress(console)
+        event_cb = _make_cli_event_callback(console, progress=progress)
+        interaction_cb = _make_cli_interaction_callback(console, progress=progress)
         db_dir = container.config.workspace.db_path.parent
         history = ChatHistory(db_dir / "chat_history.jsonl")
         history.load()
@@ -513,19 +686,20 @@ def chat_cmd(
         async def _execute(text: str) -> None:
             nonlocal active_task, last_result
             history.record(text)
-            result = await container.single_agent_service.execute_prompt(
-                text,
-                task_id=active_task.id if active_task else None,
-                domain=domain,
-                target=target,
-                pipeline_template=pipeline,
-                skills=skills,
-                fast_path=fast_path_mode,
-                model_override=model_override,
-                use_worktree=worktree,
-                event_callback=event_cb,
-                interaction_callback=interaction_cb,
-            )
+            with progress:
+                result = await container.single_agent_service.execute_prompt(
+                    text,
+                    task_id=active_task.id if active_task else None,
+                    domain=domain,
+                    target=target,
+                    pipeline_template=pipeline,
+                    skills=skills,
+                    fast_path=fast_path_mode,
+                    model_override=model_override,
+                    use_worktree=worktree,
+                    event_callback=event_cb,
+                    interaction_callback=interaction_cb,
+                )
             result = await _maybe_interactive_budget_top_up(
                 console=console,
                 container=container,
@@ -542,8 +716,10 @@ def chat_cmd(
             )
             active_task = result.task
             last_result = result
-            _render_run_result(console, container, result)
-            await _render_task_cost(console, container, active_task)
+            trailing_q = _render_run_result(console, container, result)
+            await _render_task_cost(
+                console, container, active_task, trailing_question=trailing_q
+            )
 
         async def _run_wu(cmd: str, args: list[str]) -> None:
             nonlocal active_task, last_result
@@ -571,17 +747,18 @@ def chat_cmd(
                     wu_id = units[-1].id
             hint_text = " ".join(hint_args).strip() or None
             action_word = "Retrying from stage 0" if from_start else "Resuming"
-            console.print(f"[cyan]{action_word} WorkUnit {wu_id}...[/cyan]")
+            console.print(f"[medium_purple1]{action_word} WorkUnit {wu_id}...[/medium_purple1]")
             try:
-                result = await container.single_agent_service.resume_work_unit(
-                    wu_id,
-                    from_start=from_start,
-                    prompt=hint_text,
-                    model_override=model_override,
-                    use_worktree=worktree,
-                    event_callback=event_cb,
-                    interaction_callback=interaction_cb,
-                )
+                with progress:
+                    result = await container.single_agent_service.resume_work_unit(
+                        wu_id,
+                        from_start=from_start,
+                        prompt=hint_text,
+                        model_override=model_override,
+                        use_worktree=worktree,
+                        event_callback=event_cb,
+                        interaction_callback=interaction_cb,
+                    )
                 result = await _maybe_interactive_budget_top_up(
                     console=console,
                     container=container,
@@ -598,8 +775,10 @@ def chat_cmd(
                 )
                 active_task = result.task
                 last_result = result
-                _render_run_result(console, container, result)
-                await _render_task_cost(console, container, active_task)
+                trailing_q = _render_run_result(console, container, result)
+                await _render_task_cost(
+                    console, container, active_task, trailing_question=trailing_q
+                )
             except KeyError as exc:
                 console.print(f"[red]{exc}[/red]")
             except Exception as exc:
@@ -609,12 +788,31 @@ def chat_cmd(
             nonlocal active_task
             if not args:
                 await _render_task_cost(console, container, active_task)
-                console.print("[dim]Usage: /budget +<amount> | /budget daily [+]<amount>[/dim]")
+                console.print(
+                    "[dim]Usage: /budget +<amount> | /budget daily [+]<amount> | /budget reset[/dim]"
+                )
+                return
+
+            first = args[0].lower()
+            if first in {"reset", "reset-month", "--reset"}:
+                summary, refreshed = (
+                    await container.single_agent_service.reset_current_month_budget(
+                        task_id=active_task.id if active_task else None
+                    )
+                )
+                if refreshed is not None:
+                    active_task = refreshed
+                console.print(
+                    f"[green]Reset month {summary['month']} budget & expenses "
+                    f"(cleared {summary['deleted_ledger_entries']} ledger entries, "
+                    f"reset {summary['reset_tasks']} session budget override(s), "
+                    f"daily limit=${summary['max_daily_usd']:.2f}).[/green]"
+                )
+                await _render_task_cost(console, container, active_task)
                 return
 
             scope = "session"
             value_idx = 0
-            first = args[0].lower()
             if first in {"daily", "--daily"}:
                 scope = "daily"
                 value_idx = 1
@@ -624,7 +822,7 @@ def chat_cmd(
 
             if value_idx >= len(args):
                 console.print(
-                    "[red]Usage: /budget +<amount> | /budget daily [+]<amount>[/red]"
+                    "[red]Usage: /budget +<amount> | /budget daily [+]<amount> | /budget reset[/red]"
                 )
                 return
 
@@ -944,11 +1142,21 @@ def chat_cmd(
                         )
                         active_task = target_task
                     work_units: list[WorkUnit] = []
+                    owner_label: str | None = None
                     if target_task is not None:
                         work_units = runner.run(
                             container.storage.list_work_units(target_task.id)
                         )
-                    console.print(render_status_panel(target_task, work_units, container.config))
+                        lease = runner.run(_get_active_server_lease(container))
+                        owner_label = _owned_task_map(lease).get(target_task.id)
+                    console.print(
+                        render_status_panel(
+                            target_task,
+                            work_units,
+                            container.config,
+                            owner_label=owner_label,
+                        )
+                    )
                     continue
 
                 if cmd == "/pipeline":
@@ -987,23 +1195,31 @@ def chat_cmd(
 
                 if cmd == "/diff":
                     if active_task is not None:
+                        if (
+                            active_task.worktree_path
+                            and Path(active_task.worktree_path).resolve()
+                            == container.workspace_root.resolve()
+                        ):
+                            container.worktree_manager.register_direct_workspace(
+                                active_task.id
+                            )
                         diff_text = runner.run(
                             container.worktree_manager.get_git_diff(active_task.id)
                         )
-                        if not diff_text:
-                            wt_dir = (
-                                Path(active_task.worktree_path)
-                                if active_task.worktree_path
-                                else container.workspace_root
-                            )
-                            diff_text = _run_git_diff(wt_dir, container.config.workspace.sub_repos)
                         title = f"Diff ({active_task.worktree_path or container.workspace_root})"
                     else:
-                        diff_text = _run_git_diff(
-                            container.workspace_root, container.config.workspace.sub_repos
+                        container.worktree_manager.register_direct_workspace("__workspace__")
+                        diff_text = runner.run(
+                            container.worktree_manager.get_git_diff("__workspace__")
                         )
                         title = f"Diff ({container.workspace_root})"
-                    console.print(Panel(diff_text, title=title, border_style="blue"))
+                    console.print(
+                        Panel(
+                            diff_text or "Working tree clean (no diff).",
+                            title=title,
+                            border_style="blue",
+                        )
+                    )
                     continue
 
                 if cmd == "/tools":
@@ -1064,7 +1280,7 @@ def chat_cmd(
 @click.option(
     "--worktree/--no-worktree",
     default=None,
-    help="Enable or disable worktree/Btrfs CoW isolation.",
+    help="Enable or disable git worktree isolation.",
 )
 @click.option("--model", "model_override", default=None, help="Temporary model alias override.")
 @click.option(
@@ -1100,8 +1316,9 @@ def exec_cmd(
     async def _run() -> SingleAgentRunResult:
         container = await _ensure_container(ctx)
         console = _console()
-        event_cb = _make_cli_event_callback(console)
-        interaction_cb = _make_cli_interaction_callback(console)
+        progress = CliThinkingProgress(console)
+        event_cb = _make_cli_event_callback(console, progress=progress)
+        interaction_cb = _make_cli_interaction_callback(console, progress=progress)
 
         if work_unit_id:
             wu = await container.storage.get_work_unit(work_unit_id)
@@ -1114,17 +1331,20 @@ def exec_cmd(
                 console.print(
                     f"[green]Granted +${budget_top_up:.2f} USD to session {wu.task_id}.[/green]"
                 )
-            result = await container.single_agent_service.resume_work_unit(
-                work_unit_id,
-                from_start=from_start,
-                prompt=prompt.strip() or None,
-                model_override=model_override,
-                use_worktree=worktree,
-                event_callback=event_cb,
-                interaction_callback=interaction_cb if sys.stdin.isatty() else None,
+            with progress:
+                result = await container.single_agent_service.resume_work_unit(
+                    work_unit_id,
+                    from_start=from_start,
+                    prompt=prompt.strip() or None,
+                    model_override=model_override,
+                    use_worktree=worktree,
+                    event_callback=event_cb,
+                    interaction_callback=interaction_cb if sys.stdin.isatty() else None,
+                )
+            trailing_q = _render_run_result(console, container, result)
+            await _render_task_cost(
+                console, container, result.task, trailing_question=trailing_q
             )
-            _render_run_result(console, container, result)
-            await _render_task_cost(console, container, result.task)
             return result
 
         effective_prompt = prompt
@@ -1149,20 +1369,21 @@ def exec_cmd(
                     f"[green]Granted +${budget_top_up:.2f} USD to session {resolved_task_id}.[/green]"
                 )
 
-        result = await container.single_agent_service.execute_prompt(
-            effective_prompt,
-            task_id=resolved_task_id,
-            domain=domain,
-            target=target,
-            pipeline_template=pipeline,
-            complexity=complexity,
-            skills=skills,
-            fast_path=fast_path,
-            model_override=model_override,
-            use_worktree=worktree,
-            event_callback=event_cb,
-            interaction_callback=interaction_cb if sys.stdin.isatty() else None,
-        )
+        with progress:
+            result = await container.single_agent_service.execute_prompt(
+                effective_prompt,
+                task_id=resolved_task_id,
+                domain=domain,
+                target=target,
+                pipeline_template=pipeline,
+                complexity=complexity,
+                skills=skills,
+                fast_path=fast_path,
+                model_override=model_override,
+                use_worktree=worktree,
+                event_callback=event_cb,
+                interaction_callback=interaction_cb if sys.stdin.isatty() else None,
+            )
         result = await _maybe_interactive_budget_top_up(
             console=console,
             container=container,
@@ -1178,8 +1399,10 @@ def exec_cmd(
             complexity=complexity,
             fast_path=fast_path,
         )
-        _render_run_result(console, container, result)
-        await _render_task_cost(console, container, result.task)
+        trailing_q = _render_run_result(console, container, result)
+        await _render_task_cost(
+            console, container, result.task, trailing_question=trailing_q
+        )
         return result
 
     try:
@@ -1414,7 +1637,7 @@ def sessions_show_cmd(ctx: click.Context, session_id: str, limit: int) -> None:
 @click.option(
     "--worktree/--no-worktree",
     default=None,
-    help="Enable or disable worktree/Btrfs CoW isolation.",
+    help="Enable or disable git worktree isolation.",
 )
 @click.option("--model", "model_override", default=None, help="Temporary model alias override.")
 @click.option(
@@ -1473,7 +1696,7 @@ def sessions_rename_cmd(
     "--keep-worktree",
     is_flag=True,
     default=False,
-    help="Keep any associated git/Btrfs worktree on disk.",
+    help="Keep any associated git worktree on disk.",
 )
 @click.pass_context
 def sessions_delete_cmd(
@@ -1494,5 +1717,136 @@ def sessions_delete_cmd(
         )
 
     asyncio.run(_run())
+
+
+@sessions_group.command("approve")
+@click.argument("session_id")
+@click.option(
+    "--strategy",
+    type=click.Choice(["ff", "no-ff"]),
+    default="ff",
+    show_default=True,
+    help="Merge strategy when landing worktree branches.",
+)
+@click.option(
+    "--keep-worktree",
+    is_flag=True,
+    default=False,
+    help="Retain the session worktree after merging.",
+)
+@click.pass_context
+def sessions_approve_cmd(
+    ctx: click.Context, session_id: str, strategy: str, keep_worktree: bool
+) -> None:
+    """Approve a READY_FOR_REVIEW session and land its worktree branches."""
+
+    async def _run() -> None:
+        container = await _ensure_container(ctx)
+        try:
+            res = await container.single_agent_service.approve_and_land(
+                session_id, strategy=strategy, cleanup_worktree=not keep_worktree
+            )
+        except (KeyError, ValueError, RuntimeError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        _console().print(
+            f"[green]Approved & landed session {res['task'].id} ({strategy}).[/green]"
+        )
+
+    asyncio.run(_run())
+
+
+@cli.command("serve")
+@click.option("--host", default=None, help="Bind host (defaults to server.host in wintermute.toml).")
+@click.option("--port", type=int, default=None, help="Bind port (defaults to server.port in wintermute.toml).")
+@click.option("--token", default=None, help="Override WINTERMUTE_WEB_TOKEN for non-loopback binds.")
+@click.pass_context
+def serve_cmd(
+    ctx: click.Context, host: str | None, port: int | None, token: str | None
+) -> None:
+    """Start the Wintermute Web Mission Control & Admin server."""
+    import uvicorn
+
+    from app.adapters.inbound.web import create_app
+    from app.adapters.inbound.web.security import validate_bind_security
+
+    obj = ctx.obj if isinstance(ctx.obj, dict) else {}
+    container = build_container(
+        workspace_root=Path(obj["workspace"]) if obj.get("workspace") else None,
+        config_path=Path(obj["config"]) if obj.get("config") else None,
+    )
+    eff_host = host or container.config.server.host
+    eff_port = port or container.config.server.port
+    eff_token = (
+        token
+        if token is not None
+        else (os.environ.get("WINTERMUTE_WEB_TOKEN") or container.config.server.web_token)
+    )
+    try:
+        validate_bind_security(eff_host, eff_token)
+    except RuntimeError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    asgi_app = create_app(
+        container=container,
+        host=eff_host,
+        port=eff_port,
+        web_token=eff_token,
+    )
+
+    class _WintermuteServer(uvicorn.Server):
+        def handle_exit(self, sig: int, frame: Any) -> None:
+            container.event_bus.close()
+            super().handle_exit(sig, frame)
+
+    config = uvicorn.Config(
+        asgi_app,
+        host=eff_host,
+        port=eff_port,
+        timeout_graceful_shutdown=3,
+    )
+    _WintermuteServer(config).run()
+
+
+@cli.group("budget", invoke_without_command=True)
+@click.pass_context
+def budget_group(ctx: click.Context) -> None:
+    """Inspect or reset Wintermute cost budgets and monthly expenses."""
+    if ctx.invoked_subcommand is not None:
+        return
+
+    async def _run() -> None:
+        container = await _ensure_container(ctx)
+        await _render_task_cost(_console(), container, None)
+
+    asyncio.run(_run())
+
+
+@budget_group.command("reset")
+@click.option(
+    "--month",
+    "month_prefix",
+    default=None,
+    help="Optional YYYY-MM month prefix to reset (defaults to current UTC month).",
+)
+@click.pass_context
+def budget_reset_cmd(ctx: click.Context, month_prefix: str | None) -> None:
+    """Reset the current month budget (forget all expenses and any extra budget added)."""
+
+    async def _run() -> None:
+        container = await _ensure_container(ctx)
+        console = _console()
+        summary, _ = await container.single_agent_service.reset_current_month_budget(
+            month_prefix=month_prefix
+        )
+        console.print(
+            f"[green]Reset month {summary['month']} budget & expenses "
+            f"(cleared {summary['deleted_ledger_entries']} ledger entries, "
+            f"reset {summary['reset_tasks']} session budget override(s), "
+            f"daily limit=${summary['max_daily_usd']:.2f}).[/green]"
+        )
+        await _render_task_cost(console, container, None)
+
+    asyncio.run(_run())
+
 
 

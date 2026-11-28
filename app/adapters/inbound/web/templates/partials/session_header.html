@@ -1,0 +1,98 @@
+{% import "partials/_ui.html" as ui %}
+{%- set st = task.status.value -%}
+{%- set resumable = st in ["PAUSED", "PAUSED_BUDGET", "FAILED", "CANCELLED"] -%}
+<header id="session-header" class="wm-session-header">
+  <div class="wm-row-between">
+    <div class="wm-session-title wm-grow">
+      <a class="wm-back" href="/sessions" title="All sessions" aria-label="Back to sessions">{{ ui.icon("chevron-left", 18) }}</a>
+      <h1 title="{{ task.title }}">{{ task.title }}</h1>
+      {{ ui.status(st) }}
+      {% if is_running %}<span class="wm-chip wm-tone-run"><span class="wm-dot wm-pulse"></span>executing</span>
+      {% elif is_queued %}<span class="wm-chip wm-tone-run"><span class="wm-dot"></span>queued</span>{% endif %}
+    </div>
+
+    <div class="wm-page-actions">
+      <button type="button" class="wm-btn-ghost wm-btn-sm" x-on:click="diffOpen = !diffOpen"
+              x-bind:aria-expanded="diffOpen" aria-controls="wm-diff-drawer">
+        {{ ui.icon("git", 13) }} Diff &amp; review
+        {% if diff_changes %}<span class="wm-count wm-tone-warn">{{ diff_changes }}</span>{% endif %}
+      </button>
+      {% if resumable %}
+      <button type="button" class="wm-btn-sm"
+              hx-post="/api/sessions/{{ task.id }}/resume" hx-target="#session-header" hx-swap="outerHTML">{{ ui.icon("play", 13) }} Resume</button>
+      {% elif not task.status.is_terminal %}
+      <button type="button" class="wm-btn-ghost wm-btn-sm"
+              hx-post="/api/sessions/{{ task.id }}/pause" hx-target="#session-header" hx-swap="outerHTML">{{ ui.icon("pause", 13) }} Pause</button>
+      {% endif %}
+
+      <details class="wm-menu">
+        <summary class="wm-btn-ghost wm-btn-icon wm-btn-sm" role="button" aria-label="More session actions">{{ ui.icon("more") }}</summary>
+        <div class="wm-menu-panel">
+          <button type="button" class="wm-menu-item" command="show-modal" commandfor="rename-session-dialog">{{ ui.icon("edit", 14) }} Rename…</button>
+          <button type="button" class="wm-menu-item" data-copy="{{ task.id }}">{{ ui.icon("copy", 14) }} Copy session ID</button>
+          {% if not task.status.is_terminal %}
+          <div class="wm-menu-sep"></div>
+          <button type="button" class="wm-menu-item wm-danger" hx-confirm="Cancel this session? Running agents will be stopped."
+                  hx-post="/api/sessions/{{ task.id }}/cancel" hx-target="#session-header" hx-swap="outerHTML">{{ ui.icon("x", 14) }} Cancel session</button>
+          {% endif %}
+          <button type="button" class="wm-menu-item wm-danger" command="show-modal" commandfor="delete-session-dialog">{{ ui.icon("trash", 14) }} Delete…</button>
+        </div>
+      </details>
+    </div>
+  </div>
+
+  <div class="wm-session-meta">
+    <span class="wm-chip" title="Domain">{{ task.domain or "auto" }}</span>
+    <span class="wm-chip" title="Pipeline template">{{ task.pipeline_template or "auto pipeline" }}</span>
+    <span class="wm-chip" title="Execution mode">{{ task.mode }}</span>
+    {% if task.branch_name %}<span class="wm-chip wm-mono" title="Branch">{{ ui.icon("branch", 12) }}{{ task.branch_name | short_path(1) }}</span>{% endif %}
+    {{ ui.id_chip(task.id) }}
+    <span class="wm-grow"></span>
+
+    <details class="wm-menu">
+      <summary class="wm-budget-pill" title="Session budget">
+        <span class="wm-mono">{{ total_usd | usd2 }} <span class="wm-faint">/ {{ effective_limit | usd2 }}</span></span>
+        {{ ui.meter(total_usd, effective_limit) }}
+        <span class="wm-faint">{{ usage.total_tokens | tokens_short }} tok</span>
+      </summary>
+      <div class="wm-menu-panel wm-menu-wide">
+        <p class="wm-section-label">Session budget</p>
+        <div class="wm-kv" style="margin-block-end: 0.75rem;">
+          <span>Spent <strong>{{ total_usd | usd }}</strong></span>
+          <span>Remaining <strong>{{ remaining_usd | usd2 }}</strong></span>
+          <span>Tokens <strong>{{ usage.total_tokens | tokens }}</strong></span>
+        </div>
+        {% if per_role_usd %}
+        {% set role_max = per_role_usd.values() | max %}
+        <p class="wm-section-label">By role</p>
+        <ul class="wm-bars" style="margin-block-end: 0.8rem;">
+          {% for role, cost in per_role_usd.items() | sort(attribute="1", reverse=True) %}
+          <li><span>{{ role }}</span><span class="wm-mono">{{ cost | usd }}</span>{{ ui.meter(cost, role_max, "run") }}</li>
+          {% endfor %}
+          {% if orch_usd > 0 or orch_tokens > 0 %}
+          <li><span>orchestration</span><span class="wm-mono">{{ orch_usd | usd }}</span><span class="wm-faint">{{ orch_tokens | tokens }} tokens</span></li>
+          {% endif %}
+        </ul>
+        {% endif %}
+        <form class="wm-inline-form" method="POST" action="/api/sessions/{{ task.id }}/budget" hx-post="/api/sessions/{{ task.id }}/budget">
+          <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+          <label for="grant-usd" class="visually-hidden">Grant USD</label>
+          <input id="grant-usd" name="amount" type="number" step="0.50" min="0.10" value="5.00" style="inline-size: 90px;">
+          <button type="submit" class="wm-btn-ghost wm-btn-sm">{{ ui.icon("plus", 13) }} Grant USD</button>
+        </form>
+      </div>
+    </details>
+  </div>
+
+  {% if task.error_message %}
+  <div class="wm-banner wm-tone-err" role="alert">{{ ui.icon("alert") }}<span class="wm-grow">{{ task.error_message | compact(400) }}</span></div>
+  {% endif %}
+  {% if st == "WAITING_FOR_INPUT" %}
+  <div class="wm-banner wm-tone-warn">{{ ui.icon("message") }}<span class="wm-grow">The agent is waiting for your answer — see the conversation panel.</span></div>
+  {% elif st == "READY_FOR_REVIEW" %}
+  <div class="wm-banner wm-tone-warn">{{ ui.icon("git") }}<span class="wm-grow">Changes are ready for review.</span>
+    <button type="button" class="wm-btn-sm" x-on:click="diffOpen = true">Review diff</button></div>
+  {% elif st == "PAUSED_BUDGET" %}
+  <div class="wm-banner wm-tone-err">{{ ui.icon("budget") }}<span class="wm-grow">Paused: session budget exhausted. Grant more USD from the budget pill to continue.</span></div>
+  {% endif %}
+</header>

@@ -7,6 +7,7 @@ skills:
 allowed_tools:
   - "@read_only"
   - "@domain"
+  - escalate_to_tech_lead
   - search_memory
   - save_memory_note
   - view_file

@@ -9,14 +9,20 @@ import json
 import os
 import re
 import shutil
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from app.application.ports import JustToolProviderPort, WorktreePort
+from app.application.ports import EventCallback, JustToolProviderPort, WorktreePort
 from app.bootstrap.config import AgentRoleConfig, WintermuteConfig
-from app.domain.models import AgentRole, JustParamSpec, JustRecipeSpec
+from app.bootstrap.telemetry import (
+    get_tracer,
+    record_span_exception,
+    wintermute_metrics,
+)
+from app.domain.models import AgentRole, JustParamSpec, JustRecipeSpec, utcnow_iso
 from app.domain.text_compaction import compact_command_output
 
 DumpProvider = Callable[[Path], dict[str, Any]]
@@ -59,6 +65,46 @@ _PARAM_ALIASES: dict[str, tuple[str, ...]] = {
     "target": ("pkg_name", "name"),
     "name": ("pkg_name", "target"),
 }
+
+_BLOCKED_MODULES = frozenset({"bootstrap", "sandbox"})
+_BLOCKED_RECIPES = frozenset(
+    {
+        "build-sandbox",
+        "sandbox::build",
+        "sandbox::shell",
+        "sandbox::run",
+        "sandbox::clean",
+        "sandbox::purge",
+    }
+)
+
+
+def is_blocked_bootstrap_or_sandbox_recipe(
+    recipe_name: str, module: str = ""
+) -> bool:
+    """Return True if a recipe rebuilds or mutates bootstrap or the compiler sandbox."""
+    clean_name = recipe_name.strip()
+    clean_mod = module.strip()
+    if clean_mod in _BLOCKED_MODULES or clean_name in _BLOCKED_RECIPES:
+        return True
+    if "::" in clean_name:
+        prefix = clean_name.split("::", 1)[0]
+        if prefix in _BLOCKED_MODULES:
+            return True
+    return False
+
+
+def normalize_package_target(raw: str) -> str:
+    """Normalize package target strings like `packages/zlib/package.manifest` -> `zlib`."""
+    cleaned = raw.strip().strip("/")
+    if not cleaned or "://" in cleaned or cleaned.startswith("-"):
+        return raw.strip()
+    if cleaned.startswith("packages/"):
+        cleaned = cleaned[len("packages/") :].strip("/")
+    for suffix in ("/package.manifest", "/package.justfile", "/README.md"):
+        if cleaned.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)].strip("/")
+    return cleaned or raw.strip()
 
 
 def _infer_affected_repos(module: str, recipe_name: str) -> tuple[str, ...]:
@@ -250,12 +296,44 @@ class JustToolSynthesizer(JustToolProviderPort):
     dump_provider: DumpProvider | None = None
     command_runner: CommandRunner | None = None
     dispatch_callback: Callable[..., Awaitable[str]] | None = None
+    network_client: Any = None
     _recipes: dict[str, JustRecipeSpec] = field(default_factory=dict)
     _semaphores: dict[str, asyncio.Semaphore] = field(default_factory=dict)
+    _lock_stats: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        for lock_name, limit in self.config.concurrency.build_locks.items():
-            self._semaphores[lock_name] = asyncio.Semaphore(max(1, int(limit)))
+        self._init_build_locks()
+
+    def _init_build_locks(self) -> None:
+        self._semaphores = {}
+        self._lock_stats = {}
+        for lock_name, raw_limit in self.config.concurrency.build_locks.items():
+            limit = max(1, int(raw_limit))
+            self._semaphores[lock_name] = asyncio.Semaphore(limit)
+            self._lock_stats[lock_name] = {
+                "recipe": lock_name,
+                "limit": limit,
+                "in_use": 0,
+                "waiters": 0,
+                "holders": [],
+            }
+
+    def get_build_lock_status(self) -> list[dict[str, Any]]:
+        """Return live semaphore occupancy and waiter telemetry for build locks."""
+        rows: list[dict[str, Any]] = []
+        for name in sorted(self._lock_stats):
+            st = self._lock_stats[name]
+            rows.append(
+                {
+                    "recipe": st["recipe"],
+                    "limit": st["limit"],
+                    "in_use": st["in_use"],
+                    "available": max(0, st["limit"] - st["in_use"]),
+                    "waiters": st["waiters"],
+                    "holders": list(st["holders"]),
+                }
+            )
+        return rows
 
     def _load_dump_payload(self) -> dict[str, Any] | None:
         ws_root = self.config.workspace.workspace_root
@@ -321,6 +399,14 @@ class JustToolSynthesizer(JustToolProviderPort):
                             break
 
                 sval = "" if val is None else str(val)
+                if (
+                    spec.module == "pkg"
+                    and spec.target != "checksum"
+                    and idx == 0
+                    and py_name in {"pkg_name", "target", "name"}
+                    and sval
+                ):
+                    sval = normalize_package_target(sval)
                 values.append(sval)
                 default_str = "" if param.default is None else str(param.default)
                 if not param.has_default or (val is not None and (sval != "" or sval != default_str)):
@@ -378,13 +464,67 @@ class JustToolSynthesizer(JustToolProviderPort):
         just_bin = shutil.which("just") or "just"
         cmd = [just_bin, spec.name, *args]
         runner = self.command_runner or _default_command_runner
+        tracer = get_tracer()
 
         sem = self._semaphores.get(spec.name)
-        if sem is not None:
-            async with sem:
-                rc, out, err = await runner(cmd, cwd, env)
-        else:
-            rc, out, err = await runner(cmd, cwd, env)
+        with tracer.start_as_current_span("wintermute.just.exec") as span:
+            span.set_attribute("just.recipe", spec.name)
+            span.set_attribute("just.module", spec.module or "root")
+            span.set_attribute("just.read_only", spec.read_only)
+            if task_id:
+                span.set_attribute("wintermute.task_id", task_id)
+            try:
+                if sem is not None:
+                    stats = self._lock_stats.get(spec.name)
+                    holder_entry = {"task_id": task_id or "direct", "acquired_at": ""}
+                    with tracer.start_as_current_span("wintermute.build_lock.wait") as lock_span:
+                        lock_span.set_attribute("just.recipe", spec.name)
+                        wait_t0 = time.perf_counter()
+                        if stats is not None:
+                            stats["waiters"] += 1
+                        try:
+                            await sem.acquire()
+                        finally:
+                            if stats is not None:
+                                stats["waiters"] = max(0, stats["waiters"] - 1)
+                        wait_ms = (time.perf_counter() - wait_t0) * 1000.0
+                        lock_span.set_attribute(
+                            "wintermute.build_lock.wait_ms", round(wait_ms, 2)
+                        )
+                        wintermute_metrics.record_build_lock_wait(
+                            recipe=spec.name, wait_ms=wait_ms
+                        )
+                    if stats is not None:
+                        holder_entry["acquired_at"] = utcnow_iso()
+                        stats["in_use"] += 1
+                        stats["holders"].append(holder_entry)
+                    try:
+                        exec_t0 = time.perf_counter()
+                        rc, out, err = await runner(cmd, cwd, env)
+                    finally:
+                        if stats is not None:
+                            stats["in_use"] = max(0, stats["in_use"] - 1)
+                            if holder_entry in stats["holders"]:
+                                stats["holders"].remove(holder_entry)
+                        sem.release()
+                else:
+                    exec_t0 = time.perf_counter()
+                    rc, out, err = await runner(cmd, cwd, env)
+
+                exec_ms = (time.perf_counter() - exec_t0) * 1000.0
+                success = rc == 0
+                span.set_attribute("just.exit_code", rc)
+                span.set_attribute("just.stdout_bytes", len(out.encode("utf-8", errors="replace")))
+                span.set_attribute("just.stderr_bytes", len(err.encode("utf-8", errors="replace")))
+                wintermute_metrics.record_just_exec(
+                    recipe=spec.name,
+                    module=spec.module or "root",
+                    success=success,
+                    duration_ms=exec_ms,
+                )
+            except Exception as exc:
+                record_span_exception(span, exc)
+                raise
 
         combined = "\n".join(part for part in (out.strip(), err.strip()) if part)
         return rc == 0, combined
@@ -406,6 +546,8 @@ class JustToolSynthesizer(JustToolProviderPort):
         role_cfg: AgentRoleConfig | None,
         domain: str | None,
     ) -> bool:
+        if is_blocked_bootstrap_or_sandbox_recipe(spec.name, spec.module):
+            return False
         tool_name = self._tool_fn_name(spec.name)
         if role_cfg is None:
             return self._matches_domain(spec, domain)
@@ -433,6 +575,9 @@ class JustToolSynthesizer(JustToolProviderPort):
         task_id: str | None = None,
         dispatch_callback: Callable[..., Awaitable[str]] | None = None,
         escalate_callback: Callable[..., Awaitable[str]] | None = None,
+        resolve_callback: Callable[..., Awaitable[str]] | None = None,
+        status_callback: Callable[..., Awaitable[str]] | None = None,
+        event_callback: EventCallback | None = None,
     ) -> list[Callable[..., Any]]:
         specs = self.discover_recipes()
         role_cfg = self.config.agents.get(role.value)
@@ -452,6 +597,20 @@ class JustToolSynthesizer(JustToolProviderPort):
             (
                 "escalate_to_tech_lead",
                 lambda: self._build_escalate_tool(escalate_callback=escalate_callback),
+            ),
+            (
+                "resolve_work_unit",
+                lambda: self._build_resolve_tool(resolve_callback=resolve_callback),
+            ),
+            (
+                "get_work_unit_status",
+                lambda: self._build_status_tool(status_callback=status_callback),
+            ),
+            (
+                "http_fetch",
+                lambda: self._build_http_fetch_tool(
+                    task_id=task_id, event_callback=event_callback
+                ),
             ),
         )
         for tool_name, builder in orchestration_tools:
@@ -476,10 +635,7 @@ class JustToolSynthesizer(JustToolProviderPort):
         def reload_wintermute_config() -> str:
             """Reload wintermute.toml + .wintermute/config.toml and refresh runtime build locks."""
             cfg = synth.config.reload()
-            synth._semaphores = {
-                lock_name: asyncio.Semaphore(max(1, int(limit)))
-                for lock_name, limit in cfg.concurrency.build_locks.items()
-            }
+            synth._init_build_locks()
             return (
                 f"Reloaded config: {len(cfg.pipeline.templates)} pipeline(s), "
                 f"{len(cfg.agents)} agent role(s), {len(cfg.models)} model(s)."
@@ -529,7 +685,7 @@ class JustToolSynthesizer(JustToolProviderPort):
             domain: str = "",
             target: str = "",
         ) -> str:
-            """Escalate complex planning, decomposition, or blocked asks to Tech Lead (`argon`)."""
+            """Escalate complex planning, decomposition, or blocked asks to Tech Lead (`neon`)."""
             if escalate_callback is not None:
                 return await escalate_callback(
                     brief=brief,
@@ -543,6 +699,59 @@ class JustToolSynthesizer(JustToolProviderPort):
 
         return escalate_to_tech_lead
 
+    def _build_resolve_tool(
+        self, resolve_callback: Callable[..., Awaitable[str]] | None = None
+    ) -> Callable[..., Awaitable[str]]:
+        async def resolve_work_unit(
+            summary: str,
+            work_unit_id: str = "",
+        ) -> str:
+            """Confirm a WorkUnit is already satisfied (no file changes needed) and mark it COMPLETED."""
+            if resolve_callback is not None:
+                return await resolve_callback(
+                    summary=summary,
+                    work_unit_id=work_unit_id,
+                )
+            return (
+                f"Resolved work unit {work_unit_id or 'active'} as COMPLETED (no changes required): "
+                f"{summary}"
+            )
+
+        return resolve_work_unit
+
+    def _build_status_tool(
+        self, status_callback: Callable[..., Awaitable[str]] | None = None
+    ) -> Callable[..., Awaitable[str]]:
+        async def get_work_unit_status() -> str:
+            """Return the structured execution ledger for all WorkUnits in the current session."""
+            if status_callback is not None:
+                return await status_callback()
+            return "No WorkUnits recorded in the current session."
+
+        return get_work_unit_status
+
+    def _build_http_fetch_tool(
+        self,
+        *,
+        task_id: str | None = None,
+        event_callback: EventCallback | None = None,
+    ) -> Callable[..., Awaitable[str]]:
+        synth = self
+
+        async def http_fetch(url: str, max_chars: int = 8000) -> str:
+            """Fetch an HTTP/HTTPS URL on the host with domain policy checks and egress logging."""
+            from app.adapters.outbound.network_client import NetworkEgressClient
+
+            client = synth.network_client or NetworkEgressClient(config=synth.config)
+            return await client.fetch(
+                url,
+                task_id=task_id,
+                max_chars=max_chars,
+                event_callback=event_callback,
+            )
+
+        return http_fetch
+
     async def run_validator(
         self,
         validator: str,
@@ -551,6 +760,11 @@ class JustToolSynthesizer(JustToolProviderPort):
         domain: str,
         target: str | None = None,
     ) -> tuple[bool, str]:
+        if is_blocked_bootstrap_or_sandbox_recipe(validator):
+            return (
+                False,
+                f"Validator '{validator}' is blocked: rebuilding bootstrap or the compiler sandbox is prohibited.",
+            )
         specs = self.discover_recipes()
         effective_validator = validator
         if validator == "pkg::verify" and not target and "pkg::verify-all" in specs:
@@ -558,6 +772,11 @@ class JustToolSynthesizer(JustToolProviderPort):
         spec = specs.get(effective_validator)
         if spec is None:
             return False, f"Validator recipe '{validator}' not found in justfiles."
+        if is_blocked_bootstrap_or_sandbox_recipe(spec.name, spec.module):
+            return (
+                False,
+                f"Validator '{spec.name}' is blocked: rebuilding bootstrap or the compiler sandbox is prohibited.",
+            )
 
         args: list[str] = []
         if target and spec.parameters:
@@ -567,7 +786,12 @@ class JustToolSynthesizer(JustToolProviderPort):
                 "target",
                 "group_name",
             }:
-                args.append(target)
+                normalized_target = (
+                    normalize_package_target(target)
+                    if (domain == "packages" or spec.module == "pkg")
+                    else target
+                )
+                args.append(normalized_target)
 
         return await self._execute_spec(spec, args=args, task_id=task_id)
 
