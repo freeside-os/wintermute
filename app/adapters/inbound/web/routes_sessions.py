@@ -20,7 +20,7 @@ from app.adapters.inbound.web.security import (
     validate_safe_id,
 )
 from app.bootstrap.container import AppContainer
-from app.domain.models import TaskStatus, utcnow_iso
+from app.domain.models import AgentRole, StageKind, TaskStatus, utcnow_iso
 
 
 async def _parse_body(request: Request) -> dict[str, Any]:
@@ -93,12 +93,40 @@ def _task_to_dict(task: Any, *, msg_count: int = 0, wu_count: int = 0, total_usd
     }
 
 
+def _resolve_wu_agent(wu: Any, tpl: Any, config: Any) -> str:
+    """Resolve the active or most recent agent role for a work unit's current stage."""
+    stages = getattr(tpl, "stages", ()) or ()
+    if not stages:
+        return ""
+    idx = next(
+        (i for i, s in enumerate(stages) if s.name == wu.current_stage_name),
+        max(0, min(wu.current_stage_idx, len(stages) - 1)),
+    )
+    stage = next(
+        (stages[i] for i in range(idx, -1, -1) if stages[i].kind == StageKind.AGENT),
+        next((s for s in stages if s.kind == StageKind.AGENT), None),
+    )
+    if stage is None:
+        return ""
+    raw_role = stage.role or "coder"
+    if raw_role == "coder":
+        if wu.domain == "docs" and AgentRole.DOC_WRITER.value in config.agents:
+            return AgentRole.DOC_WRITER.value
+        return (
+            AgentRole.SENIOR_CODER.value
+            if wu.complexity == "complex"
+            else AgentRole.JUNIOR_CODER.value
+        )
+    return str(raw_role)
+
+
 def _work_unit_to_dict(
     wu: Any,
     *,
     usd_cost: float = 0.0,
     total_tokens: int = 0,
     stages: list[str] | None = None,
+    agent: str = "",
 ) -> dict[str, Any]:
     return {
         "id": wu.id,
@@ -118,6 +146,7 @@ def _work_unit_to_dict(
         "usd_cost": usd_cost,
         "total_tokens": total_tokens,
         "stages": stages or [],
+        "agent": agent,
     }
 
 
@@ -264,6 +293,7 @@ async def _load_session_detail_context(
                 usd_cost=wu_usd,
                 total_tokens=wu_tokens,
                 stages=[s.name for s in tpl.stages],
+                agent=_resolve_wu_agent(wu, tpl, container.config),
             )
         )
 

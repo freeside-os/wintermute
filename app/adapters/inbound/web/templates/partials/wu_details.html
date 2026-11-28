@@ -15,6 +15,7 @@
         <div class="wm-kv">
           {{ ui.status(wu.status) }}
           <span>Stage <strong>{{ wu.progress_done }}/{{ wu.progress_total }}</strong></span>
+          {% if wu.agent %}<span>Agent <strong class="wm-mono">{{ wu.agent }}</strong></span>{% endif %}
           <span>Cost <strong>{{ wu.usd_cost | usd }}</strong></span>
           <span>Tokens <strong>{{ wu.total_tokens | tokens_short }}</strong></span>
           {% if wu.commit_sha %}<span>Commit <strong class="wm-mono">{{ wu.commit_sha[:8] }}</strong></span>{% endif %}
