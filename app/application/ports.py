@@ -39,6 +39,7 @@ class StageTurnResult:
     model_alias: str = ""
     model_id: str = ""
     conversation_id: str | None = None
+    structured_output: Any = None
 
 
 StopGateCallback = Callable[[str, int], Awaitable[tuple[bool, str]]]
@@ -67,6 +68,11 @@ class AgentHarnessPort(Protocol):
         pre_write_callback: PreWriteCallback | None = None,
         interaction_callback: InteractionCallback | None = None,
         event_callback: EventCallback | None = None,
+        subagent_tools: dict[str, Sequence[Callable[..., Any]]] | None = None,
+        extra_skills: Sequence[str] | None = None,
+        exclude_skills: Sequence[str] | None = None,
+        env_overrides: dict[str, str] | None = None,
+        response_schema: type[Any] | dict[str, Any] | None = None,
     ) -> StageTurnResult: ...
 
     async def cancel_task(self, task_id: str) -> None: ...
@@ -167,6 +173,7 @@ class StoragePort(Protocol):
         query_embedding: Sequence[float] | None = None,
         domain: str | None = None,
         target: str | None = None,
+        target_boost: str | None = None,
         limit: int = 5,
     ) -> list[KnowledgeEntry]: ...
 

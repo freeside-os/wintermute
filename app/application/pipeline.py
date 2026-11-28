@@ -42,6 +42,30 @@ from app.domain.models import (
 )
 from app.domain.text_compaction import compact_command_output, compact_diff_output
 
+try:
+    import pydantic as _pydantic
+
+    class ReviewVerdict(_pydantic.BaseModel):
+        """Structured verdict returned by reviewer stages."""
+
+        approved: bool
+        summary: str
+        issues: list[str] = _pydantic.Field(default_factory=list)
+except ImportError:
+    ReviewVerdict = None  # type: ignore[assignment,misc]
+
+_HALT_STOP_REASONS = frozenset(
+    {
+        "MAX_MODEL_CALLS_EXCEEDED",
+        "MAX_TOOL_CALLS_EXCEEDED",
+        "MAX_INPUT_TOKENS_EXCEEDED",
+        "MAX_OUTPUT_TOKENS_EXCEEDED",
+        "MAX_TOTAL_TOKENS_EXCEEDED",
+        "QUOTA_EXHAUSTED",
+        "CANCELLED",
+    }
+)
+
 
 @dataclass(slots=True)
 class PipelineRunResult:
@@ -56,6 +80,12 @@ _GATE_ERR_RE = re.compile(
     r"\b(?:error|fail(?:ed|ure)?|missing|invalid|denied|exception|traceback|not found|exit)\b",
     re.IGNORECASE,
 )
+
+
+def _is_trivial_summary(text: str) -> bool:
+    """Return True for empty or boilerplate responses such as `LGTM`."""
+    cleaned = text.strip().rstrip(".!").lower()
+    return cleaned in {"", "lgtm", "ok", "done", "no changes needed", "no edits needed"}
 
 
 def _summarize_gate_failure(gate_report: str, max_chars: int = 200) -> str:
@@ -352,6 +382,8 @@ class WorkUnitPipelineEngine:
 
         stage_history: list[str] = []
         last_failure_output = ""
+        last_recovered_failure = ""
+        last_fix_summary = ""
         idx = max(0, min(work_unit.current_stage_idx, len(template.stages) - 1))
         forced_jump_idx: int | None = None
         max_steps = max(25, len(template.stages) * (template.max_retries_per_gate + 3))
@@ -518,6 +550,18 @@ class WorkUnitPipelineEngine:
                     stage_span.set_attribute("wintermute.role", role.value)
                     stage_span.set_attribute("wintermute.domain", work_unit.domain)
                     stage_t0 = time.perf_counter()
+                    wt_env = {
+                        "STRAYLIGHT_PACKAGES_ROOT": str(Path(wt_info.root_path) / "packages"),
+                        "STRAYLIGHT_BUILDER_ROOT": wt_info.build_root,
+                        "STRAYLIGHT_BUILDER_OUTPUT_ROOT": str(
+                            Path(wt_info.build_root) / "packages"
+                        ),
+                    }
+                    use_review_schema = (
+                        ReviewVerdict is not None
+                        and stage.pass_git_diff
+                        and role == AgentRole.REVIEWER
+                    )
                     turn = await self.harness.run_stage_turn(
                         task=task,
                         work_unit=work_unit,
@@ -534,6 +578,9 @@ class WorkUnitPipelineEngine:
                         ),
                         interaction_callback=interaction_callback,
                         event_callback=event_callback,
+                        exclude_skills=work_unit.skills or None,
+                        env_overrides=wt_env,
+                        response_schema=ReviewVerdict if use_review_schema else None,
                     )
                     stage_ms = (time.perf_counter() - stage_t0) * 1000.0
                     stage_outcome = "escalated" if escalation_state else "ok"
@@ -553,7 +600,24 @@ class WorkUnitPipelineEngine:
                     work_unit.last_file_modified_at = max(
                         work_unit.last_file_modified_at, after_mtime or time.time()
                     )
-                work_unit.summary = turn.response_text[:1000]
+                if (
+                    role != AgentRole.REVIEWER
+                    or files_modified
+                    or not _is_trivial_summary(turn.response_text)
+                ):
+                    work_unit.summary = turn.response_text[:1000]
+                if (
+                    role
+                    in {
+                        AgentRole.TROUBLESHOOTER,
+                        AgentRole.SENIOR_CODER,
+                        AgentRole.JUNIOR_CODER,
+                        AgentRole.DOC_WRITER,
+                    }
+                    and files_modified
+                    and not _is_trivial_summary(turn.response_text)
+                ):
+                    last_fix_summary = turn.response_text[:600]
 
                 entry, post_verdict = await self.cost_controller.record_turn_usage(
                     task=task,
@@ -604,6 +668,40 @@ class WorkUnitPipelineEngine:
                         stage_history=stage_history,
                     )
 
+                normalized_stop = (turn.stop_reason or "UNSPECIFIED").removeprefix(
+                    "StopReason."
+                )
+                if normalized_stop in _HALT_STOP_REASONS:
+                    await self._emit(
+                        task.id,
+                        "STAGE_HALTED",
+                        f"[{work_unit.id}] Stage '{stage.name}' halted early ({normalized_stop}).",
+                        {
+                            "work_unit_id": work_unit.id,
+                            "stage": stage.name,
+                            "stop_reason": normalized_stop,
+                        },
+                        event_callback=event_callback,
+                    )
+                    attempts = work_unit.gate_attempts.get(stage.name, 0) + 1
+                    work_unit.gate_attempts[stage.name] = attempts
+                    await self.storage.upsert_work_unit(work_unit)
+                    if (
+                        normalized_stop in {"QUOTA_EXHAUSTED", "CANCELLED"}
+                        or attempts >= template.max_retries_per_gate
+                    ):
+                        return await self._escalate(
+                            task,
+                            work_unit,
+                            stage_history,
+                            f"Stage '{stage.name}' halted with stop_reason={normalized_stop}.",
+                            event_callback=event_callback,
+                        )
+                    last_failure_output = (
+                        f"Stage '{stage.name}' halted early ({normalized_stop}); retrying."
+                    )
+                    continue
+
                 if escalation_state:
                     detail = escalation_state.get("brief") or (
                         f"Stage '{stage.name}' escalated to Tech Lead."
@@ -633,7 +731,15 @@ class WorkUnitPipelineEngine:
                     )
                     continue
 
-                if stage.skip_next_gate_if_unmodified and not files_modified:
+                review_rejected = (
+                    isinstance(turn.structured_output, dict)
+                    and turn.structured_output.get("approved") is False
+                )
+                if (
+                    stage.skip_next_gate_if_unmodified
+                    and not files_modified
+                    and not review_rejected
+                ):
                     await self._emit(
                         task.id,
                         "STAGE_SKIPPED",
@@ -714,6 +820,10 @@ class WorkUnitPipelineEngine:
                 attempts = work_unit.gate_attempts.get(stage.name, 0) + 1
                 work_unit.gate_attempts[stage.name] = attempts
                 last_failure_output = gate_report
+                last_recovered_failure = (
+                    _summarize_gate_failure(gate_report, max_chars=400)
+                    or gate_report[:400]
+                )
                 await self.storage.upsert_work_unit(work_unit)
                 await self._emit(
                     task.id,
@@ -802,17 +912,29 @@ class WorkUnitPipelineEngine:
                         event_callback=event_callback,
                     )
 
-                    if stage.capture_knowledge and self.knowledge is not None and (
-                        last_failure_output or work_unit.summary
+                    if (
+                        stage.capture_knowledge
+                        and self.knowledge is not None
+                        and last_recovered_failure
                     ):
-                        await self.knowledge.record_note(
-                            domain=work_unit.domain,
-                            target=work_unit.target or work_unit.title,
-                            issue=last_failure_output[:400] or f"Completed {work_unit.title}",
-                            resolution=work_unit.summary[:600] or commit_msg,
-                            outcome="success",
-                            capture_type="automatic",
+                        resolution_text = (
+                            last_fix_summary
+                            or (
+                                work_unit.summary[:600]
+                                if not _is_trivial_summary(work_unit.summary)
+                                else ""
+                            )
+                            or commit_msg
                         )
+                        if not _is_trivial_summary(resolution_text):
+                            await self.knowledge.record_note(
+                                domain=work_unit.domain,
+                                target=work_unit.target or work_unit.title,
+                                issue=last_recovered_failure[:400],
+                                resolution=resolution_text[:600],
+                                outcome="success",
+                                capture_type="automatic",
+                            )
 
                     idx += 1
                     continue

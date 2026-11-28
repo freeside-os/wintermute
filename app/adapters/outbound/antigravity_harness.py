@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import logging
 import os
 import re
+import shutil
+import tempfile
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
@@ -44,6 +48,185 @@ _BLOCKED_RAW_COMMANDS = (
     "docker build",
 )
 _CONVERSATION_ID_RE = re.compile(r"^[a-zA-Z0-9-]+$")
+_logger = logging.getLogger(__name__)
+
+
+def build_question_hook_result(
+    spec_questions: Sequence[Any],
+    answers: Sequence[str],
+    types_mod: Any,
+) -> Any:
+    """Convert raw answer strings into structured SDK QuestionResponse entries."""
+    if not answers:
+        return types_mod.QuestionHookResult(responses=[], cancelled=True)
+    if not spec_questions:
+        return types_mod.QuestionHookResult(
+            responses=[
+                types_mod.QuestionResponse(freeform_response=str(ans))
+                for ans in answers
+            ],
+            cancelled=False,
+        )
+
+    responses: list[Any] = []
+    for idx, q in enumerate(spec_questions):
+        if idx >= len(answers):
+            responses.append(types_mod.QuestionResponse(skipped=True))
+            continue
+        ans_str = str(answers[idx]).strip()
+        if not ans_str:
+            responses.append(types_mod.QuestionResponse(skipped=True))
+            continue
+
+        options = getattr(q, "options", None) or []
+        is_multi = bool(getattr(q, "is_multi_select", False))
+        if options:
+            by_id = {
+                str(getattr(o, "id", "")).strip().lower(): str(getattr(o, "id", ""))
+                for o in options
+                if getattr(o, "id", "")
+            }
+            by_text = {
+                str(getattr(o, "text", "")).strip().lower(): str(getattr(o, "id", ""))
+                for o in options
+                if getattr(o, "text", "") and getattr(o, "id", "")
+            }
+            tokens = (
+                [t.strip() for t in re.split(r"[,;]+", ans_str) if t.strip()]
+                if is_multi
+                else [ans_str]
+            )
+            matched_ids: list[str] = []
+            for tok in tokens:
+                opt_id = by_id.get(tok.lower()) or by_text.get(tok.lower())
+                if opt_id and opt_id not in matched_ids:
+                    matched_ids.append(opt_id)
+                elif not opt_id:
+                    matched_ids = []
+                    break
+            if matched_ids:
+                responses.append(
+                    types_mod.QuestionResponse(selected_option_ids=matched_ids)
+                )
+                continue
+
+        responses.append(types_mod.QuestionResponse(freeform_response=ans_str))
+
+    return types_mod.QuestionHookResult(responses=responses, cancelled=False)
+
+
+def _resolve_enabled_builtin_tools(
+    role_cfg: AgentRoleConfig,
+    *,
+    effective_read_only: bool,
+    has_subagents: bool,
+    researcher_gated_run_cmd: bool,
+    types_mod: Any,
+) -> list[Any]:
+    """Resolve sorted BuiltinTools for a root agent or subagent role."""
+    explicit_only_builtins = {
+        types_mod.BuiltinTools.GENERATE_IMAGE,
+        types_mod.BuiltinTools.SCHEDULE,
+        types_mod.BuiltinTools.RUN_WORKFLOW,
+    }
+    write_exec_builtins = {
+        types_mod.BuiltinTools.EDIT_FILE,
+        types_mod.BuiltinTools.CREATE_FILE,
+        types_mod.BuiltinTools.RUN_COMMAND,
+    }
+    enabled: list[Any] = []
+    for bt in types_mod.BuiltinTools:
+        if bt == types_mod.BuiltinTools.FINISH:
+            enabled.append(bt)
+        elif bt == types_mod.BuiltinTools.INVOKE_SUBAGENT:
+            if has_subagents:
+                enabled.append(bt)
+        elif bt == types_mod.BuiltinTools.RUN_COMMAND and researcher_gated_run_cmd:
+            enabled.append(bt)
+        elif bt in explicit_only_builtins:
+            if role_cfg.allowed_tools and role_cfg.is_tool_allowed(bt.value):
+                enabled.append(bt)
+        elif bt in write_exec_builtins:
+            if not effective_read_only and role_cfg.is_tool_allowed(bt.value):
+                enabled.append(bt)
+        elif role_cfg.is_tool_allowed(bt.value):
+            enabled.append(bt)
+    enabled.sort(key=lambda bt: bt.value)
+    return enabled
+
+
+def _build_templated_system_instructions(
+    instructions: str | None,
+    description: str,
+    types_mod: Any,
+) -> Any:
+    """Wrap role markdown body in TemplatedSystemInstructions when non-empty."""
+    if not instructions:
+        return None
+    return types_mod.TemplatedSystemInstructions(
+        identity=description or None,
+        sections=[
+            types_mod.SystemInstructionSection(
+                title="role_guidelines",
+                content=instructions,
+            )
+        ],
+    )
+
+
+def _build_model_target(
+    model_profile: ModelProfile,
+    *,
+    effective_thinking_level: str | None,
+    is_vertex: bool,
+    api_key: str | None,
+    types_mod: Any,
+) -> Any:
+    """Construct a ModelTarget with GeminiModelOptions upfront (no post-init mutation)."""
+    thinking_enum = None
+    if effective_thinking_level:
+        try:
+            thinking_enum = types_mod.ThinkingLevel(
+                effective_thinking_level.strip().lower()
+            )
+        except ValueError:
+            thinking_enum = None
+
+    tier_enum = None
+    if model_profile.service_tier:
+        try:
+            tier_enum = types_mod.ServiceTier(
+                model_profile.service_tier.strip().lower()
+            )
+        except ValueError:
+            tier_enum = None
+
+    options = None
+    if thinking_enum is not None or tier_enum is not None:
+        opt_kwargs: dict[str, Any] = {}
+        if thinking_enum is not None:
+            opt_kwargs["thinking_level"] = thinking_enum
+        if tier_enum is not None:
+            opt_kwargs["service_tier"] = tier_enum
+        options = types_mod.GeminiModelOptions(**opt_kwargs)
+
+    if is_vertex:
+        endpoint = types_mod.VertexEndpoint(
+            project=model_profile.project,
+            location=model_profile.location,
+            api_key=api_key,
+            options=options,
+        )
+    else:
+        endpoint = types_mod.GeminiAPIEndpoint(
+            api_key=api_key,
+            options=options,
+        )
+    return types_mod.ModelTarget(
+        name=model_profile.model,
+        types=[types_mod.ModelType.TEXT],
+        endpoint=endpoint,
+    )
 
 
 def should_block_raw_command(args: dict[str, Any]) -> bool:
@@ -195,6 +378,8 @@ async def stream_chat_response(
     role: str,
     worktree_path: str | None = None,
     model_id: str = "",
+    pending_calls: dict[str, tuple[str, str, float]] | None = None,
+    recorded_call_ids: set[str] | None = None,
 ) -> str:
     """Drain ChatResponse.chunks, collect assistant text, and emit concise telemetry."""
     from google.antigravity import types  # type: ignore[import-not-found]
@@ -204,7 +389,8 @@ async def stream_chat_response(
     step_text_buf: list[str] = []
     current_step_idx: int | None = None
     last_intent: str | None = None
-    pending_calls: dict[str, tuple[str, str, float]] = {}
+    active_pending = pending_calls if pending_calls is not None else {}
+    active_recorded = recorded_call_ids if recorded_call_ids is not None else set()
     stream_start = time.perf_counter()
     ttft_recorded = False
     active_span = trace.get_current_span()
@@ -276,7 +462,7 @@ async def stream_chat_response(
             )
             call_id = getattr(chunk, "id", None)
             if call_id:
-                pending_calls[str(call_id)] = (tool_name, args_summary, time.perf_counter())
+                active_pending[str(call_id)] = (tool_name, args_summary, time.perf_counter())
             if event_callback is not None:
                 event_callback(
                     "TOOL_CALL_STARTED",
@@ -284,8 +470,12 @@ async def stream_chat_response(
                 )
         elif isinstance(chunk, types.ToolResult):
             call_id = getattr(chunk, "id", None)
-            if call_id and str(call_id) in pending_calls:
-                tool_name, args_summary, started_at = pending_calls.pop(str(call_id))
+            if call_id and str(call_id) in active_recorded:
+                continue
+            if call_id:
+                active_recorded.add(str(call_id))
+            if call_id and str(call_id) in active_pending:
+                tool_name, args_summary, started_at = active_pending.pop(str(call_id))
                 duration_ms = (time.perf_counter() - started_at) * 1000.0
             else:
                 tool_name = str(getattr(chunk, "name", "unknown"))
@@ -332,6 +522,9 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
     _active_turns: dict[str, set[asyncio.Task[Any]]] = field(
         default_factory=dict, init=False, repr=False
     )
+    _active_responses: dict[str, set[Any]] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     def uncancel_task(self, task_id: str) -> None:
         self._cancelled_tasks.discard(task_id)
@@ -351,6 +544,14 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
         pre_write_callback: PreWriteCallback | None = None,
         interaction_callback: InteractionCallback | None = None,
         event_callback: EventCallback | None = None,
+        subagent_tools: dict[str, Sequence[Callable[..., Any]]] | None = None,
+        extra_skills: Sequence[str] | None = None,
+        exclude_skills: Sequence[str] | None = None,
+        env_overrides: dict[str, str] | None = None,
+        response_schema: type[Any] | dict[str, Any] | None = None,
+        _pending_calls: dict[str, tuple[str, str, float]] | None = None,
+        _recorded_call_ids: set[str] | None = None,
+        _ephemeral_save_dir: str | None = None,
     ) -> Any:
         role_cfg: AgentRoleConfig = self.config.agents[role.value]
         effective_model_alias = model_override or role_cfg.model
@@ -359,18 +560,21 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
             thinking_level_override
             or role_cfg.thinking_level
         )
-        if role_cfg.skills:
-            skills_paths = sorted(
-                str(skill.path.parent)
-                for skill_name in role_cfg.skills
-                if (skill := self.config.resolve_skill(skill_name)) is not None
-                and skill.path is not None
-                and skill.path.parent.exists()
-            )
-        else:
-            skills_paths = sorted(
-                str(p) for p in self.config.workspace.skills_dirs if p.exists()
-            )
+        excluded_skills = {s.strip() for s in (exclude_skills or ()) if s.strip()}
+        combined_skills: list[str] = []
+        seen_skills: set[str] = set()
+        for raw_skill in (*role_cfg.skills, *(extra_skills or ())):
+            sname = raw_skill.strip()
+            if sname and sname not in seen_skills and sname not in excluded_skills:
+                seen_skills.add(sname)
+                combined_skills.append(sname)
+        skills_paths = sorted(
+            str(skill.path.parent)
+            for skill_name in combined_skills
+            if (skill := self.config.resolve_skill(skill_name)) is not None
+            and skill.path is not None
+            and skill.path.parent.exists()
+        )
         system_instructions = self.config.resolve_agent_instructions(role.value)
         effective_read_only = read_only or role_cfg.read_only
         filtered_tools = sorted(
@@ -422,6 +626,8 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
         budget_cfg = types.BudgetConfig(**budget_kwargs)
 
         subagent_configs: list[Any] = []
+        subagent_allowed_names: set[str] = set()
+        root_tool_names = {getattr(t, "__name__", str(t)) for t in filtered_tools}
         can_use_subagents = (
             bool(role_cfg.allowed_subagents)
             and not effective_read_only
@@ -436,39 +642,76 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                     continue
                 sub_model_alias = model_override or sub_role.model
                 sub_model = self.config.models[sub_model_alias].model
+                sub_read_only = sub_role.read_only
+                sub_researcher_gated = (
+                    sub_name == AgentRole.RESEARCHER.value
+                    and sub_role.is_tool_allowed("run_command")
+                )
+                sub_builtins = _resolve_enabled_builtin_tools(
+                    sub_role,
+                    effective_read_only=sub_read_only,
+                    has_subagents=False,
+                    researcher_gated_run_cmd=sub_researcher_gated,
+                    types_mod=types,
+                )
+                sub_caps = types.SubagentCapabilities(
+                    enabled_tools=sub_builtins,
+                    agent_behavior=types.AgentBehavior.AUTONOMOUS,
+                    run_command_config=types.RunCommandConfig(enable_sandbox=True),
+                )
+                sub_skills_paths = sorted(
+                    str(skill.path.parent)
+                    for s_name in sub_role.skills
+                    if (skill := self.config.resolve_skill(s_name)) is not None
+                    and skill.path is not None
+                    and skill.path.parent.exists()
+                )
+                sub_skills_cfg = (
+                    types.SubagentOverrideSkillsConfig(skills_paths=sub_skills_paths)
+                    if sub_skills_paths
+                    else types.SubagentNoneSkillsConfig()
+                )
+                sub_tools_raw = (subagent_tools or {}).get(sub_name, ())
+                sub_tools_list: list[Any] = []
+                seen_sub_tools: set[str] = set()
+                for st in sub_tools_raw:
+                    tname = getattr(st, "__name__", str(st))
+                    if tname in seen_sub_tools:
+                        continue
+                    if not sub_role.is_tool_allowed(tname, include_macro_match=True):
+                        continue
+                    seen_sub_tools.add(tname)
+                    # Pass string name when already registered on root to avoid duplicate callable error.
+                    sub_tools_list.append(tname if tname in root_tool_names else st)
+                sub_sys_inst = _build_templated_system_instructions(
+                    self.config.resolve_agent_instructions(sub_name),
+                    sub_role.description,
+                    types,
+                )
                 subagent_configs.append(
                     types.SubagentConfig(
                         name=sub_name,
                         description=sub_role.description or f"Freeside {sub_name} agent.",
-                        system_instructions=self.config.resolve_agent_instructions(sub_name),
+                        system_instructions=sub_sys_inst,
                         model=sub_model,
+                        capabilities=sub_caps,
+                        tools=sub_tools_list,
+                        skills_config=sub_skills_cfg,
                     )
                 )
+                subagent_allowed_names.update(bt.value for bt in sub_builtins)
+                subagent_allowed_names.update(seen_sub_tools)
 
         researcher_gated_run_cmd = (
             role == AgentRole.RESEARCHER and role_cfg.is_tool_allowed("run_command")
         )
-        enabled_builtin_tools: list[Any] = []
-        write_exec_builtins = {
-            types.BuiltinTools.EDIT_FILE,
-            types.BuiltinTools.CREATE_FILE,
-            types.BuiltinTools.RUN_COMMAND,
-        }
-        for bt in types.BuiltinTools:
-            if bt.value == "start_subagent":
-                continue
-            if bt == types.BuiltinTools.FINISH:
-                enabled_builtin_tools.append(bt)
-            elif bt == types.BuiltinTools.INVOKE_SUBAGENT:
-                if subagent_configs:
-                    enabled_builtin_tools.append(bt)
-            elif bt == types.BuiltinTools.RUN_COMMAND and researcher_gated_run_cmd:
-                enabled_builtin_tools.append(bt)
-            elif bt in write_exec_builtins:
-                if not effective_read_only and role_cfg.is_tool_allowed(bt.value):
-                    enabled_builtin_tools.append(bt)
-            elif role_cfg.is_tool_allowed(bt.value):
-                enabled_builtin_tools.append(bt)
+        enabled_builtin_tools = _resolve_enabled_builtin_tools(
+            role_cfg,
+            effective_read_only=effective_read_only,
+            has_subagents=bool(subagent_configs),
+            researcher_gated_run_cmd=researcher_gated_run_cmd,
+            types_mod=types,
+        )
 
         # SDK PolicyMatcher matches exact tool names or "*" (no fnmatch globs).
         # Build deny-first exact allowlist followed by deny_all().
@@ -524,13 +767,18 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                 not pat.startswith("@")
                 and not any(ch in pat for ch in "*?[")
                 and pat not in denied_names
+                and pat not in subagent_allowed_names
             ):
                 policies.append(policy.deny(pat, reason=f"Denied for role '{role.value}'."))
                 denied_names.add(pat)
 
         for t in tools:
             tname = getattr(t, "__name__", str(t))
-            if role_cfg.is_tool_denied(tname) and tname not in denied_names:
+            if (
+                role_cfg.is_tool_denied(tname)
+                and tname not in denied_names
+                and tname not in subagent_allowed_names
+            ):
                 policies.append(policy.deny(tname, reason=f"Denied for role '{role.value}'."))
                 denied_names.add(tname)
 
@@ -587,6 +835,24 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                 else:
                     policies.append(policy.allow(bname))
                 allowed_names.add(bname)
+        subagent_gated_run_cmd = (
+            any(s.name == AgentRole.RESEARCHER.value for s in subagent_configs)
+            and "run_command" in subagent_allowed_names
+        )
+        for sub_allowed in sorted(subagent_allowed_names):
+            if sub_allowed not in denied_names and sub_allowed not in allowed_names:
+                if sub_allowed == "run_command" and subagent_gated_run_cmd:
+                    policies.append(
+                        policy.ask_user(
+                            sub_allowed,
+                            handler=_approve_researcher_run_command,
+                            name="researcher_approve_run_command",
+                            reason="Researcher command execution always requires user approval.",
+                        )
+                    )
+                else:
+                    policies.append(policy.allow(sub_allowed))
+                allowed_names.add(sub_allowed)
         policies.append(
             policy.deny(
                 "*",
@@ -636,6 +902,7 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
 
             @hooks.on_interaction
             async def _on_interaction(spec: Any) -> Any:
+                spec_questions = getattr(spec, "questions", None) or []
                 questions_payload = [
                     {
                         "question": getattr(q, "question", ""),
@@ -645,16 +912,107 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                         ],
                         "is_multi_select": bool(getattr(q, "is_multi_select", False)),
                     }
-                    for q in (getattr(spec, "questions", None) or [])
+                    for q in spec_questions
                 ]
                 answers = await interaction_callback(questions_payload)
-                responses = [
-                    types.QuestionResponse(freeform_response=ans)
-                    for ans in answers
-                ]
-                return types.QuestionHookResult(responses=responses, cancelled=False)
+                return build_question_hook_result(spec_questions, answers, types)
 
             agent_hooks.append(_on_interaction)
+
+        pending_calls = _pending_calls if _pending_calls is not None else {}
+        recorded_call_ids = _recorded_call_ids if _recorded_call_ids is not None else set()
+
+        @hooks.post_tool_call
+        async def _on_post_tool_call(data: Any) -> None:
+            call_id = getattr(data, "id", None)
+            if call_id and str(call_id) in recorded_call_ids:
+                return
+            if call_id:
+                recorded_call_ids.add(str(call_id))
+            if call_id and str(call_id) in pending_calls:
+                tool_name, args_summary, started_at = pending_calls.pop(str(call_id))
+                duration_ms: float | None = (time.perf_counter() - started_at) * 1000.0
+            else:
+                tool_name = str(getattr(data, "name", "unknown"))
+                args_summary = ""
+                duration_ms = None
+            err = getattr(data, "error", None)
+            wintermute_metrics.record_tool_call(
+                tool=tool_name,
+                role=role.value,
+                status="error" if err else "ok",
+                duration_ms=duration_ms,
+            )
+            if err:
+                compact_err = _compact_text(err, max_len=140)
+                cur_span = trace.get_current_span()
+                if cur_span.is_recording():
+                    cur_span.add_event(
+                        "tool.failed",
+                        {
+                            "tool.name": tool_name,
+                            "tool.args": args_summary,
+                            "tool.error": compact_err,
+                            "role": role.value,
+                        },
+                    )
+                if event_callback is not None:
+                    event_callback(
+                        "TOOL_CALL_FAILED",
+                        {
+                            "tool": tool_name,
+                            "args": args_summary,
+                            "error": compact_err,
+                            "role": role.value,
+                        },
+                    )
+
+        agent_hooks.append(_on_post_tool_call)
+
+        @hooks.on_tool_error
+        async def _on_tool_error(data: Exception) -> str | None:
+            call_id = getattr(data, "call_id", None)
+            tool_name = str(getattr(data, "tool_name", "unknown"))
+            if call_id and str(call_id) not in recorded_call_ids:
+                recorded_call_ids.add(str(call_id))
+                if str(call_id) in pending_calls:
+                    t_name, args_summary, started_at = pending_calls.pop(str(call_id))
+                    tool_name = t_name
+                    duration_ms: float | None = (time.perf_counter() - started_at) * 1000.0
+                else:
+                    args_summary = ""
+                    duration_ms = None
+                wintermute_metrics.record_tool_call(
+                    tool=tool_name,
+                    role=role.value,
+                    status="error",
+                    duration_ms=duration_ms,
+                )
+                compact_err = _compact_text(str(data), max_len=140)
+                cur_span = trace.get_current_span()
+                if cur_span.is_recording():
+                    cur_span.add_event(
+                        "tool.failed",
+                        {
+                            "tool.name": tool_name,
+                            "tool.args": args_summary,
+                            "tool.error": compact_err,
+                            "role": role.value,
+                        },
+                    )
+                if event_callback is not None:
+                    event_callback(
+                        "TOOL_CALL_FAILED",
+                        {
+                            "tool": tool_name,
+                            "args": args_summary,
+                            "error": compact_err,
+                            "role": role.value,
+                        },
+                    )
+            return None
+
+        agent_hooks.append(_on_tool_error)
 
         if self.config.telemetry.enabled:
 
@@ -699,10 +1057,33 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
             "agent_behavior": agent_behavior,
             "enable_subagents": bool(subagent_configs),
         }
+        if (
+            self.config.tool_output_max_tokens is not None
+            and self.config.tool_output_max_tokens > 0
+            and hasattr(types, "ToolOutputTruncationConfig")
+        ):
+            cap_kwargs["tool_output_truncation_config"] = types.ToolOutputTruncationConfig(
+                max_tokens=self.config.tool_output_max_tokens
+            )
         if subagent_configs:
             cap_kwargs["allowed_subagents"] = [s.name for s in subagent_configs]
         capabilities = types.CapabilitiesConfig(**cap_kwargs)
 
+        self.config.workspace.app_data_dir.mkdir(parents=True, exist_ok=True)
+        retry_cfg = types.RetryConfig(
+            api_retry=types.ModelAPIRetryConfig(
+                max_retries=self.config.retry.api_max_retries,
+                initial_sleep_duration_ms=self.config.retry.api_initial_sleep_ms,
+                exponential_multiplier=self.config.retry.api_exponential_multiplier,
+                jitter_range=self.config.retry.api_jitter_range,
+            ),
+            model_output_retry=types.ModelOutputRetryConfig(
+                max_retries=self.config.retry.model_output_max_retries,
+            ),
+        )
+        templated_instructions = _build_templated_system_instructions(
+            system_instructions, role_cfg.description, types
+        )
         common_kwargs: dict[str, Any] = {
             "tools": filtered_tools,
             "workspaces": [worktree_path],
@@ -711,9 +1092,15 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
             "hooks": agent_hooks,
             "budget_config": budget_cfg,
             "capabilities": capabilities,
+            "app_data_dir": str(self.config.workspace.app_data_dir.resolve()),
+            "retry_config": retry_cfg,
         }
-        if system_instructions is not None:
-            common_kwargs["system_instructions"] = system_instructions
+        if templated_instructions is not None:
+            common_kwargs["system_instructions"] = templated_instructions
+        if env_overrides:
+            common_kwargs["env"] = dict(env_overrides)
+        if response_schema is not None:
+            common_kwargs["response_schema"] = response_schema
         if (
             role_cfg.compaction_token_threshold
             and role_cfg.compaction_token_threshold > 0
@@ -733,6 +1120,8 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                 types.SessionContinuationMode.CREATE_OR_RESUME
             )
             common_kwargs["save_dir"] = str(self.config.workspace.sessions_dir)
+        elif _ephemeral_save_dir:
+            common_kwargs["save_dir"] = _ephemeral_save_dir
 
         if model_profile.provider == "litert":
             model_path = os.path.expanduser(model_profile.model_path or "")
@@ -749,48 +1138,29 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
             )
             return cfg.lightweight() if model_profile.lightweight else cfg
 
+        is_vertex = bool(model_profile.provider == "vertex" or model_profile.vertex)
+        key_env = model_profile.api_key_env or (None if is_vertex else "GEMINI_API_KEY")
+        resolved_api_key = os.environ.get(key_env) if key_env else None
+        model_target = _build_model_target(
+            model_profile,
+            effective_thinking_level=effective_thinking_level,
+            is_vertex=is_vertex,
+            api_key=resolved_api_key,
+            types_mod=types,
+        )
         local_kwargs: dict[str, Any] = {
-            "model": model_profile.model,
+            "model": model_target,
             **common_kwargs,
         }
-        if model_profile.provider == "vertex" or model_profile.vertex:
+        if is_vertex:
             local_kwargs["vertex"] = True
             if model_profile.project:
                 local_kwargs["project"] = model_profile.project
             if model_profile.location:
                 local_kwargs["location"] = model_profile.location
-        key_env = model_profile.api_key_env or (
-            None if local_kwargs.get("vertex") else "GEMINI_API_KEY"
-        )
-        if key_env and os.environ.get(key_env):
-            local_kwargs["api_key"] = os.environ[key_env]
-        cfg = LocalAgentConfig(**local_kwargs)
-        if (
-            effective_thinking_level
-            and hasattr(types, "ThinkingLevel")
-            and hasattr(types, "GeminiModelOptions")
-        ):
-            try:
-                thinking_enum = types.ThinkingLevel(
-                    effective_thinking_level.strip().lower()
-                )
-            except ValueError:
-                thinking_enum = None
-            if thinking_enum is not None:
-                for target in getattr(cfg, "models", None) or ():
-                    if (
-                        hasattr(types, "ModelType")
-                        and types.ModelType.TEXT in getattr(target, "types", ())
-                        and getattr(target, "endpoint", None) is not None
-                        and hasattr(target.endpoint, "options")
-                    ):
-                        if target.endpoint.options is None:
-                            target.endpoint.options = types.GeminiModelOptions(
-                                thinking_level=thinking_enum
-                            )
-                        else:
-                            target.endpoint.options.thinking_level = thinking_enum
-        return cfg
+        if resolved_api_key:
+            local_kwargs["api_key"] = resolved_api_key
+        return LocalAgentConfig(**local_kwargs)
 
     async def run_stage_turn(
         self,
@@ -810,6 +1180,11 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
         pre_write_callback: PreWriteCallback | None = None,
         interaction_callback: InteractionCallback | None = None,
         event_callback: EventCallback | None = None,
+        subagent_tools: dict[str, Sequence[Callable[..., Any]]] | None = None,
+        extra_skills: Sequence[str] | None = None,
+        exclude_skills: Sequence[str] | None = None,
+        env_overrides: dict[str, str] | None = None,
+        response_schema: type[Any] | dict[str, Any] | None = None,
     ) -> StageTurnResult:
         if task.id in self._cancelled_tasks:
             return StageTurnResult(
@@ -834,6 +1209,13 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
             cur_async_task = asyncio.current_task()
             if cur_async_task is not None:
                 self._active_turns.setdefault(task.id, set()).add(cur_async_task)
+            pending_calls: dict[str, tuple[str, str, float]] = {}
+            recorded_call_ids: set[str] = set()
+            ephemeral_dir: str | None = None
+            if not conversation_id and self.turn_runner is None:
+                ephemeral_parent = self.config.workspace.sessions_dir / "ephemeral"
+                ephemeral_parent.mkdir(parents=True, exist_ok=True)
+                ephemeral_dir = tempfile.mkdtemp(prefix="stage_", dir=str(ephemeral_parent))
             try:
                 sdk_cfg = self.build_sdk_agent_config(
                     role=role,
@@ -848,6 +1230,14 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                     pre_write_callback=pre_write_callback,
                     interaction_callback=interaction_callback,
                     event_callback=event_callback,
+                    subagent_tools=subagent_tools,
+                    extra_skills=extra_skills,
+                    exclude_skills=exclude_skills,
+                    env_overrides=env_overrides,
+                    response_schema=response_schema,
+                    _pending_calls=pending_calls,
+                    _recorded_call_ids=recorded_call_ids,
+                    _ephemeral_save_dir=ephemeral_dir,
                 )
 
                 if self.turn_runner is not None:
@@ -866,6 +1256,11 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                             "thinking_level_override": thinking_level_override,
                             "conversation_id": conversation_id,
                             "interaction_callback": interaction_callback,
+                            "subagent_tools": subagent_tools,
+                            "extra_skills": extra_skills,
+                            "exclude_skills": exclude_skills,
+                            "env_overrides": env_overrides,
+                            "response_schema": response_schema,
                             "sdk_config": sdk_cfg,
                         }
                     )
@@ -886,23 +1281,61 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                     )
                     return result
 
-                for target in getattr(sdk_cfg, "models", None) or ():
-                    endpoint = getattr(target, "endpoint", None)
-                    if endpoint is not None and hasattr(endpoint, "validate_endpoint"):
-                        endpoint.validate_endpoint()
-
                 from google.antigravity import Agent  # type: ignore[import-not-found]
 
                 async with Agent(config=sdk_cfg) as agent:
+                    sb_status = getattr(agent, "sandbox_status", None)
+                    if sb_status is not None:
+                        sb_avail = bool(getattr(sb_status, "available", True))
+                        span.set_attribute("wintermute.sandbox.available", sb_avail)
+                        if not sb_avail:
+                            sb_reason = (
+                                getattr(sb_status, "unavailable_reason", None)
+                                or "unknown"
+                            )
+                            span.set_attribute(
+                                "wintermute.sandbox.unavailable_reason", sb_reason
+                            )
+                            _logger.warning(
+                                "OS command sandbox unavailable for role=%s: %s",
+                                role.value,
+                                sb_reason,
+                            )
+                            if event_callback is not None:
+                                event_callback(
+                                    "SANDBOX_UNAVAILABLE",
+                                    {
+                                        "role": role.value,
+                                        "reason": sb_reason,
+                                    },
+                                )
+
                     response = await agent.chat(prompt)
-                    text = await stream_chat_response(
-                        response,
-                        event_callback=event_callback,
-                        role=role.value,
-                        worktree_path=worktree_path,
-                        model_id=model_profile.model,
-                    )
-                    usage_meta = getattr(agent.conversation, "total_usage", None)
+                    self._active_responses.setdefault(task.id, set()).add(response)
+                    try:
+                        text = await stream_chat_response(
+                            response,
+                            event_callback=event_callback,
+                            role=role.value,
+                            worktree_path=worktree_path,
+                            model_id=model_profile.model,
+                            pending_calls=pending_calls,
+                            recorded_call_ids=recorded_call_ids,
+                        )
+                    finally:
+                        active_resps = self._active_responses.get(task.id)
+                        if active_resps is not None:
+                            active_resps.discard(response)
+                            if not active_resps:
+                                self._active_responses.pop(task.id, None)
+
+                    structured_data = None
+                    if response_schema is not None and hasattr(response, "structured_output"):
+                        structured_data = await response.structured_output()
+
+                    usage_meta = getattr(response, "usage_metadata", None)
+                    if usage_meta is None:
+                        usage_meta = getattr(agent.conversation, "total_usage", None)
                     usage = TokenUsage(
                         prompt_tokens=int(getattr(usage_meta, "prompt_token_count", 0) or 0),
                         cached_tokens=int(
@@ -916,7 +1349,12 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                         ),
                         total_tokens=int(getattr(usage_meta, "total_token_count", 0) or 0),
                     )
-                    stop_reason = str(getattr(response, "stop_reason", "UNSPECIFIED"))
+                    raw_stop = getattr(response, "stop_reason", "UNSPECIFIED")
+                    stop_reason = (
+                        raw_stop.value
+                        if hasattr(raw_stop, "value")
+                        else str(raw_stop)
+                    )
                     resolved_conv_id = (
                         getattr(agent, "conversation_id", None)
                         or conversation_id
@@ -966,11 +1404,14 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                         model_alias=model_profile.alias,
                         model_id=model_profile.model,
                         conversation_id=resolved_conv_id,
+                        structured_output=structured_data,
                     )
             except Exception as exc:
                 record_span_exception(span, exc)
                 raise
             finally:
+                if ephemeral_dir:
+                    shutil.rmtree(ephemeral_dir, ignore_errors=True)
                 if cur_async_task is not None:
                     turns = self._active_turns.get(task.id)
                     if turns is not None:
@@ -980,6 +1421,9 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
 
     async def cancel_task(self, task_id: str) -> None:
         self._cancelled_tasks.add(task_id)
+        for resp in list(self._active_responses.get(task_id, ())):
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(resp.cancel(), timeout=2.0)
         for t in list(self._active_turns.get(task_id, ())):
             if not t.done():
                 t.cancel()

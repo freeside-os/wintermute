@@ -531,6 +531,8 @@ class SessionScheduler:
         if pending is not None and not pending.future.done():
             pending.future.cancel()
 
+        await self.harness.cancel_task(task.id)
+
         running = self._running_tasks.get(task.id)
         if running is not None and not running.done():
             running.cancel()

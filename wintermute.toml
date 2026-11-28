@@ -1,7 +1,9 @@
 [workspace]
 worktrees_dir = ".wintermute/worktrees"
 sessions_dir = ".wintermute/sessions"
+app_data_dir = ".wintermute/appdata"
 db_path = ".wintermute/wintermute.db"
+tool_output_max_tokens = 16000
 agents_dirs = ["wintermute/agents", ".wintermute/agents"]
 skills_dirs = ["wintermute/skills", ".wintermute/skills"]
 sub_repos = [
@@ -64,6 +66,13 @@ timeout_seconds = 15.0
 max_response_bytes = 262144
 allowed_domains = []
 denied_domains = []
+
+[retry]
+api_max_retries = 6
+api_initial_sleep_ms = 1000
+api_exponential_multiplier = 2.0
+api_jitter_range = 0.2
+model_output_max_retries = 4
 
 [pipeline]
 enable_fast_path = false

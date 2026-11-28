@@ -1372,7 +1372,8 @@ class SQLiteStorageAdapter(StoragePort):
             f"{consolidated.domain} {consolidated.target} {consolidated.issue}\n{consolidated.resolution}",
             dimensions=self.embedding_dimensions,
         )
-        async with self._connect() as conn:
+
+        async def _op(conn: aiosqlite.Connection) -> None:
             cursor = await conn.execute(
                 "SELECT id FROM knowledge_entries WHERE domain = ? AND target = ?",
                 (domain, target),
@@ -1424,7 +1425,8 @@ class SQLiteStorageAdapter(StoragePort):
                     "INSERT INTO knowledge_vec (entry_id, embedding) VALUES (?, ?)",
                     (consolidated.id, _pack_f32(embedding)),
                 )
-            await conn.commit()
+
+        await self._run_write(_op)
 
     async def search_knowledge(
         self,
@@ -1433,6 +1435,7 @@ class SQLiteStorageAdapter(StoragePort):
         query_embedding: Sequence[float] | None = None,
         domain: str | None = None,
         target: str | None = None,
+        target_boost: str | None = None,
         limit: int = 5,
     ) -> list[KnowledgeEntry]:
         q_emb = list(
@@ -1535,7 +1538,11 @@ class SQLiteStorageAdapter(StoragePort):
                 haystack = f"{entry.target} {entry.issue} {entry.resolution}".lower()
                 if lowered_q and lowered_q in haystack:
                     score += 0.05
-                if target and entry.target.lower() == target.lower():
+                effective_boost_target = target or target_boost
+                if (
+                    effective_boost_target
+                    and entry.target.lower() == effective_boost_target.lower()
+                ):
                     score += 0.02
                 if score > 0.0:
                     fused.append((score, eid))

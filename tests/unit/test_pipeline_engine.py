@@ -405,3 +405,132 @@ async def test_stage_agent_escalate_to_tech_lead_tool_bypasses_stop_gate(tmp_pat
     assert "Which mirror should zlib 1.3.1 use?" in result.escalation_reason
     assert wu.status == "ESCALATED"
 
+
+@pytest.mark.asyncio
+async def test_happy_path_commit_skips_junk_memory_and_preserves_coder_summary(tmp_path: Path):
+    async def turn_runner(ctx: dict) -> StageTurnResult:
+        if ctx["role"] == AgentRole.REVIEWER:
+            return StageTurnResult(
+                response_text="LGTM",
+                usage=TokenUsage(prompt_tokens=20, candidate_tokens=5, total_tokens=25),
+                files_modified=False,
+            )
+        wt_pkg = Path(ctx["worktree_path"]) / "packages" / "elfutils" / "package.manifest"
+        wt_pkg.parent.mkdir(parents=True, exist_ok=True)
+        wt_pkg.write_text("[package]\nname='elfutils'\n", encoding="utf-8")
+        return StageTurnResult(
+            response_text="Updated elfutils to 0.193.",
+            usage=TokenUsage(prompt_tokens=50, candidate_tokens=15, total_tokens=65),
+            files_modified=True,
+        )
+
+    async def cmd_runner(_cmd: list[str], _cwd: Path, _env: dict) -> tuple[int, str, str]:
+        return 0, "ok", ""
+
+    _, storage, _, knowledge, engine = await _setup_engine(tmp_path, turn_runner, cmd_runner)
+    task = Task(id="t_clean", title="Upgrade elfutils", prompt="Bump elfutils", status=TaskStatus.RUNNING)
+    await storage.upsert_task(task)
+    wu = WorkUnit(
+        id="wu_clean_pkg",
+        task_id=task.id,
+        title="packages: elfutils",
+        domain="packages",
+        target="elfutils",
+        pipeline_template="package_lifecycle",
+        complexity="simple",
+    )
+
+    result = await engine.execute_work_unit(task, wu)
+    assert result.completed is True
+    assert wu.summary == "Updated elfutils to 0.193."
+    assert await knowledge.search("elfutils", domain="packages") == []
+
+
+@pytest.mark.asyncio
+async def test_failed_gate_recovery_captures_real_error_and_fix_summary(tmp_path: Path):
+    build_calls = 0
+
+    async def turn_runner(ctx: dict) -> StageTurnResult:
+        if ctx["role"] == AgentRole.REVIEWER:
+            return StageTurnResult(
+                response_text="LGTM",
+                usage=TokenUsage(prompt_tokens=20, candidate_tokens=5, total_tokens=25),
+                files_modified=False,
+            )
+        wt_pkg = Path(ctx["worktree_path"]) / "packages" / "elfutils" / "package.manifest"
+        wt_pkg.parent.mkdir(parents=True, exist_ok=True)
+        wt_pkg.write_text("[package]\nname='elfutils'\n", encoding="utf-8")
+        if ctx["role"] == AgentRole.TROUBLESHOOTER:
+            return StageTurnResult(
+                response_text="Added argp-standalone to build.dependencies for musl.",
+                usage=TokenUsage(prompt_tokens=40, candidate_tokens=15, total_tokens=55),
+                files_modified=True,
+            )
+        return StageTurnResult(
+            response_text="Bumped elfutils.",
+            usage=TokenUsage(prompt_tokens=30, candidate_tokens=10, total_tokens=40),
+            files_modified=True,
+        )
+
+    async def cmd_runner(cmd: list[str], _cwd: Path, _env: dict) -> tuple[int, str, str]:
+        nonlocal build_calls
+        if cmd[1] == "pkg::build":
+            build_calls += 1
+            if build_calls == 1:
+                return 1, "", "error: missing argp.h on musl"
+        return 0, "ok", ""
+
+    _, storage, _, knowledge, engine = await _setup_engine(tmp_path, turn_runner, cmd_runner)
+    task = Task(id="t_rec", title="Fix elfutils", prompt="Fix elfutils", status=TaskStatus.RUNNING)
+    await storage.upsert_task(task)
+    wu = WorkUnit(
+        id="wu_rec_pkg",
+        task_id=task.id,
+        title="packages: elfutils",
+        domain="packages",
+        target="elfutils",
+        pipeline_template="package_lifecycle",
+        complexity="simple",
+    )
+
+    result = await engine.execute_work_unit(task, wu)
+    assert result.completed is True
+    notes = await knowledge.search("argp.h", domain="packages")
+    assert len(notes) == 1
+    assert "missing argp.h on musl" in notes[0].issue
+    assert "argp-standalone" in notes[0].resolution
+    assert notes[0].resolution != "LGTM"
+
+
+@pytest.mark.asyncio
+async def test_coordinator_and_tech_lead_receive_search_memory_tool(tmp_path: Path):
+    from app.bootstrap.container import build_container
+
+    default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
+    cfg = load_config(workspace_root=tmp_path, default_toml_path=default_toml)
+    seen_tools: dict[AgentRole, set[str]] = {}
+
+    async def _turn_runner(ctx: dict) -> StageTurnResult:
+        role = ctx["role"]
+        seen_tools[role] = {getattr(t, "__name__", str(t)) for t in ctx["tools"]}
+        if role == AgentRole.COORDINATOR:
+            esc = next(t for t in ctx["tools"] if getattr(t, "__name__", "") == "escalate_to_tech_lead")
+            await esc(brief="Needs tech lead", domain="packages", target="elfutils")
+        return StageTurnResult(
+            response_text="Done",
+            usage=TokenUsage(prompt_tokens=10, candidate_tokens=5, total_tokens=15),
+        )
+
+    container = build_container(
+        config=cfg,
+        turn_runner=_turn_runner,
+        dump_provider=lambda _w: {"recipes": {}},
+        feed_fetcher=lambda _u: {},
+    )
+    await container.initialize(sync_pricing=False)
+    await container.single_agent_service.execute_prompt("Check elfutils", use_worktree=False)
+
+    assert "search_memory" in seen_tools[AgentRole.COORDINATOR]
+    assert "search_memory" in seen_tools[AgentRole.TECH_LEAD]
+
+

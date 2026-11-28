@@ -95,6 +95,7 @@ class ModelProfile:
     location: str | None = None
     model_path: str | None = None
     lightweight: bool = False
+    service_tier: str | None = None
 
     @property
     def is_local(self) -> bool:
@@ -224,6 +225,16 @@ class WorkspaceConfig:
     skills_dirs: tuple[Path, ...]
     sub_repos: tuple[str, ...]
     agents_dirs: tuple[Path, ...] = ()
+    app_data_dir: Path = Path(".wintermute/appdata")
+
+
+@dataclass(frozen=True, slots=True)
+class RetrySettings:
+    api_max_retries: int = 6
+    api_initial_sleep_ms: int = 1000
+    api_exponential_multiplier: float = 2.0
+    api_jitter_range: float = 0.2
+    model_output_max_retries: int = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -310,6 +321,8 @@ class WintermuteConfig:
     server: ServerConfig
     telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
     network: NetworkConfig = field(default_factory=NetworkConfig)
+    retry: RetrySettings = field(default_factory=RetrySettings)
+    tool_output_max_tokens: int | None = 16_000
     skills: dict[str, SkillDefinition] = field(default_factory=dict)
     raw_data: dict[str, Any] = field(default_factory=dict)
     default_toml_path: Path = Path("wintermute/wintermute.toml")
@@ -389,6 +402,8 @@ class WintermuteConfig:
         self.server = reloaded.server
         self.telemetry = reloaded.telemetry
         self.network = reloaded.network
+        self.retry = reloaded.retry
+        self.tool_output_max_tokens = reloaded.tool_output_max_tokens
         self.skills = reloaded.skills
         self.raw_data = reloaded.raw_data
         return self
@@ -606,6 +621,11 @@ def load_config(
         default_path.parent / "skills",
     )
 
+    raw_tool_max_tokens = ws_raw.get("tool_output_max_tokens", 16_000)
+    tool_output_max_tokens = (
+        int(raw_tool_max_tokens) if raw_tool_max_tokens is not None else None
+    )
+
     workspace = WorkspaceConfig(
         workspace_root=root,
         worktrees_dir=_resolve_rel(root, ws_raw.get("worktrees_dir", ".wintermute/worktrees")),
@@ -614,6 +634,7 @@ def load_config(
         agents_dirs=resolved_agents_dirs,
         skills_dirs=resolved_skills_dirs,
         sub_repos=tuple(ws_raw.get("sub_repos", ["bootstrap", "packages", "straylight", "docs", "wintermute", "installer", "fstools"])),
+        app_data_dir=_resolve_rel(root, ws_raw.get("app_data_dir", ".wintermute/appdata")),
     )
 
     pipe_raw = data.get("pipeline", {})
@@ -665,6 +686,11 @@ def load_config(
             location=m_dict.get("location"),
             model_path=m_dict.get("model_path"),
             lightweight=bool(m_dict.get("lightweight", False)),
+            service_tier=(
+                str(m_dict["service_tier"]).strip().lower()
+                if m_dict.get("service_tier") is not None
+                else None
+            ),
         )
 
     agents: dict[str, AgentRoleConfig] = {}
@@ -783,6 +809,15 @@ def load_config(
         denied_domains=tuple(str(x).strip() for x in net_raw.get("denied_domains", ()) if str(x).strip()),
     )
 
+    retry_raw = data.get("retry", {})
+    retry = RetrySettings(
+        api_max_retries=int(retry_raw.get("api_max_retries", 6)),
+        api_initial_sleep_ms=int(retry_raw.get("api_initial_sleep_ms", 1000)),
+        api_exponential_multiplier=float(retry_raw.get("api_exponential_multiplier", 2.0)),
+        api_jitter_range=float(retry_raw.get("api_jitter_range", 0.2)),
+        model_output_max_retries=int(retry_raw.get("model_output_max_retries", 4)),
+    )
+
     skills = _load_skills(workspace.skills_dirs)
 
     return WintermuteConfig(
@@ -796,6 +831,8 @@ def load_config(
         server=server,
         telemetry=telemetry,
         network=network,
+        retry=retry,
+        tool_output_max_tokens=tool_output_max_tokens,
         skills=skills,
         raw_data=data,
         default_toml_path=default_path,

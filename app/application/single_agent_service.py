@@ -1489,6 +1489,7 @@ class SingleAgentService:
         thinking_level_override: str | None = None,
         conversation_id: str | None = None,
         persist_conversation_id: bool = False,
+        is_follow_up: bool = False,
         use_worktree: bool | None = None,
         interaction_callback: InteractionCallback | None = None,
         event_callback: EventCallback | None = None,
@@ -1509,16 +1510,76 @@ class SingleAgentService:
                 "STAGE_STARTED",
                 {"stage": stage_name, "kind": "agent", "role": role.value},
             )
-        tools = self._just_tools.get_tools_for(
-            role,
-            domain=domain,
-            task_id=task.id,
-            dispatch_callback=dispatch_callback,
-            escalate_callback=escalate_callback,
-            resolve_callback=resolve_callback,
-            status_callback=status_callback,
-            event_callback=event_callback,
+        tools = list(
+            self._just_tools.get_tools_for(
+                role,
+                domain=domain,
+                task_id=task.id,
+                dispatch_callback=dispatch_callback,
+                escalate_callback=escalate_callback,
+                resolve_callback=resolve_callback,
+                status_callback=status_callback,
+                event_callback=event_callback,
+            )
         )
+        knowledge_svc = getattr(self._pipeline_engine, "knowledge", None)
+        if knowledge_svc is not None:
+            mem_tools = knowledge_svc.build_memory_tools(
+                default_domain=domain,
+                default_target=task.target or task.title,
+                read_only=True,
+            )
+            tools.extend(
+                mt
+                for mt in mem_tools
+                if role_cfg.is_tool_allowed(getattr(mt, "__name__", str(mt)))
+            )
+            tools.sort(key=lambda fn: getattr(fn, "__name__", str(fn)))
+        subagent_tools: dict[str, Sequence[Any]] | None = None
+        if role_cfg.allowed_subagents:
+            subagent_tools = {}
+            knowledge_svc = getattr(self._pipeline_engine, "knowledge", None)
+            for sub_name in role_cfg.allowed_subagents:
+                if sub_name not in self._config.agents:
+                    continue
+                try:
+                    sub_role_enum = AgentRole(sub_name)
+                except ValueError:
+                    continue
+                sub_list = list(
+                    self._just_tools.get_tools_for(
+                        sub_role_enum,
+                        domain=domain,
+                        task_id=task.id,
+                        event_callback=event_callback,
+                    )
+                )
+                if knowledge_svc is not None:
+                    sub_cfg = self._config.agents[sub_name]
+                    mem_tools = knowledge_svc.build_memory_tools(
+                        default_domain=domain,
+                        default_target=task.target or task.title,
+                        read_only=sub_cfg.read_only,
+                    )
+                    sub_list.extend(
+                        mt
+                        for mt in mem_tools
+                        if sub_cfg.is_tool_allowed(getattr(mt, "__name__", str(mt)))
+                    )
+                subagent_tools[sub_name] = sub_list
+        is_resuming = bool(
+            conversation_id and (is_follow_up or self.has_sdk_session(conversation_id))
+        )
+        effective_budget_scope = (
+            BudgetScope.FORWARD_LOOKING if is_resuming else BudgetScope.LIFETIME
+        )
+        wt_env = {
+            "STRAYLIGHT_PACKAGES_ROOT": str(Path(wt_info.root_path) / "packages"),
+            "STRAYLIGHT_BUILDER_ROOT": wt_info.build_root,
+            "STRAYLIGHT_BUILDER_OUTPUT_ROOT": str(
+                Path(wt_info.build_root) / "packages"
+            ),
+        }
         run_id = new_id("run")
         run_started_at = utcnow_iso()
         tracer = get_tracer()
@@ -1539,11 +1600,14 @@ class SingleAgentService:
                 tools=tools,
                 worktree_path=wt_info.root_path,
                 read_only=role_cfg.read_only,
+                budget_scope=effective_budget_scope,
                 model_override=model_override,
                 thinking_level_override=thinking_level_override,
                 conversation_id=conversation_id,
                 interaction_callback=interaction_callback,
                 event_callback=event_callback,
+                subagent_tools=subagent_tools,
+                env_overrides=wt_env,
             )
             wintermute_metrics.record_stage(
                 stage=stage_name,
@@ -1598,6 +1662,22 @@ class SingleAgentService:
                 completed_at=utcnow_iso(),
             )
         )
+        normalized_stop = (turn.stop_reason or "UNSPECIFIED").removeprefix("StopReason.")
+        if normalized_stop in {
+            "MAX_MODEL_CALLS_EXCEEDED",
+            "MAX_TOOL_CALLS_EXCEEDED",
+            "MAX_INPUT_TOKENS_EXCEEDED",
+            "MAX_OUTPUT_TOKENS_EXCEEDED",
+            "MAX_TOTAL_TOKENS_EXCEEDED",
+            "QUOTA_EXHAUSTED",
+        }:
+            if event_callback is not None:
+                event_callback(
+                    "STAGE_HALTED",
+                    {"stage": stage_name, "role": role.value, "stop_reason": normalized_stop},
+                )
+            notice = f"[Note: {role.value} turn halted early due to {normalized_stop}.]"
+            return f"{turn.response_text}\n\n{notice}".strip()
         return turn.response_text
 
     async def _run_coordinator_turn(
@@ -1667,6 +1747,7 @@ class SingleAgentService:
             model_override=model_override,
             conversation_id=task.conversation_id,
             persist_conversation_id=True,
+            is_follow_up=is_follow_up,
             use_worktree=use_worktree,
             interaction_callback=interaction_callback,
             event_callback=event_callback,
@@ -1736,6 +1817,7 @@ class SingleAgentService:
             model_override=model_override,
             conversation_id=conversation_id,
             persist_conversation_id=bool(conversation_id),
+            is_follow_up=is_follow_up,
             use_worktree=use_worktree,
             interaction_callback=interaction_callback,
             event_callback=event_callback,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import time
 from collections.abc import Awaitable, Callable
@@ -17,6 +18,9 @@ from app.bootstrap.telemetry import (
 )
 from app.domain.cost import compute_deterministic_embedding
 from app.domain.models import KnowledgeEntry, new_id
+
+_logger = logging.getLogger(__name__)
+_TRIVIAL_NOTE_VALUES = frozenset({"lgtm", "lgtm.", "ok", "done", "no changes needed", ""})
 
 EmbeddingFn = Callable[[str, int], Awaitable[list[float]]]
 
@@ -42,8 +46,12 @@ async def _compute_embedding_with_source(
             embeddings = getattr(resp, "embeddings", None) or []
             if embeddings and getattr(embeddings[0], "values", None):
                 return list(embeddings[0].values), "gemini"
-        except Exception:
-            pass
+        except Exception as exc:
+            _logger.warning(
+                "Gemini embedding (%s) failed; falling back to deterministic embedding: %s",
+                model,
+                exc,
+            )
     return compute_deterministic_embedding(text, dimensions=dimensions), "deterministic"
 
 
@@ -86,6 +94,7 @@ class KnowledgeService:
         *,
         domain: str | None = None,
         target: str | None = None,
+        target_boost: str | None = None,
         limit: int | None = None,
         _operation: str = "search",
     ) -> list[KnowledgeEntry]:
@@ -98,6 +107,8 @@ class KnowledgeService:
             span.set_attribute("kb.domain", domain or "all")
             if target:
                 span.set_attribute("kb.target", target)
+            elif target_boost:
+                span.set_attribute("kb.target_boost", target_boost)
             span.set_attribute("kb.limit", effective_limit)
             t0 = time.perf_counter()
             try:
@@ -108,6 +119,7 @@ class KnowledgeService:
                     query_embedding=query_emb,
                     domain=domain,
                     target=target,
+                    target_boost=target_boost,
                     limit=effective_limit,
                 )
                 duration_ms = (time.perf_counter() - t0) * 1000.0
@@ -146,7 +158,8 @@ class KnowledgeService:
         entries = await self.search(
             query,
             domain=domain,
-            target=target,
+            target=None,
+            target_boost=target,
             limit=eff_limit,
             _operation="prime",
         )
@@ -175,6 +188,11 @@ class KnowledgeService:
         outcome: str = "success",
         capture_type: str = "explicit",
     ) -> KnowledgeEntry:
+        if capture_type == "automatic" and (
+            issue.strip().lower() in _TRIVIAL_NOTE_VALUES
+            or resolution.strip().lower() in _TRIVIAL_NOTE_VALUES
+        ):
+            raise ValueError("Refusing to record trivial automatic knowledge note.")
         tracer = get_tracer()
         with tracer.start_as_current_span("wintermute.kb.record") as span:
             span.set_attribute("kb.operation", "record")
@@ -239,6 +257,7 @@ class KnowledgeService:
 
                 seen_issues: list[str] = []
                 seen_resolutions: list[str] = []
+                # entries is ordered newest-first (created_at DESC); keep most recent distinct parts
                 for entry in entries:
                     for part in entry.issue.split(" | "):
                         cleaned = part.strip()
@@ -249,8 +268,19 @@ class KnowledgeService:
                         if cleaned and cleaned not in seen_resolutions:
                             seen_resolutions.append(cleaned)
 
-                merged_issue = " | ".join(seen_issues)
-                merged_resolution = " | ".join(seen_resolutions)
+                def _join_capped(parts: list[str], *, max_parts: int = 5, max_chars: int = 1200) -> str:
+                    picked: list[str] = []
+                    total = 0
+                    for p in parts[:max_parts]:
+                        sep_len = 3 if picked else 0
+                        if total + sep_len + len(p) > max_chars and picked:
+                            break
+                        picked.append(p)
+                        total += sep_len + len(p)
+                    return " | ".join(picked)[:max_chars]
+
+                merged_issue = _join_capped(seen_issues)
+                merged_resolution = _join_capped(seen_resolutions)
                 embedding, emb_source = await self._embed_with_source(
                     f"{domain} {target} {merged_issue}\n{merged_resolution}"
                 )

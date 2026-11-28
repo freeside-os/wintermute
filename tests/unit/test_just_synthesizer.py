@@ -228,7 +228,11 @@ Only verify manifests cleanly.
     assert "run_command" not in tool_names
     assert "search_memory" in tool_names
     assert "just_pkg_verify" in tool_names
-    assert sys_inst == "Only verify manifests cleanly."
+    if isinstance(sdk_cfg, dict):
+        assert sys_inst == "Only verify manifests cleanly."
+    else:
+        assert sys_inst.identity == "Restricted package-verify junior coder"
+        assert sys_inst.sections[0].content == "Only verify manifests cleanly."
 
 
 @pytest.mark.asyncio
@@ -375,7 +379,7 @@ async def test_sdk_policy_evaluation_and_hooks(tmp_path: Path):
     )
     res_inter = await inter_hook.run(ctx, spec)
     assert res_inter.cancelled is False
-    assert res_inter.responses[0].freeform_response == "Option A"
+    assert res_inter.responses[0].selected_option_ids == ["a"]
     assert len(asked_questions) == 1
 
 
