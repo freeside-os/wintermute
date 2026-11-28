@@ -18,9 +18,12 @@
 <body class="{% block body_class %}{% endblock %}">
   {% set nav = [
     ("/sessions", "Sessions", "sessions", current_path == "/" or current_path.startswith("/sessions")),
-    ("/admin/operations", "Operations", "ops", current_path.startswith("/admin/operations")),
-    ("/admin/budget", "Budget", "budget", current_path.startswith("/admin/budget")),
     ("/admin/memory", "Memory", "memory", current_path.startswith("/admin/memory")),
+    ("/admin/operations", "Operations", "ops", current_path.startswith("/admin/operations")),
+  ] %}
+  {% set secondary_nav = [
+    ("/admin/budget", "Budget", "budget", current_path.startswith("/admin/budget")),
+    ("/admin/platform", "Platform", "platform", current_path.startswith("/admin/platform")),
   ] %}
   {% block shell %}
   <aside class="wm-sidebar" aria-label="Mission Control">
@@ -40,7 +43,9 @@
         {% endfor %}
       </ul>
       <ul class="wm-side-nav wm-side-nav-secondary">
-        <li><a href="/admin/platform" {% if current_path.startswith("/admin/platform") %}aria-current="page"{% endif %}>{{ ui.icon("platform") }}<span>Platform</span></a></li>
+        {% for href, label, icon_name, active in secondary_nav %}
+        <li><a href="{{ href }}" {% if active %}aria-current="page"{% endif %}>{{ ui.icon(icon_name) }}<span>{{ label }}</span></a></li>
+        {% endfor %}
       </ul>
     </nav>
 
