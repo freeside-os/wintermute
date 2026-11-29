@@ -90,6 +90,10 @@
     prevScrollTop: 0,
   };
 
+  const reportScrollState = {
+    prevScrollTop: 0,
+  };
+
   function getChatScroller() {
     return document.querySelector(".wm-chat-scroll[data-autoscroll]");
   }
@@ -121,6 +125,8 @@
         workspaceJobScrollState.wasPinned = true;
         workspaceJobScrollState.prevScrollTop = 0;
       }
+    } else if (target.id === "completion-report-body") {
+      reportScrollState.prevScrollTop = target.scrollTop;
     }
   });
 
@@ -157,6 +163,8 @@
           }
         }
       } else if (target.id === "completion-report-body") {
+        const body = document.getElementById("completion-report-body");
+        if (body) body.scrollTop = reportScrollState.prevScrollTop;
         maybeAutoOpenReport();
       } else if (target.id === "workspace-job-detail") {
         const pre = document.getElementById("workspace-job-output");
