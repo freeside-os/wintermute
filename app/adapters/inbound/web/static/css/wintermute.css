@@ -1446,7 +1446,8 @@ dialog>article form>footer {
 }
 
 dialog.wm-report-dialog:modal {
-  max-inline-size: min(920px, 94vw);
+  inline-size: min(1160px, 95vw);
+  max-inline-size: min(1160px, 95vw);
   max-block-size: 86vh;
   overflow: hidden;
 }
@@ -1513,14 +1514,24 @@ dialog.wm-report-dialog > article {
   overflow-x: auto;
 }
 
+.wm-report-table {
+  inline-size: 100%;
+}
+
 .wm-report-table td,
 .wm-report-table th {
   white-space: nowrap;
 }
 
+.wm-report-table td:first-child {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .wm-report-table td:last-child {
   white-space: normal;
-  min-inline-size: 16rem;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 dialog.wm-palette:modal {
