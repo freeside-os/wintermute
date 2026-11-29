@@ -84,6 +84,12 @@
     prevMsgCount: 0,
   };
 
+  const workspaceJobScrollState = {
+    jobId: null,
+    wasPinned: true,
+    prevScrollTop: 0,
+  };
+
   function getChatScroller() {
     return document.querySelector(".wm-chat-scroll[data-autoscroll]");
   }
@@ -104,6 +110,17 @@
       }
       const log = document.getElementById("chat-log");
       chatScrollState.prevMsgCount = log ? parseInt(log.dataset.msgCount || "0", 10) : 0;
+    } else if (target.id === "workspace-job-detail") {
+      const pre = document.getElementById("workspace-job-output");
+      if (pre) {
+        workspaceJobScrollState.jobId = pre.dataset.jobId || null;
+        workspaceJobScrollState.wasPinned = isPinnedToBottom(pre);
+        workspaceJobScrollState.prevScrollTop = pre.scrollTop;
+      } else {
+        workspaceJobScrollState.jobId = null;
+        workspaceJobScrollState.wasPinned = true;
+        workspaceJobScrollState.prevScrollTop = 0;
+      }
     }
   });
 
@@ -141,6 +158,16 @@
         }
       } else if (target.id === "completion-report-body") {
         maybeAutoOpenReport();
+      } else if (target.id === "workspace-job-detail") {
+        const pre = document.getElementById("workspace-job-output");
+        if (pre) {
+          const sameJob = (pre.dataset.jobId || null) === workspaceJobScrollState.jobId;
+          if (!sameJob || workspaceJobScrollState.wasPinned) {
+            pre.scrollTop = pre.scrollHeight;
+          } else {
+            pre.scrollTop = workspaceJobScrollState.prevScrollTop;
+          }
+        }
       }
     }
     // Close any menu whose action just fired.

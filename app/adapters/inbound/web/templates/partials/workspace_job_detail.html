@@ -48,7 +48,7 @@
     {% if job.truncated_lines %}
     <p class="wm-faint wm-small" style="margin-bottom: 0.4rem;">Showing last {{ job.line_count }} lines ({{ job.truncated_lines }} earlier lines truncated).</p>
     {% endif %}
-    <pre class="wm-mono wm-small" style="max-height: 24rem; overflow: auto; margin: 0; padding: 0.75rem; border-radius: 6px; background: var(--pico-code-background-color, rgba(0,0,0,0.2)); white-space: pre-wrap; word-break: break-word;">{{ job.output or "(no output yet)" }}</pre>
+    <pre id="workspace-job-output" data-job-id="{{ job.id }}" class="wm-mono wm-small" style="max-height: 24rem; overflow: auto; margin: 0; padding: 0.75rem; border-radius: 6px; background: var(--pico-code-background-color, rgba(0,0,0,0.2)); white-space: pre-wrap; word-break: break-word;">{{ job.output or "(no output yet)" }}</pre>
   </div>
   {% endif %}
 </div>
