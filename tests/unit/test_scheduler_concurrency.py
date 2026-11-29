@@ -147,8 +147,8 @@ async def test_scheduler_enforces_max_concurrent_tasks_and_clean_cancellation(tm
 
         row2 = await container.storage.get_task(t2.id)
         row3 = await container.storage.get_task(t3.id)
-        assert row2 is not None and row2.status == TaskStatus.COMPLETED
-        assert row3 is not None and row3.status == TaskStatus.COMPLETED
+        assert row2 is not None and row2.status == TaskStatus.IDLE
+        assert row3 is not None and row3.status == TaskStatus.IDLE
     finally:
         await container.scheduler.shutdown()
 
@@ -173,12 +173,7 @@ async def test_parallel_work_unit_fanout_serialized_commits_and_atomic_costs(tmp
         nonlocal concurrent_stages, max_concurrent_stages
         role: AgentRole = ctx["role"]
         usage = TokenUsage(prompt_tokens=1000, candidate_tokens=500, total_tokens=1500)
-        if role == AgentRole.COORDINATOR:
-            for tool in ctx["tools"]:
-                if getattr(tool, "__name__", "") == "escalate_to_tech_lead":
-                    msg = await tool(brief="Update zlib, curl, and openssl")
-                    return StageTurnResult(response_text=msg, usage=usage)
-        if role == AgentRole.TECH_LEAD:
+        if role == AgentRole.ORCHESTRATOR:
             for tool in ctx["tools"]:
                 if getattr(tool, "__name__", "") == "dispatch_work_unit":
                     for pkg in ("zlib", "curl", "openssl"):
@@ -312,7 +307,7 @@ async def test_hitl_waiting_for_input_pause_budget_and_startup_reconciliation(tm
             id="run_orphan",
             task_id=orphan.id,
             work_unit_id=None,
-            role=AgentRole.COORDINATOR,
+            role=AgentRole.ORCHESTRATOR,
             model_alias="hydrogen",
             model_id="gemini-4-hydrogen",
             status="RUNNING",
@@ -342,11 +337,11 @@ async def test_hitl_waiting_for_input_pause_budget_and_startup_reconciliation(tm
         assert answered.status == TaskStatus.QUEUED
         for _ in range(40):
             row = await container.storage.get_task(waiting_task.id)
-            if row and row.status == TaskStatus.COMPLETED:
+            if row and row.status == TaskStatus.IDLE:
                 break
             await asyncio.sleep(0.01)
         row = await container.storage.get_task(waiting_task.id)
-        assert row is not None and row.status == TaskStatus.COMPLETED
+        assert row is not None and row.status == TaskStatus.IDLE
 
         # 3. PAUSED_BUDGET + top-up auto-resume
         turn_mode["kind"] = "expensive"

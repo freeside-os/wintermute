@@ -1,0 +1,72 @@
+{% import "partials/_ui.html" as ui %}
+<div id="workspace-repos">
+  {% if not repos %}
+  <div class="wm-empty">{{ ui.icon("folder", 20) }}<span>No git repositories found in workspace.</span></div>
+  {% else %}
+  <div class="table-wrapper" tabindex="0" role="region" aria-label="Workspace git repositories">
+    <table>
+      <thead>
+        <tr>
+          <th>Repository</th>
+          <th>Branch</th>
+          <th>HEAD</th>
+          <th>State</th>
+          <th>Changes</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in repos %}
+        <tr{% if r.dirty %} class="wm-row-tone wm-tone-warn"{% endif %}>
+          <td>
+            <div class="wm-title-cell">
+              <span class="wm-mono" style="font-weight: 600;">{{ r.name }}</span>
+              <span class="wm-sub wm-mono">{{ r.rel_path }}</span>
+            </div>
+          </td>
+          <td>
+            <span class="wm-chip wm-mono">{{ ui.icon("branch", 12) }} {{ r.branch }}</span>
+            {% if r.ahead %}<span class="wm-chip wm-mono wm-tone-run" title="Commits ahead of upstream">↑{{ r.ahead }}</span>{% endif %}
+            {% if r.behind %}<span class="wm-chip wm-mono wm-tone-warn" title="Commits behind upstream">↓{{ r.behind }}</span>{% endif %}
+          </td>
+          <td class="wm-mono wm-muted">{{ r.head_sha or "—" }}</td>
+          <td>
+            {% if r.error %}
+            <span class="wm-status wm-tone-err"><span class="wm-dot"></span>error</span>
+            {% elif r.dirty %}
+            {{ ui.status("dirty") }}
+            {% else %}
+            {{ ui.status("clean") }}
+            {% endif %}
+          </td>
+          <td>
+            {% if r.error %}
+            <span class="wm-small wm-tone-err">{{ r.error | compact(80) }}</span>
+            {% elif not r.dirty %}
+            <span class="wm-faint wm-small">working tree clean</span>
+            {% else %}
+            <details class="wm-details-inline">
+              <summary class="wm-small wm-mono">
+                {%- set parts = [] -%}
+                {%- if r.staged_count %}{% set _ = parts.append(r.staged_count ~ " staged") %}{% endif -%}
+                {%- if r.modified_count %}{% set _ = parts.append(r.modified_count ~ " modified") %}{% endif -%}
+                {%- if r.untracked_count %}{% set _ = parts.append(r.untracked_count ~ " untracked") %}{% endif -%}
+                {{ parts | join(" · ") or (r.total_changes ~ " changed") }}
+              </summary>
+              <ul class="wm-mono wm-small" style="margin: 0.35rem 0 0; padding-left: 1rem; list-style: none;">
+                {% for f in r.changed_files %}
+                <li><span class="wm-muted">{{ f.status }}</span> {{ f.path }}</li>
+                {% endfor %}
+                {% if r.total_changes > (r.changed_files | length) %}
+                <li class="wm-faint">…and {{ r.total_changes - (r.changed_files | length) }} more</li>
+                {% endif %}
+              </ul>
+            </details>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>

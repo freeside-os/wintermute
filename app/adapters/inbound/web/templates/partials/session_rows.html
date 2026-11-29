@@ -5,8 +5,8 @@
 </tr>
 {% else %}
 {% for s in sessions %}
-{%- set resumable = s.status in ["PAUSED", "PAUSED_BUDGET", "FAILED", "CANCELLED"] -%}
-{%- set terminal = s.status in ["COMPLETED", "CANCELLED", "FAILED"] -%}
+{%- set resumable = s.status in ["PAUSED", "PAUSED_BUDGET", "BLOCKED", "FAILED", "CANCELLED"] -%}
+{%- set terminal = s.status in ["COMPLETED", "CANCELLED", "FAILED", "IDLE"] -%}
 <tr class="wm-row-tone wm-tone-{{ s.status | tone }}" data-href="/sessions/{{ s.id }}">
   <td>
     <div class="wm-title-cell">

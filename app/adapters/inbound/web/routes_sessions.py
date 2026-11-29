@@ -84,6 +84,7 @@ def _task_to_dict(task: Any, *, msg_count: int = 0, wu_count: int = 0, total_usd
         "review_gate": task.review_gate,
         "pending_question": task.pending_question,
         "review_summary": task.review_summary,
+        "completion_report": task.completion_report,
         "error_message": task.error_message,
         "created_at": task.created_at,
         "updated_at": task.updated_at,
@@ -155,6 +156,7 @@ _DETAIL_PARTIALS = {
     "header": "partials/session_header.html",
     "work_units": "partials/work_units_panel.html",
     "chat_log": "partials/chat_log.html",
+    "report": "partials/completion_report.html",
 }
 
 _WU_ATTENTION_RANK = {
@@ -167,10 +169,11 @@ _WU_ATTENTION_RANK = {
 
 # Session list quick-filter groups (the "tabs" on the Sessions page).
 SESSION_GROUPS: dict[str, set[TaskStatus]] = {
-    "active": {TaskStatus.RUNNING, TaskStatus.QUEUED},
+    "active": {TaskStatus.RUNNING, TaskStatus.QUEUED, TaskStatus.IDLE},
     "attention": {
         TaskStatus.WAITING_FOR_INPUT,
         TaskStatus.READY_FOR_REVIEW,
+        TaskStatus.BLOCKED,
         TaskStatus.PAUSED,
         TaskStatus.PAUSED_BUDGET,
         TaskStatus.FAILED,
@@ -182,6 +185,7 @@ SESSION_GROUPS: dict[str, set[TaskStatus]] = {
 _ATTENTION_STATUSES: dict[TaskStatus, tuple[str, str]] = {
     TaskStatus.WAITING_FOR_INPUT: ("warn", "needs your input"),
     TaskStatus.READY_FOR_REVIEW: ("warn", "ready for review"),
+    TaskStatus.BLOCKED: ("err", "blocked"),
     TaskStatus.PAUSED_BUDGET: ("err", "budget exhausted"),
     TaskStatus.FAILED: ("err", "failed"),
 }
@@ -268,6 +272,7 @@ async def _load_session_detail_context(
     events_with_seq = await container.storage.list_events_since(
         task.id, after_seq=0, limit=200
     )
+    subagent_runs = await container.storage.list_subagent_runs(task.id)
     (
         total_usd,
         usage,
@@ -312,6 +317,7 @@ async def _load_session_detail_context(
     diffs: list[dict[str, Any]] = []
     if task.worktree_path or task.status in {
         TaskStatus.READY_FOR_REVIEW,
+        TaskStatus.BLOCKED,
         TaskStatus.COMPLETED,
         TaskStatus.PAUSED,
     }:
@@ -332,13 +338,174 @@ async def _load_session_detail_context(
     diff_changes = sum(
         1 for d in diffs if d.get("has_changes") or d.get("commits") or d.get("status_lines")
     )
+    last_msg_id = messages[-1].id if messages else ""
+    chat_fingerprint = f"{len(messages)}:{last_msg_id}:{task.status.value}:{len(questions)}"
+
+    is_running = task.id in sched["running_task_ids"]
+    is_queued = task.id in sched["queued_task_ids"]
+    completion_report = (
+        None
+        if (is_running or is_queued or task.status in {TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.WAITING_FOR_INPUT})
+        else task.completion_report
+    )
+    if (
+        completion_report is None
+        and not is_running
+        and not is_queued
+        and task.status in {TaskStatus.COMPLETED, TaskStatus.READY_FOR_REVIEW, TaskStatus.BLOCKED, TaskStatus.FAILED}
+    ):
+        # Synthesize a read-only completion report for historical sessions created before completion_report existed.
+        synth_repos = []
+        for d in diffs:
+            parsed_commits = []
+            for c in d.get("commits") or []:
+                sha, _, msg_txt = str(c).partition(" ")
+                parsed_commits.append(
+                    {"sha": sha, "short_sha": sha[:7], "message": msg_txt}
+                )
+            dirty_files = list(d.get("status_lines") or [])
+            synth_repos.append(
+                {
+                    "repo": d.get("repo", ""),
+                    "branch": d.get("branch", task.branch_name or ""),
+                    "dirty_files": dirty_files,
+                    "commits": parsed_commits,
+                    "has_remote": True,
+                    "unpushed_count": 0,
+                    "pushed": task.status == TaskStatus.COMPLETED,
+                    "clean": len(dirty_files) == 0,
+                }
+            )
+        completion_report = {
+            "generated_at": task.updated_at,
+            "status": task.status.value,
+            "summary": (task.review_summary or "").split("### WorkUnit Status Ledger", 1)[0].strip()
+            or task.error_message
+            or f"Session status: {task.status.value}.",
+            "highlights": [],
+            "follow_ups": [],
+            "branch": task.branch_name or f"wintermute/{task.id}",
+            "landed": task.status == TaskStatus.COMPLETED and not task.worktree_path,
+            "git": {
+                "ok": all(r["clean"] for r in synth_repos),
+                "has_changes": diff_changes > 0,
+                "repos": synth_repos,
+                "blockers": [],
+            },
+            "push_results": [],
+            "work_units": [
+                {
+                    "id": w["id"],
+                    "title": w["title"],
+                    "domain": w["domain"],
+                    "target": w["target"] or "",
+                    "status": w["status"],
+                    "stage": w["current_stage_name"] or "-",
+                    "commit_sha": w["commit_sha"] or "",
+                    "short_sha": (w["commit_sha"] or "")[:7],
+                    "summary": (w["summary"] or "").splitlines()[0][:160] if w["summary"] else "",
+                    "usd_cost": w["usd_cost"],
+                    "total_tokens": w["total_tokens"],
+                }
+                for w in wu_items
+            ],
+            "blockers": [],
+            "total_usd": total_usd,
+            "total_tokens": usage.total_tokens,
+        }
+
+    is_running = task.id in sched["running_task_ids"]
+    is_queued = task.id in sched["queued_task_ids"]
+    any_wu_running = any(str(w["status"]).upper() == "RUNNING" for w in wu_items)
+    if is_running and not any_wu_running:
+        orch_status = "RUNNING"
+    elif is_queued:
+        orch_status = "QUEUED"
+    elif is_running and any_wu_running:
+        orch_status = "COMPLETED"
+    else:
+        orch_status = task.status.value
+
+    orch_intents: list[dict[str, Any]] = []
+    orch_recent: list[dict[str, Any]] = []
+    orch_tool_calls = 0
+    latest_tool = ""
+    _orch_event_types = {
+        "AGENT_INTENT",
+        "TOOL_CALL_STARTED",
+        "STAGE_STARTED",
+        "STAGE_HALTED",
+        "NETWORK_EGRESS",
+        "TASK_QUEUED",
+        "TASK_BLOCKED",
+        "TASK_FAILED",
+    }
+    for _, ev in events_with_seq:
+        et = ev.event_type
+        if et == "AGENT_INTENT":
+            txt = (ev.content or "").strip()
+            if txt and (not orch_intents or orch_intents[-1]["text"] != txt):
+                orch_intents.append({"text": txt, "timestamp": ev.timestamp})
+        elif et == "TOOL_CALL_STARTED":
+            orch_tool_calls += 1
+            latest_tool = (ev.content or "").strip()
+        if et in _orch_event_types:
+            orch_recent.append(
+                {
+                    "event_type": et,
+                    "content": (ev.content or "").strip(),
+                    "timestamp": ev.timestamp,
+                }
+            )
+    orch_runs = [
+        {
+            "id": r.id,
+            "role": r.role.value,
+            "model": r.model_id or r.model_alias,
+            "status": r.status,
+            "usd_cost": r.usd_cost,
+            "total_tokens": r.total_tokens,
+        }
+        for r in subagent_runs
+        if r.work_unit_id is None
+    ]
+    orch_phase = (
+        orch_intents[-1]["text"]
+        if orch_intents
+        else (
+            "Planning & inspecting workspace"
+            if orch_status == "RUNNING"
+            else ("Waiting for execution slot" if orch_status == "QUEUED" else orch_status.lower().replace("_", " "))
+        )
+    )
+    orchestrator_view = {
+        "id": "orchestrator",
+        "status": orch_status,
+        "phase": orch_phase,
+        "active_tool": latest_tool if orch_status == "RUNNING" else "",
+        "tool_calls": orch_tool_calls,
+        "intents": orch_intents[-12:],
+        "recent": list(reversed(orch_recent[-20:])),
+        "runs": orch_runs,
+        "usd_cost": orch_cost[0],
+        "total_tokens": orch_cost[1],
+        "dispatched_count": len(wu_items),
+    }
+
     return {
         "task": task,
+        "orchestrator": orchestrator_view,
         "work_units": wu_items,
         "work_units_sorted": wu_sorted,
-        "default_wu": wu_sorted[0]["id"] if wu_sorted else "",
+        "wu_labels": {
+            w["id"]: (w["target"] or w["title"] or w["id"]) for w in wu_items
+        },
+        "default_wu": wu_sorted[0]["id"] if wu_sorted else "orchestrator",
         "diff_changes": diff_changes,
         "messages": messages,
+        "chat_fingerprint": chat_fingerprint,
+        "completion_report": completion_report,
+        "has_completion_report": bool(completion_report),
         "events": events_with_seq,
         "last_seq": events_with_seq[-1][0] if events_with_seq else 0,
         "total_usd": total_usd,
@@ -350,8 +517,8 @@ async def _load_session_detail_context(
         "orch_tokens": orch_cost[1],
         "questions": questions,
         "diffs": diffs,
-        "is_running": task.id in sched["running_task_ids"],
-        "is_queued": task.id in sched["queued_task_ids"],
+        "is_running": is_running,
+        "is_queued": is_queued,
     }
 
 
@@ -565,6 +732,10 @@ def register_session_routes(
             return json_response({"error": str(exc)}, status=404)
         partial = _query_param(request, "partial", "")
         if is_htmx(request) and partial in _DETAIL_PARTIALS:
+            if partial == "chat_log":
+                client_fp = _query_param(request, "fp", "")
+                if client_fp and client_fp == ctx.get("chat_fingerprint"):
+                    return Response(204)
             return render_template(jinja_env, request, _DETAIL_PARTIALS[partial], ctx)
         return render_template(jinja_env, request, "sessions/detail.html", ctx)
 

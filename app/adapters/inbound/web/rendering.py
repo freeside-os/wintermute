@@ -20,13 +20,13 @@ STATIC_DIR = WEB_DIR / "static"
 
 def _status_badge_class(status: str) -> str:
     s = (status or "").upper()
-    if s in {"COMPLETED", "PASSED"}:
+    if s in {"COMPLETED", "PASSED", "BUILT", "CLEAN"}:
         return "wm-badge-ok"
     if s in {"RUNNING", "QUEUED", "PENDING"}:
         return "wm-badge-run"
-    if s in {"WAITING_FOR_INPUT", "PAUSED", "PAUSED_BUDGET", "READY_FOR_REVIEW", "ESCALATED"}:
+    if s in {"WAITING_FOR_INPUT", "PAUSED", "PAUSED_BUDGET", "READY_FOR_REVIEW", "ESCALATED", "OUTDATED", "DIRTY"}:
         return "wm-badge-warn"
-    if s in {"FAILED", "CANCELLED"}:
+    if s in {"BLOCKED", "FAILED", "CANCELLED"}:
         return "wm-badge-err"
     return "wm-badge-muted"
 
@@ -164,6 +164,15 @@ def _short_path(value: Any, keep: int = 2) -> str:
     return "…/" + "/".join(parts[-keep:])
 
 
+def _strip_ledger(value: Any) -> str:
+    """Remove appended markdown WorkUnit Status Ledger tables from narrow chat bubbles."""
+    text = str(value or "")
+    marker = "### WorkUnit Status Ledger"
+    if marker in text:
+        return text.split(marker, 1)[0].strip()
+    return text
+
+
 def _pct(value: Any, total: Any) -> float:
     try:
         v, t = float(value), float(total)
@@ -192,6 +201,7 @@ def build_jinja_env() -> Environment:
     env.filters["ago"] = _fmt_ago
     env.filters["event_cat"] = _event_category
     env.filters["short_path"] = _short_path
+    env.filters["strip_ledger"] = _strip_ledger
     env.filters["md"] = render_markdown
     env.filters["parse_diff"] = parse_unified_diff
     env.filters["diff_line"] = diff_line_html

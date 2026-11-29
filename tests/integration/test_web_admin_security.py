@@ -147,7 +147,14 @@ async def test_web_admin_budget_pricing_ops_platform_and_memory(tmp_path: Path) 
             Task(id="session_run_wt", title="Run", prompt="Run", status=TaskStatus.RUNNING, worktree_path=str(wt_run))
         )
 
-        assert (await client.get("/admin/operations")).status == 200
+        ops_page = await client.get("/admin/operations")
+        assert ops_page.status == 200
+        ops_html = await ops_page.text()
+        assert 'hx-get="/admin/operations?partial=body"' in ops_html
+        assert 'hx-trigger="every 3s[!document.hidden]"' in ops_html
+        ops_partial = await client.get("/admin/operations?partial=body")
+        assert ops_partial.status == 200
+        assert 'id="operations-body"' in await ops_partial.text()
         ops_j = await (await client.get("/api/admin/operations")).json()
         assert any(lk["recipe"] == "pkg::build" for lk in ops_j["build_locks"])
         assert len(ops_j["worktrees"]) >= 2
@@ -170,7 +177,7 @@ async def test_web_admin_budget_pricing_ops_platform_and_memory(tmp_path: Path) 
         assert (await client.get("/admin/platform?role=senior_coder&domain=packages")).status == 200
         plat_j = await (await client.get("/api/admin/platform?role=senior_coder&domain=packages")).json()
         assert any(m["alias"] == "neon" for m in plat_j["models"])
-        assert any(a["role"] == "tech_lead" for a in plat_j["agents"])
+        assert any(a["role"] == "orchestrator" for a in plat_j["agents"])
         assert any(p["name"] == "package_lifecycle" for p in plat_j["pipelines"])
         assert any(t["name"] == "just_pkg_verify" for t in plat_j["tools"])
         assert any(s["name"] == "packages-authoring" for s in plat_j["skills"])

@@ -411,6 +411,7 @@ class SessionScheduler:
 
         task.status = TaskStatus.QUEUED
         task.error_message = None
+        task.completion_report = None
         task.updated_at = utcnow_iso()
         await self.storage.upsert_task(task)
         await self.storage.append_event(
@@ -486,6 +487,8 @@ class SessionScheduler:
         question_ctx = task.pending_question or "Pending question"
         task.pending_question = None
         task.status = TaskStatus.QUEUED
+        task.error_message = None
+        task.completion_report = None
         task.updated_at = utcnow_iso()
         await self.storage.upsert_task(task)
         await self.storage.append_event(
@@ -576,6 +579,7 @@ class SessionScheduler:
 
         task.status = TaskStatus.QUEUED
         task.error_message = None
+        task.completion_report = None
         task.updated_at = utcnow_iso()
         await self.storage.upsert_task(task)
         await self.storage.append_event(
@@ -678,6 +682,7 @@ class SessionScheduler:
 
         task.status = TaskStatus.QUEUED
         task.error_message = None
+        task.completion_report = None
         task.updated_at = utcnow_iso()
         await self.storage.upsert_task(task)
         await self.storage.append_event(

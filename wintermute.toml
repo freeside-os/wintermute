@@ -100,7 +100,7 @@ docs = ["git::status"]
 description = "Test-Driven Development: write/update tests first, implement, validate, refactor, re-validate if changed, commit."
 max_retries_per_gate = 3
 stages = [
-    { name = "write_tests", kind = "agent", role = "coder", require_file_edits = true, instruction_hint = "Write or update unit/integration tests covering the requirement before implementing production logic." },
+    { name = "write_tests", kind = "agent", role = "coder", require_file_edits = true, instruction_hint = "Write or update unit/integration tests ONLY (under tests/ or *_test.py) covering the requirement. Do NOT edit production source files or justfiles in this stage — leave production changes for the next `implement` stage." },
     { name = "implement", kind = "agent", role = "coder", require_file_edits = true, instruction_hint = "Implement the production code to satisfy the tests." },
     { name = "validate_green", kind = "gate", validators = [
         "@domain_test",
@@ -159,6 +159,22 @@ stages = [
     { name = "synthesize", kind = "agent", role = "reviewer", read_only = true },
 ]
 
+# 5. Verify & Commit Pipeline (recovery / pre-existing uncommitted worktree edits)
+[pipeline.templates.verify_and_commit]
+description = "Validate existing uncommitted worktree edits, run reviewer audit, re-validate if modified, and commit."
+max_retries_per_gate = 3
+stages = [
+    { name = "validate_existing", kind = "gate", validators = [
+        "@domain_test",
+    ], on_fail_goto = "troubleshoot_existing" },
+    { name = "troubleshoot_existing", kind = "agent", role = "troubleshooter", run_only_on_failure = true, attach_build_logs = true, on_complete_goto = "validate_existing", instruction_hint = "Fix the validation failure in the existing uncommitted worktree changes." },
+    { name = "review", kind = "agent", role = "reviewer", pass_git_diff = true, skip_next_gate_if_unmodified = true, instruction_hint = "Review uncommitted git diff for correctness and style. Refactor if needed or reply LGTM with no edits." },
+    { name = "validate_after_review", kind = "gate", validators = [
+        "@domain_test",
+    ], on_fail_goto = "troubleshoot_existing" },
+    { name = "commit", kind = "commit", capture_knowledge = true },
+]
+
 [models.neon]
 provider = "gemini"
 model = "gemini-4-neon"
@@ -167,21 +183,13 @@ model = "gemini-4-neon"
 provider = "gemini"
 model = "gemini-4-hydrogen"
 
-[agents.coordinator]
-model = "hydrogen"
-thinking_level = "low"
-compaction_token_threshold = 60_000
-max_model_calls = 25
-max_tool_calls = 50
-max_total_tokens = 250_000
-
-[agents.tech_lead]
+[agents.orchestrator]
 model = "neon"
-thinking_level = "high"
+thinking_level = "medium"
 compaction_token_threshold = 60_000
-max_model_calls = 25
-max_tool_calls = 50
-max_total_tokens = 250_000
+max_model_calls = 120
+max_tool_calls = 200
+max_total_tokens = 2_000_000
 
 [agents.senior_coder]
 model = "neon"
@@ -192,7 +200,7 @@ max_total_tokens = 300_000
 
 [agents.junior_coder]
 model = "hydrogen"
-thinking_level = "low"
+thinking_level = "medium"
 max_model_calls = 20
 max_tool_calls = 40
 max_total_tokens = 150_000
@@ -205,11 +213,11 @@ max_tool_calls = 50
 max_total_tokens = 250_000
 
 [agents.researcher]
-model = "neon"
+model = "hydrogen"
 thinking_level = "low"
-max_model_calls = 15
-max_tool_calls = 30
-max_total_tokens = 100_000
+max_model_calls = 20
+max_tool_calls = 40
+max_total_tokens = 150_000
 
 [agents.reviewer]
 model = "neon"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -87,6 +88,9 @@ async def _load_budget_context(container: AppContainer) -> dict[str, Any]:
     }
 
 
+_SESSION_ID_PATH_RE = re.compile(r"\b(session_[0-9a-f]+)\b")
+
+
 def _collect_runtime_ops_sync(db_path: Path, sessions_dir: Path) -> dict[str, Any]:
     """Collect DB/session disk usage and live child subprocesses via psutil."""
     from app.adapters.outbound.worktree_manager import _dir_size_bytes
@@ -113,6 +117,29 @@ def _collect_runtime_ops_sync(db_path: Path, sessions_dir: Path) -> dict[str, An
                     cmdline = child.cmdline()
                     mem = child.memory_info()
                     ctime = child.create_time()
+                    try:
+                        child_env = child.environ()
+                    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+                        child_env = {}
+                    task_id = str(child_env.get("WINTERMUTE_TASK_ID") or "").strip()
+                    work_unit_id = str(child_env.get("WINTERMUTE_WORK_UNIT_ID") or "").strip()
+                    if not task_id:
+                        for candidate in (
+                            child_env.get("STRAYLIGHT_BUILDER_ROOT", ""),
+                            child_env.get("STRAYLIGHT_PACKAGES_ROOT", ""),
+                            " ".join(cmdline) if cmdline else "",
+                        ):
+                            m = _SESSION_ID_PATH_RE.search(str(candidate))
+                            if m:
+                                task_id = m.group(1)
+                                break
+                    if not task_id:
+                        try:
+                            m = _SESSION_ID_PATH_RE.search(child.cwd())
+                            if m:
+                                task_id = m.group(1)
+                        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+                            pass
                     subprocesses.append(
                         {
                             "pid": child.pid,
@@ -122,6 +149,8 @@ def _collect_runtime_ops_sync(db_path: Path, sessions_dir: Path) -> dict[str, An
                             "status": child.status(),
                             "rss_bytes": int(mem.rss),
                             "uptime_seconds": max(0, int(now - ctime)),
+                            "task_id": task_id,
+                            "work_unit_id": work_unit_id,
                         }
                     )
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
@@ -196,12 +225,44 @@ async def _load_operations_context(container: AppContainer) -> dict[str, Any]:
         ),
     }
 
+    subprocesses = list(runtime_ops["subprocesses"])
+    wu_ids = sorted({p["work_unit_id"] for p in subprocesses if p.get("work_unit_id")})
+    wu_map: dict[str, Any] = {}
+    if wu_ids:
+        fetched_wus = await asyncio.gather(
+            *(container.storage.get_work_unit(wid) for wid in wu_ids),
+            return_exceptions=True,
+        )
+        for wid, wu_obj in zip(wu_ids, fetched_wus):
+            if not isinstance(wu_obj, BaseException) and wu_obj is not None:
+                wu_map[wid] = wu_obj
+
+    for p in subprocesses:
+        tid = p.get("task_id") or ""
+        wid = p.get("work_unit_id") or ""
+        wu_obj = wu_map.get(wid) if wid else None
+        task_obj = all_tasks.get(tid) if tid else None
+        if wid:
+            p["work_unit_label"] = (
+                (wu_obj.target or wu_obj.title or wu_obj.domain)
+                if wu_obj is not None
+                else wid
+            )
+            p["work_unit_href"] = f"/sessions/{tid}#wu={wid}" if tid else ""
+        elif tid:
+            p["work_unit_label"] = "orchestrator"
+            p["work_unit_href"] = f"/sessions/{tid}#wu=orchestrator"
+        else:
+            p["work_unit_label"] = ""
+            p["work_unit_href"] = ""
+        p["session_title"] = task_obj.title if task_obj is not None else ""
+
     return {
         "scheduler": sched,
         "build_locks": sched["build_locks"],
         "worktrees": worktrees,
         "disk_usage": disk_usage,
-        "subprocesses": runtime_ops["subprocesses"],
+        "subprocesses": subprocesses,
     }
 
 
@@ -406,7 +467,9 @@ def register_admin_routes(
     @app.router.get("/admin/operations")
     async def admin_operations_page(request: Request) -> Response:
         ctx = await _load_operations_context(container)
-        return render_template(jinja_env, request, "admin/operations.html", ctx)
+        partial = _query_param(request, "partial", "").strip()
+        tpl = "partials/operations_body.html" if partial == "body" else "admin/operations.html"
+        return render_template(jinja_env, request, tpl, ctx)
 
     @app.router.get("/api/admin/operations")
     async def api_admin_operations(_request: Request) -> Response:

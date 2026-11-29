@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import shutil
 import time
 from collections.abc import Sequence
@@ -24,6 +25,73 @@ from app.domain.text_compaction import compact_diff_output
 _IGNORED_MTIME_DIRS = frozenset(
     {".git", "__pycache__", ".pytest_cache", ".venv", "target", "build", ".wintermute"}
 )
+_PKG_TARBALL_RE = re.compile(
+    r"^([a-z0-9][a-z0-9._+-]*?)-\d[0-9a-zA-Z._+-]*-\d+\.tar\.gz$"
+)
+
+
+def _parse_pkg_tarball_name(filename: str) -> str | None:
+    """Extract the package name from `<pkg>-<ver>-<rel>.tar.gz`."""
+    m = _PKG_TARBALL_RE.match(filename)
+    return m.group(1) if m else None
+
+
+def _promote_built_packages_sync(
+    src_pkgs: Path,
+    host_pkgs: Path,
+    prune_superseded: bool = True,
+) -> dict[str, Any]:
+    promoted: list[str] = []
+    pruned: list[str] = []
+    errors: list[str] = []
+
+    if not src_pkgs.is_dir():
+        return {"promoted": promoted, "pruned": pruned, "errors": errors}
+    try:
+        host_pkgs.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return {"promoted": promoted, "pruned": pruned, "errors": [f"mkdir {host_pkgs}: {exc}"]}
+
+    promoted_pkg_names: dict[str, str] = {}
+    for src_tar in sorted(src_pkgs.glob("*.tar.gz")):
+        if src_tar.is_symlink() or not src_tar.is_file():
+            continue
+        dst_tar = host_pkgs / src_tar.name
+        try:
+            src_stat = src_tar.stat()
+            if dst_tar.exists() and not dst_tar.is_symlink():
+                dst_stat = dst_tar.stat()
+                if (src_stat.st_dev, src_stat.st_ino) == (dst_stat.st_dev, dst_stat.st_ino):
+                    # Unchanged hardlink provisioned from host build/packages/ — skip.
+                    continue
+            try:
+                os.replace(src_tar, dst_tar)
+            except OSError:
+                tmp_dst = host_pkgs / f".{src_tar.name}.tmp.{os.getpid()}"
+                shutil.copy2(src_tar, tmp_dst)
+                os.replace(tmp_dst, dst_tar)
+                try:
+                    src_tar.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            promoted.append(src_tar.name)
+            pkg_name = _parse_pkg_tarball_name(src_tar.name)
+            if pkg_name:
+                promoted_pkg_names[pkg_name] = src_tar.name
+        except OSError as exc:
+            errors.append(f"{src_tar.name}: {exc}")
+
+    if prune_superseded and promoted_pkg_names:
+        for existing in sorted(host_pkgs.glob("*.tar.gz")):
+            pkg_name = _parse_pkg_tarball_name(existing.name)
+            if pkg_name and pkg_name in promoted_pkg_names and existing.name != promoted_pkg_names[pkg_name]:
+                try:
+                    existing.unlink()
+                    pruned.append(existing.name)
+                except OSError as exc:
+                    errors.append(f"prune {existing.name}: {exc}")
+
+    return {"promoted": promoted, "pruned": pruned, "errors": errors}
 
 
 async def _run_cmd(
@@ -286,9 +354,13 @@ class WorktreeManagerAdapter(WorktreePort):
                         dest = wt_root / entry.name
                         if dest.exists() or dest.is_symlink():
                             continue
-                        if entry.name == ".gitignore" and entry.is_file():
-                            # Git opens .gitignore with O_NOFOLLOW; copy rather than symlink.
+                        if entry.name in {".gitignore", "justfile"} and entry.is_file():
+                            # Git opens .gitignore with O_NOFOLLOW; `just` canonicalizes symlinks on
+                            # `justfile` when computing `justfile_directory()` / `working-directory`,
+                            # which would otherwise escape back to the host workspace.
                             shutil.copy2(entry, dest)
+                        elif entry.name == "just" and entry.is_dir():
+                            shutil.copytree(entry, dest, symlinks=True)
                         else:
                             os.symlink(entry, dest)
 
@@ -598,6 +670,59 @@ class WorktreeManagerAdapter(WorktreePort):
                         }
                     )
                     continue
+
+                # If main has advanced since the session worktree branched off, rebase the
+                # session worktree branch onto main's current HEAD before attempting --ff-only.
+                wt_repo = Path(info.root_path) / repo
+                _, behind_out, _ = await _run_cmd(
+                    ["git", "-C", str(main_repo), "rev-list", "--count", f"{info.branch_name}..HEAD"]
+                )
+                behind_count = int(behind_out.strip() or "0") if behind_out.strip().isdigit() else 0
+                if strategy == "ff" and behind_count > 0 and (wt_repo / ".git").exists():
+                    rc_main_ref, main_head_out, _ = await _run_cmd(
+                        ["git", "-C", str(main_repo), "rev-parse", "HEAD"]
+                    )
+                    main_head = main_head_out.strip()
+                    if rc_main_ref == 0 and main_head:
+                        rc_rb, _, rb_err = await _run_cmd(
+                            [
+                                "git",
+                                "-C",
+                                str(wt_repo),
+                                "-c",
+                                "commit.gpgsign=false",
+                                "rebase",
+                                main_head,
+                            ]
+                        )
+                        if rc_rb != 0:
+                            await _run_cmd(["git", "-C", str(wt_repo), "rebase", "--abort"])
+                            outcomes.append(
+                                {
+                                    "repo": repo,
+                                    "merged": False,
+                                    "skipped": False,
+                                    "strategy": strategy,
+                                    "message": (rb_err or "Rebase onto main failed due to conflict.").strip(),
+                                }
+                            )
+                            continue
+                        _, ahead_out, _ = await _run_cmd(
+                            ["git", "-C", str(main_repo), "rev-list", "--count", f"HEAD..{info.branch_name}"]
+                        )
+                        ahead_count = int(ahead_out.strip() or "0") if ahead_out.strip().isdigit() else 0
+                        if ahead_count == 0:
+                            outcomes.append(
+                                {
+                                    "repo": repo,
+                                    "merged": False,
+                                    "skipped": True,
+                                    "strategy": strategy,
+                                    "message": "Already up to date after rebase onto main.",
+                                }
+                            )
+                            continue
+
                 cmd = (
                     ["git", "-C", str(main_repo), "merge", "--ff-only", info.branch_name]
                     if strategy == "ff"
@@ -605,6 +730,8 @@ class WorktreeManagerAdapter(WorktreePort):
                         "git",
                         "-C",
                         str(main_repo),
+                        "-c",
+                        "commit.gpgsign=false",
                         "merge",
                         "--no-ff",
                         "--no-gpg-sign",
@@ -636,6 +763,283 @@ class WorktreeManagerAdapter(WorktreePort):
                     )
         return outcomes
 
+    async def verify_git_completion(
+        self, task_id: str, sub_repos: Sequence[str] | None = None
+    ) -> dict[str, Any]:
+        """Audit all materialized sub-repos for uncommitted files and unpushed commits."""
+        wt_root = self._task_root(task_id)
+        if (
+            task_id not in self._worktrees
+            and task_id not in self._direct_tasks
+            and not wt_root.exists()
+        ):
+            return {
+                "ok": True,
+                "has_changes": False,
+                "dirty_repos": [],
+                "unpushed_repos": [],
+                "repos": [],
+                "blockers": [],
+            }
+        info = await self.ensure_worktree(task_id)
+        ws_root = self.config.workspace.workspace_root
+        repos_report: list[dict[str, Any]] = []
+        dirty_repos: list[str] = []
+        unpushed_repos: list[str] = []
+        blockers: list[str] = []
+
+        for repo, repo_dir in self._target_repo_dirs(info, sub_repos):
+            _, status_out, _ = await _run_cmd(
+                ["git", "-C", str(repo_dir), "status", "--porcelain"]
+            )
+            dirty_files = [
+                ln[3:].strip() for ln in status_out.splitlines() if ln.strip()
+            ]
+            _, branch_out, _ = await _run_cmd(
+                ["git", "-C", str(repo_dir), "rev-parse", "--abbrev-ref", "HEAD"]
+            )
+            branch = branch_out.strip() or info.branch_name
+
+            commits: list[dict[str, str]] = []
+            if repo != "root" and (ws_root / repo / ".git").exists():
+                rc_base, base_sha_out, _ = await _run_cmd(
+                    ["git", "-C", str(ws_root / repo), "rev-parse", "HEAD"]
+                )
+                if rc_base == 0 and base_sha_out.strip():
+                    base_sha = base_sha_out.strip()
+                    _, log_out, _ = await _run_cmd(
+                        [
+                            "git",
+                            "-C",
+                            str(repo_dir),
+                            "log",
+                            "--format=%H%x09%s",
+                            f"{base_sha}..HEAD",
+                        ]
+                    )
+                    for ln in log_out.splitlines():
+                        if not ln.strip():
+                            continue
+                        sha, _, msg = ln.partition("\t")
+                        commits.append(
+                            {
+                                "sha": sha.strip(),
+                                "short_sha": sha.strip()[:7],
+                                "message": msg.strip(),
+                            }
+                        )
+
+            rc_remote, _, _ = await _run_cmd(
+                ["git", "-C", str(repo_dir), "remote", "get-url", "origin"]
+            )
+            has_remote = rc_remote == 0
+            remote_branch_exists = False
+            unpushed_count = 0
+            if has_remote:
+                remote_ref = f"refs/remotes/origin/{branch}"
+                rc_ref, _, _ = await _run_cmd(
+                    ["git", "-C", str(repo_dir), "rev-parse", "--verify", remote_ref]
+                )
+                remote_branch_exists = rc_ref == 0
+                if remote_branch_exists:
+                    _, count_out, _ = await _run_cmd(
+                        [
+                            "git",
+                            "-C",
+                            str(repo_dir),
+                            "rev-list",
+                            "--count",
+                            f"{remote_ref}..HEAD",
+                        ]
+                    )
+                    unpushed_count = (
+                        int(count_out.strip()) if count_out.strip().isdigit() else 0
+                    )
+                else:
+                    unpushed_count = len(commits)
+
+            clean = len(dirty_files) == 0
+            pushed = (not has_remote) or (unpushed_count == 0)
+            if not clean:
+                dirty_repos.append(repo)
+                blockers.append(
+                    f"{repo}: {len(dirty_files)} uncommitted file(s) ({', '.join(dirty_files[:5])})"
+                )
+            if not pushed:
+                unpushed_repos.append(repo)
+                blockers.append(
+                    f"{repo}: {unpushed_count} unpushed commit(s) on {branch}"
+                )
+
+            repos_report.append(
+                {
+                    "repo": repo,
+                    "branch": branch,
+                    "dirty_files": dirty_files,
+                    "commits": commits,
+                    "has_remote": has_remote,
+                    "remote_branch_exists": remote_branch_exists,
+                    "unpushed_count": unpushed_count,
+                    "pushed": pushed,
+                    "clean": clean,
+                }
+            )
+
+        return {
+            "ok": len(dirty_repos) == 0 and len(unpushed_repos) == 0,
+            "has_changes": any(
+                bool(r["dirty_files"] or r["commits"]) for r in repos_report
+            ),
+            "dirty_repos": dirty_repos,
+            "unpushed_repos": unpushed_repos,
+            "repos": repos_report,
+            "blockers": blockers,
+        }
+
+    async def push_worktree(
+        self,
+        task_id: str,
+        *,
+        remote: str = "origin",
+        sub_repos: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Push session branch (`wintermute/<task_id>`) commits to `remote` for each repo with commits."""
+        info = await self.ensure_worktree(task_id)
+        status = await self.verify_git_completion(task_id, sub_repos=sub_repos)
+        repo_dirs = dict(self._target_repo_dirs(info, sub_repos))
+        outcomes: list[dict[str, Any]] = []
+        tracer = get_tracer()
+
+        for rep in status["repos"]:
+            repo = rep["repo"]
+            repo_dir = repo_dirs.get(repo)
+            if repo_dir is None:
+                continue
+            branch = rep["branch"]
+            if not rep["has_remote"]:
+                outcomes.append(
+                    {
+                        "repo": repo,
+                        "branch": branch,
+                        "remote": remote,
+                        "pushed": False,
+                        "skipped": True,
+                        "commits": len(rep["commits"]),
+                        "message": f"No '{remote}' remote configured.",
+                    }
+                )
+                continue
+            if rep["unpushed_count"] == 0:
+                outcomes.append(
+                    {
+                        "repo": repo,
+                        "branch": branch,
+                        "remote": remote,
+                        "pushed": False,
+                        "skipped": True,
+                        "commits": len(rep["commits"]),
+                        "message": "Already up to date on remote.",
+                    }
+                )
+                continue
+
+            async with self._get_repo_lock(task_id, repo):
+                t0 = time.perf_counter()
+                with tracer.start_as_current_span("wintermute.worktree.push") as span:
+                    span.set_attribute("wintermute.task_id", task_id)
+                    span.set_attribute("wintermute.repo", repo)
+                    span.set_attribute("wintermute.branch", branch)
+                    rc, out, err = await _run_cmd(
+                        [
+                            "git",
+                            "-C",
+                            str(repo_dir),
+                            "push",
+                            "-u",
+                            remote,
+                            f"HEAD:refs/heads/{branch}",
+                        ]
+                    )
+                    ok = rc == 0
+                    wintermute_metrics.record_worktree_op(
+                        operation="push",
+                        success=ok,
+                        duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                    outcomes.append(
+                        {
+                            "repo": repo,
+                            "branch": branch,
+                            "remote": remote,
+                            "pushed": ok,
+                            "skipped": False,
+                            "commits": rep["unpushed_count"],
+                            "message": (err or out or ("Pushed." if ok else "Push failed.")).strip(),
+                        }
+                    )
+        return outcomes
+
+    async def push_main(
+        self,
+        task_id: str,
+        repos: Sequence[str],
+        *,
+        remote: str = "origin",
+    ) -> list[dict[str, Any]]:
+        """Push the landed main workspace branch to `remote` for each merged sub-repo."""
+        ws_root = self.config.workspace.workspace_root
+        outcomes: list[dict[str, Any]] = []
+        tracer = get_tracer()
+        for repo in sorted(set(repos)):
+            main_repo = ws_root / repo
+            if not (main_repo / ".git").exists():
+                continue
+            rc_remote, _, _ = await _run_cmd(
+                ["git", "-C", str(main_repo), "remote", "get-url", remote]
+            )
+            _, branch_out, _ = await _run_cmd(
+                ["git", "-C", str(main_repo), "rev-parse", "--abbrev-ref", "HEAD"]
+            )
+            branch = branch_out.strip() or "main"
+            if rc_remote != 0:
+                outcomes.append(
+                    {
+                        "repo": repo,
+                        "branch": branch,
+                        "remote": remote,
+                        "pushed": False,
+                        "skipped": True,
+                        "message": f"No '{remote}' remote configured.",
+                    }
+                )
+                continue
+            async with self._get_repo_lock(task_id, repo):
+                t0 = time.perf_counter()
+                with tracer.start_as_current_span("wintermute.worktree.push_main") as span:
+                    span.set_attribute("wintermute.task_id", task_id)
+                    span.set_attribute("wintermute.repo", repo)
+                    span.set_attribute("wintermute.branch", branch)
+                    rc, out, err = await _run_cmd(
+                        ["git", "-C", str(main_repo), "push", remote, branch]
+                    )
+                    ok = rc == 0
+                    wintermute_metrics.record_worktree_op(
+                        operation="push_main",
+                        success=ok,
+                        duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                    outcomes.append(
+                        {
+                            "repo": repo,
+                            "branch": branch,
+                            "remote": remote,
+                            "pushed": ok,
+                            "skipped": False,
+                            "message": (err or out or ("Pushed." if ok else "Push failed.")).strip(),
+                        }
+                    )
+        return outcomes
+
     async def list_disk_worktrees(self) -> list[dict[str, Any]]:
         ws_build = self.config.workspace.workspace_root / "build" / "workspace"
         fallback_build = self.config.workspace.worktrees_dir.parent / "builds"
@@ -645,6 +1049,45 @@ class WorktreeManagerAdapter(WorktreePort):
             ws_build,
             fallback_build,
             self._discover_materialized_repos,
+        )
+
+    async def promote_built_packages(
+        self,
+        task_id: str,
+        *,
+        prune_superseded: bool = True,
+    ) -> dict[str, Any]:
+        """Promote newly compiled package tarballs from the session build_root into host build/packages/."""
+        ws_root = self.config.workspace.workspace_root.resolve()
+        host_build = (ws_root / "build").resolve()
+        host_pkgs = host_build / "packages"
+        info = self._worktrees.get(task_id)
+        if task_id in self._direct_tasks or (
+            info is not None and Path(info.root_path).resolve() == ws_root
+        ):
+            return {"promoted": [], "pruned": [], "errors": []}
+
+        candidates = (
+            [Path(info.build_root)]
+            if info is not None
+            else [self._task_build_root(task_id), self._fallback_build_root(task_id)]
+        )
+        src_pkgs: Path | None = None
+        for cand in candidates:
+            if cand.resolve() == host_build:
+                return {"promoted": [], "pruned": [], "errors": []}
+            p = cand / "packages"
+            if p.is_dir():
+                src_pkgs = p
+                break
+        if src_pkgs is None:
+            return {"promoted": [], "pruned": [], "errors": []}
+
+        return await asyncio.to_thread(
+            _promote_built_packages_sync,
+            src_pkgs,
+            host_pkgs,
+            prune_superseded,
         )
 
     async def cleanup_worktree(
@@ -686,6 +1129,13 @@ class WorktreeManagerAdapter(WorktreePort):
                     await _run_cmd(
                         ["git", "-C", str(src_repo), "branch", "-D", branch_name]
                     )
+                    rc_rem, _, _ = await _run_cmd(
+                        ["git", "-C", str(src_repo), "rev-parse", "--verify", f"refs/remotes/origin/{branch_name}"]
+                    )
+                    if rc_rem == 0:
+                        await _run_cmd(
+                            ["git", "-C", str(src_repo), "push", "origin", "--delete", branch_name]
+                        )
 
         if wt_root.exists():
             shutil.rmtree(wt_root, ignore_errors=True)

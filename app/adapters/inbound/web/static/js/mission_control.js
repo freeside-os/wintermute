@@ -77,15 +77,78 @@
     toast(msg, "err");
   });
 
+  // Track chat scroll state across HTMX swaps so reading older messages never jumps.
+  const chatScrollState = {
+    wasPinned: true,
+    prevScrollTop: 0,
+    prevMsgCount: 0,
+  };
+
+  function getChatScroller() {
+    return document.querySelector(".wm-chat-scroll[data-autoscroll]");
+  }
+
+  function isPinnedToBottom(el) {
+    if (!el) return true;
+    return el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+  }
+
+  document.addEventListener("htmx:beforeSwap", function (event) {
+    const target = event.detail && event.detail.target;
+    if (!target) return;
+    if (target.id === "chat-log" || target.id === "session-chat") {
+      const scroller = getChatScroller();
+      if (scroller) {
+        chatScrollState.wasPinned = isPinnedToBottom(scroller);
+        chatScrollState.prevScrollTop = scroller.scrollTop;
+      }
+      const log = document.getElementById("chat-log");
+      chatScrollState.prevMsgCount = log ? parseInt(log.dataset.msgCount || "0", 10) : 0;
+    }
+  });
+
+  function maybeAutoOpenReport() {
+    const body = document.getElementById("completion-report-body");
+    const dlg = document.getElementById("completion-report-dialog");
+    const id = sessionId();
+    if (!body || !dlg || !id || dlg.open) return;
+    const status = (body.dataset.reportStatus || "").toUpperCase();
+    const ts = body.dataset.reportTs || "";
+    if (!ts || (status !== "COMPLETED" && status !== "READY_FOR_REVIEW")) return;
+    const seenKey = "wm:report-seen:" + id;
+    try {
+      if (sessionStorage.getItem(seenKey) === ts) return;
+      sessionStorage.setItem(seenKey, ts);
+    } catch (_e) { /* storage disabled */ }
+    if (typeof dlg.showModal === "function") dlg.showModal();
+  }
+
   document.addEventListener("htmx:afterSwap", function (event) {
-    scrollChatToEnd();
+    const target = event.detail && event.detail.target;
+    if (target) {
+      if (target.id === "session-chat") {
+        // User just submitted a message or HITL answer -> scroll to bottom.
+        scrollChatToEnd();
+      } else if (target.id === "chat-log") {
+        const scroller = getChatScroller();
+        if (scroller) {
+          const newCount = parseInt(target.dataset.msgCount || "0", 10);
+          if (chatScrollState.wasPinned && newCount > chatScrollState.prevMsgCount) {
+            scroller.scrollTop = scroller.scrollHeight;
+          } else {
+            scroller.scrollTop = chatScrollState.prevScrollTop;
+          }
+        }
+      } else if (target.id === "completion-report-body") {
+        maybeAutoOpenReport();
+      }
+    }
     // Close any menu whose action just fired.
     document.querySelectorAll("details.wm-menu[open]").forEach((d) => d.removeAttribute("open"));
     // When a mutating header action (Resume/Pause/Cancel/etc.) completes, refresh the sidebar too.
     if (
-      event.detail &&
-      event.detail.target &&
-      event.detail.target.id === "session-header" &&
+      target &&
+      target.id === "session-header" &&
       event.detail.requestConfig &&
       event.detail.requestConfig.verb !== "get" &&
       window.htmx
@@ -171,7 +234,7 @@
   // ---------------------------------------------------------------------------
   // Session detail: live event stream + debounced panel refresh
   // ---------------------------------------------------------------------------
-  const REFRESH_PANELS = /^(SCHEDULER_UPDATE|STAGE_|GATE_|WORK_UNIT_|TASK_|READY_|REVIEW_|BUDGET_|PAUSED|COST_TICK)/;
+  const REFRESH_PANELS = /^(SCHEDULER_UPDATE|STAGE_|GATE_|WORK_UNIT_|TASK_|READY_|REVIEW_|BUDGET_|PAUSED|COST_TICK|AGENT_INTENT|TOOL_CALL_|NETWORK_EGRESS)/;
   const REFRESH_CHAT = /^(SCHEDULER_UPDATE|TASK_|READY_|REVIEW_)/;
   let pendingChat = false;
 
@@ -200,7 +263,12 @@
     htmx.ajax("GET", base + "work_units", { target: "#work-units-panel", swap: "outerHTML" });
     if (pendingChat && !busyIn("#chat-log")) {
       pendingChat = false;
-      htmx.ajax("GET", base + "chat_log", { target: "#chat-log", swap: "outerHTML" });
+      const log = document.getElementById("chat-log");
+      const fp = log && log.dataset.chatFp ? "&fp=" + encodeURIComponent(log.dataset.chatFp) : "";
+      htmx.ajax("GET", base + "chat_log" + fp, { target: "#chat-log", swap: "outerHTML" });
+    }
+    if (document.getElementById("completion-report-body")) {
+      htmx.ajax("GET", base + "report", { target: "#completion-report-body", swap: "outerHTML" });
     }
     htmx.trigger("#wm-shell-status", "wm:refresh");
   }, 400);
@@ -217,10 +285,23 @@
     const etype = parsed.event_type || "EVENT";
     const cat = eventCategory(etype);
     const ts = formatLocalTime(parsed.timestamp);
+    const meta = parsed.payload || parsed.metadata || {};
     const content =
       parsed.content ||
-      (parsed.payload && (parsed.payload.content || parsed.payload.summary || parsed.payload.tool)) ||
-      JSON.stringify(parsed.payload || {});
+      (meta && (meta.content || meta.summary || meta.tool)) ||
+      JSON.stringify(meta || {});
+    const wuId = meta.work_unit_id || "";
+    let wuLabel = "";
+    if (wuId) {
+      let labels = {};
+      try {
+        labels = JSON.parse(stream.dataset.wuLabels || "{}");
+      } catch (_e) { /* ignore */ }
+      const wuEl = document.querySelector('[data-wu-id="' + CSS.escape(wuId) + '"] .wm-wu-name');
+      wuLabel = meta.work_unit_target || labels[wuId] || (wuEl ? wuEl.textContent.trim() : "") || wuId;
+    } else if (meta.role === "orchestrator" || parsed.source === "single_agent_service") {
+      wuLabel = "orchestrator";
+    }
 
     const container = stream.parentElement;
     const atTop = container.scrollTop < 40;
@@ -228,6 +309,11 @@
     const line = document.createElement("div");
     line.className = "wm-event-line wm-ev-" + cat;
     line.dataset.cat = cat;
+    const wuKey = wuId || (wuLabel === "orchestrator" ? "orchestrator" : "");
+    line.dataset.wu = wuKey;
+    if (stream.dataset.wuFilter && wuKey !== stream.dataset.wuFilter) {
+      line.hidden = true;
+    }
     const tsSpan = document.createElement("span");
     tsSpan.className = "wm-faint";
     if (parsed.timestamp) tsSpan.title = parsed.timestamp;
@@ -235,9 +321,17 @@
     const typeSpan = document.createElement("span");
     typeSpan.className = "wm-ev-type";
     typeSpan.textContent = etype;
+    const wuSpan = document.createElement("span");
+    wuSpan.className = "wm-ev-wu" + (wuId ? " is-wu" : "");
+    if (wuKey) {
+      wuSpan.dataset.wuKey = wuKey;
+      wuSpan.dataset.wuLabel = wuLabel;
+      wuSpan.title = "Filter by " + wuLabel + (wuId ? " (" + wuId + ")" : "");
+    }
+    wuSpan.textContent = wuLabel || "—";
     const bodySpan = document.createElement("span");
     bodySpan.textContent = String(content).slice(0, 600);
-    line.append(tsSpan, typeSpan, bodySpan);
+    line.append(tsSpan, typeSpan, wuSpan, bodySpan);
     stream.prepend(line);
     while (stream.children.length > 500) stream.removeChild(stream.lastChild);
     if (atTop) container.scrollTop = 0;
@@ -256,18 +350,28 @@
   document.addEventListener("alpine:init", function () {
     window.Alpine.data("wmSession", function (opts) {
       const storeKey = "wm:session:" + opts.taskId;
+      const chatKey = "wm:chat-open";
       return {
         sel: "",
         diffOpen: !!opts.defaultDiffOpen,
-        logs: {},
+        chatOpen: true,
         init() {
           this.$el.setAttribute("data-session-id", opts.taskId);
+          try {
+            const savedChat = localStorage.getItem(chatKey);
+            if (savedChat !== null && !opts.waitingForInput) {
+              this.chatOpen = savedChat === "1";
+            }
+          } catch (_e) { /* storage disabled */ }
           const hash = (location.hash.match(/wu=([\w-]+)/) || [])[1];
           let saved = null;
           try { saved = localStorage.getItem(storeKey); } catch (_e) { /* storage disabled */ }
           const exists = (id) => id && document.querySelector('[data-wu-id="' + CSS.escape(id) + '"]');
           this.sel = [hash, saved, opts.defaultWu].find(exists) || opts.defaultWu || "";
-          this.$nextTick(() => scrollChatToEnd());
+          this.$nextTick(() => {
+            scrollChatToEnd();
+            maybeAutoOpenReport();
+          });
           // Safety-net poll for cross-process / missed-SSE state transitions while visible.
           setInterval(() => {
             if (!document.hidden && sessionId() === opts.taskId) {
@@ -281,12 +385,12 @@
           try { localStorage.setItem(storeKey, id); } catch (_e) { /* ignore */ }
           history.replaceState(null, "", "#wu=" + id);
         },
-        loadLogs(id) {
-          if (this.logs[id]) return;
-          fetch("/api/work-units/" + encodeURIComponent(id) + "/logs")
-            .then((r) => r.json())
-            .then((d) => { this.logs[id] = d.logs || d.error || "No logs recorded."; })
-            .catch(() => { this.logs[id] = "Failed to load logs."; });
+        toggleChat() {
+          this.chatOpen = !this.chatOpen;
+          try { localStorage.setItem(chatKey, this.chatOpen ? "1" : "0"); } catch (_e) { /* ignore */ }
+          if (this.chatOpen) {
+            this.$nextTick(() => scrollChatToEnd());
+          }
         },
       };
     });
@@ -299,6 +403,8 @@
       return {
         open: false,
         hidden: hidden,
+        wuFilter: "",
+        wuFilterLabel: "",
         total: 0,
         errors: 0,
         cats: [
@@ -325,6 +431,34 @@
           this.hidden[id] = !this.hidden[id];
           try { localStorage.setItem(storeKey, JSON.stringify(this.hidden)); } catch (_e) { /* ignore */ }
         },
+        onStreamClick(event) {
+          const el = event.target.closest(".wm-ev-wu[data-wu-key]");
+          if (!el) return;
+          this.toggleWu(el.dataset.wuKey, el.dataset.wuLabel);
+        },
+        toggleWu(key, label) {
+          if (!key) return;
+          if (this.wuFilter === key) {
+            this.clearWu();
+          } else {
+            this.wuFilter = key;
+            this.wuFilterLabel = label || key;
+            this.applyWuFilter();
+          }
+        },
+        clearWu() {
+          this.wuFilter = "";
+          this.wuFilterLabel = "";
+          this.applyWuFilter();
+        },
+        applyWuFilter() {
+          const stream = document.getElementById("wm-event-stream");
+          if (!stream) return;
+          stream.dataset.wuFilter = this.wuFilter;
+          stream.querySelectorAll(".wm-event-line").forEach((line) => {
+            line.hidden = !!(this.wuFilter && line.dataset.wu !== this.wuFilter);
+          });
+        },
         classes() {
           return Object.keys(this.hidden).filter((k) => this.hidden[k]).map((k) => "hide-" + k).join(" ");
         },
@@ -340,6 +474,7 @@
   // Command palette (Ctrl+K)
   // ---------------------------------------------------------------------------
   const STATIC_COMMANDS = [
+    { label: "Workspace — repos, packages & just", href: "/workspace", group: "Go to" },
     { label: "Sessions", href: "/sessions", group: "Go to" },
     { label: "Sessions needing attention", href: "/sessions?group=attention", group: "Go to" },
     { label: "Operations — locks & worktrees", href: "/admin/operations", group: "Go to" },

@@ -1,0 +1,152 @@
+{% import "partials/_ui.html" as ui %}
+{% set rep = completion_report %}
+<div id="completion-report-body"
+     class="wm-report-body"
+     data-report-ts="{{ rep.generated_at if rep else '' }}"
+     data-report-status="{{ rep.status if rep else '' }}">
+  {% if not rep %}
+  <div class="wm-empty">{{ ui.icon("activity", 22) }}<span>No completion report available yet.</span></div>
+  {% else %}
+  <div class="wm-report-meta">
+    {{ ui.status(rep.status) }}
+    {% if rep.branch %}
+    <span class="wm-chip wm-mono" data-copy="{{ rep.branch }}" title="Click to copy branch">{{ ui.icon("branch", 12) }} {{ rep.branch }}</span>
+    {% endif %}
+    {% if rep.landed %}
+    <span class="wm-chip wm-tone-ok"><span class="wm-dot"></span>Landed &amp; pushed to main</span>
+    {% elif rep.git and rep.git.ok and rep.git.has_changes %}
+    <span class="wm-chip wm-tone-ok"><span class="wm-dot"></span>Pushed to session branch</span>
+    {% elif rep.blockers %}
+    <span class="wm-chip wm-tone-warn"><span class="wm-dot"></span>{{ rep.blockers | length }} blocker{{ "s" if rep.blockers | length != 1 }}</span>
+    {% endif %}
+    <span class="wm-grow"></span>
+    <span class="wm-mono wm-small">{{ rep.total_usd | usd2 }} · {{ rep.total_tokens | tokens_short }} tok</span>
+  </div>
+
+  {% if rep.blockers %}
+  <div class="wm-banner wm-tone-warn" role="alert" style="margin-block: 0.75rem;">
+    {{ ui.icon("alert") }}
+    <div class="wm-grow">
+      <strong>Completion requirements not yet met</strong>
+      <ul class="wm-report-list">
+        {% for b in rep.blockers %}
+        <li>{{ b }}</li>
+        {% endfor %}
+      </ul>
+    </div>
+  </div>
+  {% endif %}
+
+  {% if rep.summary %}
+  <section class="wm-report-section">
+    <p class="wm-section-label">Summary</p>
+    <div class="wm-summary wm-md">{{ rep.summary | md }}</div>
+  </section>
+  {% endif %}
+
+  {% if rep.highlights %}
+  <section class="wm-report-section">
+    <p class="wm-section-label">Highlights</p>
+    <ul class="wm-report-list">
+      {% for item in rep.highlights %}
+      <li>{{ item }}</li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endif %}
+
+  {% if rep.git and rep.git.repos %}
+  <section class="wm-report-section">
+    <p class="wm-section-label">Repositories &amp; Commits</p>
+    <div class="wm-report-repos">
+      {% for r in rep.git.repos %}
+      {% if r.commits or r.dirty_files %}
+      <div class="wm-report-repo-card">
+        <div class="wm-row-between" style="gap: 0.5rem; margin-block-end: 0.4rem;">
+          <span>
+            <strong class="wm-mono">{{ r.repo }}</strong>
+            <span class="wm-faint wm-mono wm-small">{{ r.branch }}</span>
+          </span>
+          <span class="wm-row" style="gap: 0.4rem;">
+            {% if r.clean %}
+            <span class="wm-status wm-tone-ok"><span class="wm-dot"></span>clean</span>
+            {% else %}
+            <span class="wm-status wm-tone-warn"><span class="wm-dot"></span>{{ r.dirty_files | length }} dirty</span>
+            {% endif %}
+            {% if r.pushed %}
+            <span class="wm-status wm-tone-ok"><span class="wm-dot"></span>pushed</span>
+            {% else %}
+            <span class="wm-status wm-tone-err"><span class="wm-dot"></span>{{ r.unpushed_count }} unpushed</span>
+            {% endif %}
+          </span>
+        </div>
+        {% if r.commits %}
+        <ul class="wm-commits">
+          {% for c in r.commits %}
+          <li>
+            <button type="button" class="wm-sha wm-sha-btn" data-copy="{{ c.sha }}" title="Copy full commit SHA">{{ c.short_sha or c.sha[:7] }}</button>
+            <span>{{ c.message }}</span>
+          </li>
+          {% endfor %}
+        </ul>
+        {% endif %}
+        {% if r.dirty_files %}
+        <p class="wm-small wm-faint" style="margin: 0.35rem 0 0;">Uncommitted: <span class="wm-mono">{{ r.dirty_files[:8] | join(", ") }}</span></p>
+        {% endif %}
+      </div>
+      {% endif %}
+      {% endfor %}
+    </div>
+  </section>
+  {% endif %}
+
+  {% if rep.work_units %}
+  <section class="wm-report-section">
+    <p class="wm-section-label">Work Units ({{ rep.work_units | length }})</p>
+    <div class="wm-table-scroll">
+      <table class="wm-table wm-report-table">
+        <thead>
+          <tr>
+            <th>Target</th>
+            <th>Status</th>
+            <th>Stage</th>
+            <th>Commit</th>
+            <th>Cost</th>
+            <th>Outcome</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for wu in rep.work_units %}
+          <tr>
+            <td class="wm-mono">{{ wu.domain }}{% if wu.target %}/{{ wu.target }}{% endif %}</td>
+            <td>{{ ui.status(wu.status) }}</td>
+            <td class="wm-mono wm-faint">{{ wu.stage }}</td>
+            <td>
+              {% if wu.commit_sha %}
+              <button type="button" class="wm-sha wm-sha-btn" data-copy="{{ wu.commit_sha }}" title="Copy commit SHA">{{ wu.short_sha or wu.commit_sha[:7] }}</button>
+              {% else %}
+              <span class="wm-faint">-</span>
+              {% endif %}
+            </td>
+            <td class="wm-mono">{{ wu.usd_cost | usd2 }}</td>
+            <td class="wm-small">{{ wu.summary or "-" }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  {% endif %}
+
+  {% if rep.follow_ups %}
+  <section class="wm-report-section">
+    <p class="wm-section-label">Follow-ups</p>
+    <ul class="wm-report-list">
+      {% for item in rep.follow_ups %}
+      <li>{{ item }}</li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endif %}
+  {% endif %}
+</div>

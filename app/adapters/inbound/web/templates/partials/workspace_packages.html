@@ -1,0 +1,64 @@
+{% import "partials/_ui.html" as ui %}
+<div id="workspace-packages">
+  {% set pkgs = pkg_data.packages %}
+  {% if not pkgs %}
+  <div class="wm-empty">{{ ui.icon("folder", 20) }}<span>No packages match the current filter.</span></div>
+  {% else %}
+  <div class="table-wrapper" tabindex="0" role="region" aria-label="Workspace packages">
+    <table>
+      <thead>
+        <tr>
+          <th>Package</th>
+          <th>Group</th>
+          <th>Manifest</th>
+          <th>Built</th>
+          <th>Status</th>
+          <th class="wm-num">Artifact</th>
+          <th class="wm-num"><span class="visually-hidden">Actions</span></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for p in pkgs %}
+        <tr>
+          <td>
+            <div class="wm-title-cell">
+              <span class="wm-mono" style="font-weight: 600;">{{ p.name }}</span>
+              {% if p.description %}<span class="wm-sub">{{ p.description | compact(72) }}</span>{% endif %}
+            </div>
+          </td>
+          <td>{% if p.group %}<span class="wm-chip wm-mono">{{ p.group }}</span>{% else %}<span class="wm-faint">—</span>{% endif %}</td>
+          <td class="wm-mono">{{ p.manifest_version or "—" }}</td>
+          <td class="wm-mono">
+            {% if p.built %}
+            <span>{{ p.built_version }}{% if p.built_release %}-{{ p.built_release }}{% endif %}</span>
+            {% else %}
+            <span class="wm-faint">—</span>
+            {% endif %}
+          </td>
+          <td>{{ ui.status(p.build_status) }}</td>
+          <td class="wm-num wm-mono wm-small wm-muted">
+            {% if p.built %}
+            <span title="{{ p.built_filename }}">{{ p.built_size_bytes | bytes_fmt }}</span>
+            {% else %}
+            <span class="wm-faint">—</span>
+            {% endif %}
+          </td>
+          <td class="wm-num wm-nowrap">
+            <button type="button"
+                    class="wm-btn-ghost wm-btn-sm"
+                    title="Run just pkg::build {{ p.name }}"
+                    hx-post="/api/workspace/just/run"
+                    hx-vals='{{ {"recipe": "pkg::build", "param_pkg_name": p.name} | tojson }}'
+                    hx-target="#workspace-job-detail"
+                    hx-swap="outerHTML"
+                    x-on:click="tab = 'just'">
+              {{ ui.icon("play", 12) }} Build
+            </button>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>

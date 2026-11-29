@@ -1,6 +1,6 @@
 {% import "partials/_ui.html" as ui %}
 {%- set st = task.status.value -%}
-{%- set resumable = st in ["PAUSED", "PAUSED_BUDGET", "FAILED", "CANCELLED"] -%}
+{%- set resumable = st in ["PAUSED", "PAUSED_BUDGET", "BLOCKED", "FAILED", "CANCELLED"] -%}
 <header id="session-header" class="wm-session-header">
   <div class="wm-row-between">
     <div class="wm-session-title wm-grow">
@@ -12,6 +12,13 @@
     </div>
 
     <div class="wm-page-actions">
+      {% if has_completion_report %}
+      <button type="button" class="wm-btn-ghost wm-btn-sm"
+              command="show-modal" commandfor="completion-report-dialog">
+        {{ ui.icon("activity", 13) }} Report
+        {% if completion_report and completion_report.blockers %}<span class="wm-count wm-tone-warn">{{ completion_report.blockers | length }}</span>{% endif %}
+      </button>
+      {% endif %}
       <button type="button" class="wm-btn-ghost wm-btn-sm" x-on:click="diffOpen = !diffOpen"
               x-bind:aria-expanded="diffOpen" aria-controls="wm-diff-drawer">
         {{ ui.icon("git", 13) }} Diff &amp; review
@@ -20,7 +27,7 @@
       {% if resumable %}
       <button type="button" class="wm-btn-sm"
               hx-post="/api/sessions/{{ task.id }}/resume" hx-target="#session-header" hx-swap="outerHTML">{{ ui.icon("play", 13) }} Resume</button>
-      {% elif not task.status.is_terminal %}
+      {% elif not task.status.is_terminal and st != "IDLE" %}
       <button type="button" class="wm-btn-ghost wm-btn-sm"
               hx-post="/api/sessions/{{ task.id }}/pause" hx-target="#session-header" hx-swap="outerHTML">{{ ui.icon("pause", 13) }} Pause</button>
       {% endif %}
@@ -91,7 +98,14 @@
   <div class="wm-banner wm-tone-warn">{{ ui.icon("message") }}<span class="wm-grow">The agent is waiting for your answer — see the conversation panel.</span></div>
   {% elif st == "READY_FOR_REVIEW" %}
   <div class="wm-banner wm-tone-warn">{{ ui.icon("git") }}<span class="wm-grow">Changes are ready for review.</span>
+    {% if has_completion_report %}<button type="button" class="wm-btn-ghost wm-btn-sm" command="show-modal" commandfor="completion-report-dialog">Report</button>{% endif %}
     <button type="button" class="wm-btn-sm" x-on:click="diffOpen = true">Review diff</button></div>
+  {% elif st == "BLOCKED" %}
+  <div class="wm-banner wm-tone-err">{{ ui.icon("alert") }}<span class="wm-grow">Session is blocked and needs attention before it can complete.</span>
+    {% if has_completion_report %}<button type="button" class="wm-btn-ghost wm-btn-sm" command="show-modal" commandfor="completion-report-dialog">View report</button>{% endif %}</div>
+  {% elif st == "COMPLETED" and has_completion_report %}
+  <div class="wm-banner wm-tone-ok">{{ ui.icon("check") }}<span class="wm-grow">Session completed.</span>
+    <button type="button" class="wm-btn-ghost wm-btn-sm" command="show-modal" commandfor="completion-report-dialog">View completion report</button></div>
   {% elif st == "PAUSED_BUDGET" %}
   <div class="wm-banner wm-tone-err">{{ ui.icon("budget") }}<span class="wm-grow">Paused: session budget exhausted. Grant more USD from the budget pill to continue.</span></div>
   {% endif %}

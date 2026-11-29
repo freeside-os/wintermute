@@ -72,16 +72,14 @@ def test_agent_instructions_autoresolve_override_and_sdk_default(tmp_path: Path)
     repo_cfg = load_config(workspace_root=repo_root)
 
     # 1. Auto-resolves wintermute/agents/<role>.md frontmatter + body when agent_file is omitted
-    assert "coordinator" in repo_cfg.agents
+    assert "orchestrator" in repo_cfg.agents
     assert "troubleshooter" in repo_cfg.agents
     assert "doc_writer" in repo_cfg.agents
-    assert "researcher" in repo_cfg.agents["coordinator"].allowed_subagents
-    assert "escalate_to_tech_lead" in repo_cfg.agents["coordinator"].allowed_tools
-    assert "dispatch_work_unit" in repo_cfg.agents["tech_lead"].allowed_tools
-    assert repo_cfg.agents["tech_lead"].allowed_subagents == ()
-    assert repo_cfg.agents["coordinator"].thinking_level == "low"
-    assert repo_cfg.agents["tech_lead"].thinking_level == "high"
-    assert repo_cfg.agents["tech_lead"].compaction_token_threshold == 60_000
+    assert "researcher" in repo_cfg.agents["orchestrator"].allowed_subagents
+    assert "dispatch_work_unit" in repo_cfg.agents["orchestrator"].allowed_tools
+    assert "dispatch_work_units" in repo_cfg.agents["orchestrator"].allowed_tools
+    assert repo_cfg.agents["orchestrator"].thinking_level == "medium"
+    assert repo_cfg.agents["orchestrator"].compaction_token_threshold == 60_000
     assert repo_cfg.agents["researcher"].read_only is True
     assert "run_command" in repo_cfg.agents["researcher"].allowed_tools
     assert "run_command" not in repo_cfg.agents["researcher"].denied_tools
@@ -195,12 +193,12 @@ def test_sdk_capabilities_subagents_and_lightweight_openai(tmp_path: Path):
     repo_cfg = load_config(workspace_root=repo_root)
     harness = AntigravityHarnessAdapter(config=repo_cfg)
 
-    # 1. coordinator enables navigation builtins + ask_question + researcher subagent
+    # 1. orchestrator enables navigation builtins + ask_question + researcher subagent + compaction_config
     async def _dummy_interact(_qs):
         return []
 
     coord_cfg = harness.build_sdk_agent_config(
-        role=AgentRole.COORDINATOR,
+        role=AgentRole.ORCHESTRATOR,
         tools=[],
         worktree_path=str(repo_root),
         interaction_callback=_dummy_interact,
@@ -217,18 +215,6 @@ def test_sdk_capabilities_subagents_and_lightweight_openai(tmp_path: Path):
     assert subagent_names == {"researcher"}
     assert set(coord_cfg.capabilities.allowed_subagents or ()) == subagent_names
     assert coord_cfg.compaction_config.token_threshold == 60_000
-
-    # tech_lead has zero SubagentConfig overhead, uses neon + compaction_config
-    lead_cfg = harness.build_sdk_agent_config(
-        role=AgentRole.TECH_LEAD,
-        tools=[],
-        worktree_path=str(repo_root),
-        interaction_callback=_dummy_interact,
-    )
-    lead_enabled = set(lead_cfg.capabilities.enabled_tools or ())
-    assert types.BuiltinTools.INVOKE_SUBAGENT not in lead_enabled
-    assert lead_cfg.capabilities.enable_subagents is False
-    assert lead_cfg.compaction_config.token_threshold == 60_000
 
     # 2. LocalOpenAIAgentConfig with lightweight=True preserves role-specific enabled_tools
     from app.bootstrap.config import ModelProfile

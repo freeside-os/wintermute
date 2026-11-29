@@ -76,23 +76,23 @@ def test_just_ast_synthesis_and_role_domain_scoping(tmp_path: Path):
     assert researcher_names == {
         "just_pkg_verify",
         "just_git_status",
-        "escalate_to_tech_lead",
+        "escalate_to_orchestrator",
         "http_fetch",
     }
 
     # Role web/http_fetch permission checks:
-    # tech_lead and junior_coder allow search_web, read_url_content, and http_fetch;
-    # coordinator denies all three.
-    assert "http_fetch" in {t.__name__ for t in synth.get_tools_for(AgentRole.TECH_LEAD)}
+    # researcher and junior_coder allow search_web, read_url_content, and http_fetch;
+    # orchestrator denies all three and delegates web lookups to researcher.
+    assert "http_fetch" not in {t.__name__ for t in synth.get_tools_for(AgentRole.ORCHESTRATOR)}
+    assert "http_fetch" in {t.__name__ for t in synth.get_tools_for(AgentRole.RESEARCHER)}
     assert "http_fetch" in {t.__name__ for t in synth.get_tools_for(AgentRole.JUNIOR_CODER, domain="packages")}
-    assert "http_fetch" not in {t.__name__ for t in synth.get_tools_for(AgentRole.COORDINATOR)}
-    assert cfg.agents["tech_lead"].is_tool_allowed("search_web")
-    assert cfg.agents["tech_lead"].is_tool_allowed("read_url_content")
+    assert not cfg.agents["orchestrator"].is_tool_allowed("search_web")
+    assert not cfg.agents["orchestrator"].is_tool_allowed("read_url_content")
+    assert not cfg.agents["orchestrator"].is_tool_allowed("http_fetch")
+    assert cfg.agents["researcher"].is_tool_allowed("search_web")
+    assert cfg.agents["researcher"].is_tool_allowed("read_url_content")
     assert cfg.agents["junior_coder"].is_tool_allowed("search_web")
     assert cfg.agents["junior_coder"].is_tool_allowed("read_url_content")
-    assert not cfg.agents["coordinator"].is_tool_allowed("search_web")
-    assert not cfg.agents["coordinator"].is_tool_allowed("read_url_content")
-    assert not cfg.agents["coordinator"].is_tool_allowed("http_fetch")
 
     # Junior coder on packages sees pkg::* + git::* (no straylight::test and no reload tools)
     coder_tools = synth.get_tools_for(AgentRole.JUNIOR_CODER, domain="packages")
@@ -110,11 +110,12 @@ def test_just_ast_synthesis_and_role_domain_scoping(tmp_path: Path):
     assert sig.parameters["pkg_name"].default is inspect.Parameter.empty
     assert sig.parameters["version"].default == "1.0.0"
 
-    # Tech lead sees read-only discovery tools + dispatch_work_unit + reload tools
-    lead_tools = synth.get_tools_for(AgentRole.TECH_LEAD)
+    # Orchestrator sees read-only discovery tools + dispatch_work_unit(s) + reload tools
+    lead_tools = synth.get_tools_for(AgentRole.ORCHESTRATOR)
     lead_map = {t.__name__: t for t in lead_tools}
     lead_names = set(lead_map)
     assert "dispatch_work_unit" in lead_names
+    assert "dispatch_work_units" in lead_names
     assert "reload_just_tools" in lead_names
     assert "reload_wintermute_config" in lead_names
     assert "just_pkg_build" not in lead_names

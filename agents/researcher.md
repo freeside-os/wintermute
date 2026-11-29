@@ -6,7 +6,7 @@ skills:
   - packages-audit
 allowed_tools:
   - "@read_only"
-  - escalate_to_tech_lead
+  - escalate_to_orchestrator
   - search_memory
   - view_file
   - list_directory

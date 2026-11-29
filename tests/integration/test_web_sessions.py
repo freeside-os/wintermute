@@ -59,7 +59,7 @@ def _make_web_container(tmp_path: Path) -> tuple[AppContainer, dict[str, Any]]:
     async def turn_runner(ctx: dict[str, Any]) -> StageTurnResult:
         role: AgentRole = ctx["role"]
         usage = TokenUsage(prompt_tokens=400, candidate_tokens=150, total_tokens=550)
-        if state["ask_hitl"] and role == AgentRole.COORDINATOR:
+        if state["ask_hitl"] and role == AgentRole.ORCHESTRATOR:
             state["ask_hitl"] = False
             icb = ctx.get("interaction_callback")
             assert icb is not None
@@ -83,7 +83,7 @@ def _make_web_container(tmp_path: Path) -> tuple[AppContainer, dict[str, Any]]:
             target_md.parent.mkdir(parents=True, exist_ok=True)
             target_md.write_text("# Docs Updated\n", encoding="utf-8")
             return StageTurnResult(response_text="Updated README.", usage=usage, files_modified=True)
-        if role == AgentRole.COORDINATOR:
+        if role == AgentRole.ORCHESTRATOR:
             for tool in ctx["tools"]:
                 if getattr(tool, "__name__", "") == "dispatch_work_unit":
                     msg = await tool(domain="docs", pipeline_template="standard_change", fast_path=True)
@@ -535,5 +535,120 @@ async def test_web_sse_stream_exits_cleanly_on_event_bus_close(tmp_path: Path) -
         container.event_bus.close()
         await asyncio.wait_for(asgi_task, timeout=2.0)
         assert container.event_bus.subscriber_count(t.id) == 0
+    finally:
+        await app.stop()
+
+
+@pytest.mark.asyncio
+async def test_web_event_wu_labels_distinct_logs_and_clear_report_on_resume(tmp_path: Path) -> None:
+    from app.domain.models import Task, TaskStatus, WorkUnit
+
+    container, _ = _make_web_container(tmp_path)
+    app = create_app(
+        container=container,
+        sync_pricing=False,
+        enable_telemetry_middleware=False,
+        start_scheduler=False,
+    )
+    await app.start()
+    try:
+        client = TestClient(app)
+        t = Task(
+            id="session_ui_checks",
+            title="Multi WU checks",
+            prompt="Multi WU checks",
+            domain="packages",
+            status=TaskStatus.BLOCKED,
+            completion_report={
+                "generated_at": "2026-11-29T12:00:00Z",
+                "status": "BLOCKED",
+                "summary": "Old blocked report",
+                "blockers": ["uncommitted file"],
+                "total_usd": 1.23,
+                "total_tokens": 1000,
+            },
+        )
+        await container.storage.upsert_task(t)
+
+        wu1 = WorkUnit(
+            id="wu_pkg_alpha",
+            task_id=t.id,
+            title="alpha",
+            domain="packages",
+            target="alpha",
+            status="COMPLETED",
+        )
+        wu2 = WorkUnit(
+            id="wu_pkg_beta",
+            task_id=t.id,
+            title="beta",
+            domain="packages",
+            target="beta",
+            status="COMPLETED",
+        )
+        await container.storage.upsert_work_unit(wu1)
+        await container.storage.upsert_work_unit(wu2)
+
+        await container.storage.append_event(
+            TaskEvent(
+                id="evt_wu1",
+                task_id=t.id,
+                source="pipeline_engine",
+                event_type="STAGE_STARTED",
+                content="[wu_pkg_alpha] Entering stage 'static_verify'",
+                metadata={"work_unit_id": wu1.id},
+            )
+        )
+        await container.storage.append_event(
+            TaskEvent(
+                id="evt_wu2",
+                task_id=t.id,
+                source="pipeline_engine",
+                event_type="STAGE_STARTED",
+                content="[wu_pkg_beta] Entering stage 'sandbox_build'",
+                metadata={"work_unit_id": wu2.id},
+            )
+        )
+        await container.storage.append_event(
+            TaskEvent(
+                id="evt_orch",
+                task_id=t.id,
+                source="single_agent_service",
+                event_type="TASK_BLOCKED",
+                content="Blocked by gate",
+                metadata={},
+            )
+        )
+
+        # 1. Event stream shows clickable work unit labels & orchestrator
+        detail_r = await client.get(f"/sessions/{t.id}")
+        assert detail_r.status == 200
+        html = await detail_r.text()
+        assert 'data-wu-key="wu_pkg_alpha" data-wu-label="alpha"' in html
+        assert 'data-wu-key="wu_pkg_beta" data-wu-label="beta"' in html
+        assert 'data-wu-key="orchestrator" data-wu-label="orchestrator"' in html
+        assert 'is-wu-filter' in html
+        assert 'loadLogs(' not in html
+        assert "Old blocked report" in html
+
+        # 2. Work unit logs fall back to distinct WU events when pkg::logs fails
+        async def _failing_pkg_logs(validator: str, **_kwargs: Any) -> tuple[bool, str]:
+            return False, f"No build logs found for package '{_kwargs.get('target')}'"
+
+        container.just_tools.run_validator = _failing_pkg_logs  # type: ignore[method-assign]
+        logs1 = (await (await client.get(f"/api/work-units/{wu1.id}/logs")).json())["logs"]
+        logs2 = (await (await client.get(f"/api/work-units/{wu2.id}/logs")).json())["logs"]
+        assert "wu_pkg_alpha" in logs1 and "wu_pkg_beta" not in logs1
+        assert "wu_pkg_beta" in logs2 and "wu_pkg_alpha" not in logs2
+        assert "No build logs found" not in logs1
+
+        # 3. Resuming clears the previous completion report
+        resumed = await container.scheduler.resume_session(t.id)
+        assert resumed.completion_report is None
+        detail_after = await client.get(f"/sessions/{t.id}")
+        assert detail_after.status == 200
+        html_after = await detail_after.text()
+        assert "Old blocked report" not in html_after
+        assert "No completion report available yet." in html_after
     finally:
         await app.stop()

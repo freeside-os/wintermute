@@ -45,7 +45,7 @@ class StageTurnResult:
 StopGateCallback = Callable[[str, int], Awaitable[tuple[bool, str]]]
 EventCallback = Callable[[str, dict[str, Any]], None]
 InteractionCallback = Callable[[list[dict[str, Any]]], Awaitable[list[str]]]
-PreWriteCallback = Callable[[str], Awaitable[None]]
+PreWriteCallback = Callable[[str], Awaitable[str | None]]
 
 
 @runtime_checkable
@@ -248,6 +248,26 @@ class WorktreePort(Protocol):
         self, task_id: str, *, strategy: str = "ff"
     ) -> list[dict[str, Any]]: ...
 
+    async def verify_git_completion(
+        self, task_id: str, sub_repos: Sequence[str] | None = None
+    ) -> dict[str, Any]: ...
+
+    async def push_worktree(
+        self,
+        task_id: str,
+        *,
+        remote: str = "origin",
+        sub_repos: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]: ...
+
+    async def push_main(
+        self,
+        task_id: str,
+        repos: Sequence[str],
+        *,
+        remote: str = "origin",
+    ) -> list[dict[str, Any]]: ...
+
     async def list_disk_worktrees(self) -> list[dict[str, Any]]: ...
 
     async def cleanup_worktree(
@@ -269,7 +289,9 @@ class JustToolProviderPort(Protocol):
         dispatch_callback: Callable[..., Awaitable[str]] | None = None,
         escalate_callback: Callable[..., Awaitable[str]] | None = None,
         resolve_callback: Callable[..., Awaitable[str]] | None = None,
+        commit_verified_callback: Callable[..., Awaitable[str]] | None = None,
         status_callback: Callable[..., Awaitable[str]] | None = None,
+        complete_session_callback: Callable[..., Awaitable[str]] | None = None,
         event_callback: EventCallback | None = None,
     ) -> list[Callable[..., Any]]: ...
 
@@ -280,5 +302,6 @@ class JustToolProviderPort(Protocol):
         task_id: str,
         domain: str,
         target: str | None = None,
+        work_unit_id: str | None = None,
     ) -> tuple[bool, str]: ...
 

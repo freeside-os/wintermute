@@ -5,12 +5,12 @@
 {% block content %}
 {%- set default_diff_open = task.status.value == "READY_FOR_REVIEW" -%}
 <div class="wm-session" style="display: contents;"
-     x-data="wmSession({ taskId: '{{ task.id }}', defaultWu: '{{ default_wu }}', defaultDiffOpen: {{ 'true' if default_diff_open else 'false' }} })"
+     x-data="wmSession({ taskId: '{{ task.id }}', defaultWu: '{{ default_wu }}', defaultDiffOpen: {{ 'true' if default_diff_open else 'false' }}, waitingForInput: {{ 'true' if task.status.value == 'WAITING_FOR_INPUT' else 'false' }} })"
      x-on:keydown.escape.window="if (diffOpen && !['TEXTAREA', 'INPUT'].includes(document.activeElement?.tagName)) diffOpen = false">
 
   {% include "partials/session_header.html" %}
 
-  <div class="wm-session-body">
+  <div class="wm-session-body" x-bind:class="{ 'is-chat-collapsed': !chatOpen }">
     <aside class="wm-pane" aria-label="Work units">
       <div class="wm-pane-head">
         <h2>Work units <span class="wm-count">{{ work_units | length }}</span></h2>
@@ -20,18 +20,28 @@
 
     <section class="wm-pane wm-pane-center" aria-label="Work unit details">
       <div class="wm-pane-head">
-        <h2>{{ ui.icon("activity", 13) }} Work unit</h2>
+        <h2>{{ ui.icon("activity", 13) }} <span x-text="sel === 'orchestrator' ? 'Orchestrator' : 'Work unit'">{% if default_wu == 'orchestrator' %}Orchestrator{% else %}Work unit{% endif %}</span></h2>
       </div>
       <div class="wm-pane-body">
         {% include "partials/wu_details.html" %}
       </div>
     </section>
 
-    <aside class="wm-pane wm-pane-chat" aria-label="Conversation">
-      <div class="wm-pane-head" style="background: var(--wm-surface);">
+    <aside class="wm-pane wm-pane-chat" aria-label="Conversation" x-bind:class="{ 'is-collapsed': !chatOpen }">
+      <button type="button" class="wm-chat-rail" x-show="!chatOpen" x-cloak
+              x-on:click="toggleChat()" aria-label="Expand conversation" title="Expand conversation">
+        {{ ui.icon("chevron-left", 14) }}
+        {{ ui.icon("message", 14) }}
+        <span class="wm-chat-rail-label">Conversation</span>
+      </button>
+      <div class="wm-pane-head wm-pane-chat-head" style="background: var(--wm-surface);" x-show="chatOpen">
         <h2>{{ ui.icon("message", 13) }} Conversation</h2>
+        <button type="button" class="wm-btn-ghost wm-btn-icon wm-btn-sm"
+                x-on:click="toggleChat()" aria-label="Collapse conversation" title="Collapse conversation">{{ ui.icon("chevron-right", 14) }}</button>
       </div>
-      {% include "partials/session_chat.html" %}
+      <div class="wm-chat-body" x-show="chatOpen">
+        {% include "partials/session_chat.html" %}
+      </div>
     </aside>
 
     <div class="wm-diff-backdrop" x-show="diffOpen" {% if not default_diff_open %}x-cloak{% endif %}
@@ -59,6 +69,11 @@
       <span>Event stream</span>
       <span class="wm-count" x-text="total">{{ events | length }}</span>
       <span class="wm-count wm-tone-err" x-show="errors > 0" x-text="errors + ' errors'" x-cloak></span>
+      <button type="button" class="wm-filter-chip is-wu-filter" x-show="wuFilter" x-cloak
+              x-on:click.stop.prevent="clearWu()" title="Clear work unit filter">
+        <span x-text="wuFilterLabel"></span>
+        <span aria-hidden="true">×</span>
+      </button>
       <span class="wm-drawer-filters" x-on:click.stop.prevent>
         <template x-for="c in cats" :key="c.id">
           <button type="button" class="wm-filter-chip" :class="'wm-ev-' + c.id" :aria-pressed="!hidden[c.id]" x-on:click="toggle(c.id)">
@@ -70,12 +85,17 @@
     <div class="wm-events-stream" :class="classes()"
          hx-ext="sse" sse-connect="/api/sessions/{{ task.id }}/events?since={{ last_seq }}">
       <div style="display: none;" sse-swap="wintermute"></div>
-      <div id="wm-event-stream">
+      <div id="wm-event-stream" data-wu-labels='{{ wu_labels | tojson | forceescape }}' x-on:click="onStreamClick($event)">
         {% for seq, ev in events | reverse %}
         {% set cat = ev.event_type | event_cat %}
-        <div class="wm-event-line wm-ev-{{ cat }}" data-cat="{{ cat }}">
+        {% set ev_meta = ev.metadata or {} %}
+        {% set ev_wu_id = ev_meta.get("work_unit_id") %}
+        {% set ev_wu_label = wu_labels.get(ev_wu_id, ev_meta.get("work_unit_target") or ev_wu_id) if ev_wu_id else ("orchestrator" if ev.source == "single_agent_service" or ev_meta.get("role") == "orchestrator" else "") %}
+        {% set ev_wu_key = ev_wu_id or ("orchestrator" if ev_wu_label == "orchestrator" else "") %}
+        <div class="wm-event-line wm-ev-{{ cat }}" data-cat="{{ cat }}" data-wu="{{ ev_wu_key }}">
           <span class="wm-faint" title="{{ ev.timestamp }}" data-local-time="{{ ev.timestamp }}">{{ (ev.timestamp | ts)[11:] }}</span>
           <span class="wm-ev-type">{{ ev.event_type }}</span>
+          <span class="wm-ev-wu{% if ev_wu_id %} is-wu{% endif %}"{% if ev_wu_key %} data-wu-key="{{ ev_wu_key }}" data-wu-label="{{ ev_wu_label }}" title="Filter by {{ ev_wu_label }}{% if ev_wu_id %} ({{ ev_wu_id }}){% endif %}"{% endif %}>{{ ev_wu_label or "—" }}</span>
           <span>{{ ev.content | compact(400) }}</span>
         </div>
         {% endfor %}
@@ -83,6 +103,23 @@
     </div>
   </details>
 </div>
+
+<dialog id="completion-report-dialog" class="wm-report-dialog" closedby="any" aria-labelledby="completion-report-title">
+  <article>
+    <header>
+      <h2 id="completion-report-title">{{ ui.icon("activity", 15) }} Completion report</h2>
+      <div class="wm-row" style="gap: 0.4rem;">
+        <button type="button" class="wm-btn-ghost wm-btn-sm"
+                hx-get="/sessions/{{ task.id }}?partial=report" hx-target="#completion-report-body" hx-swap="outerHTML">{{ ui.icon("refresh", 13) }} Refresh</button>
+        <button type="button" class="wm-btn-ghost wm-btn-icon wm-btn-sm" command="close" commandfor="completion-report-dialog" aria-label="Close" title="Close (Esc)">{{ ui.icon("x", 14) }}</button>
+      </div>
+    </header>
+    {% include "partials/completion_report.html" %}
+    <footer>
+      <button type="button" class="wm-btn-ghost" command="close" commandfor="completion-report-dialog">Close</button>
+    </footer>
+  </article>
+</dialog>
 
 <dialog id="rename-session-dialog" aria-labelledby="rename-session-title">
   <article>

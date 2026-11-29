@@ -263,6 +263,33 @@ def _dirty_files_for_work_unit(diff_text: str, work_unit: WorkUnit) -> list[str]
     return repo_paths
 
 
+def _unresolved_work_units(work_units: Sequence[WorkUnit]) -> list[WorkUnit]:
+    """Return non-COMPLETED WorkUnits not superseded by a COMPLETED unit for the same (domain, target)."""
+    completed_keys = {
+        (w.domain, normalize_work_unit_target(w.domain, w.target))
+        for w in work_units
+        if w.status == "COMPLETED"
+    }
+    unresolved: list[WorkUnit] = []
+    for wu in work_units:
+        if wu.status == "COMPLETED":
+            continue
+        key = (wu.domain, normalize_work_unit_target(wu.domain, wu.target))
+        if wu.status == "ESCALATED" and key in completed_keys:
+            continue
+        unresolved.append(wu)
+    return unresolved
+
+
+def _parse_report_bullets(raw: str) -> list[str]:
+    items: list[str] = []
+    for line in (raw or "").splitlines():
+        cleaned = line.strip().lstrip("-*•").strip()
+        if cleaned:
+            items.append(cleaned)
+    return items
+
+
 def format_work_unit_ledger(
     work_units: Sequence[WorkUnit], *, worktree_status: str = ""
 ) -> str:
@@ -417,6 +444,16 @@ class SingleAgentService:
             resolved_complexity = "complex"
         else:
             resolved_complexity = "simple"
+
+        # Use single-edit `standard_change` instead of two-stage `tdd_coding` for simple code fixes
+        # unless an explicit pipeline_template was requested, avoiding unnecessary write_tests -> implement splits.
+        if (
+            not inferred_template
+            and resolved_tpl.name == "tdd_coding"
+            and resolved_complexity == "simple"
+            and "standard_change" in self._config.pipeline.templates
+        ):
+            resolved_tpl = self._config.pipeline.templates["standard_change"]
 
         resolved_target = normalize_work_unit_target(
             resolved_domain, target or _infer_target(clean_prompt, resolved_domain)
@@ -914,7 +951,7 @@ class SingleAgentService:
 
         summary = work_unit.summary or outcome.escalation_reason or "Completed."
         if outcome.escalated_to_tech_lead:
-            lead_summary, recovery_units, resolved_noop = await self._run_tech_lead_escalation(
+            lead_summary, recovery_units, resolved_noop = await self._run_orchestrator_escalation(
                 task,
                 work_unit,
                 outcome.escalation_reason,
@@ -923,7 +960,7 @@ class SingleAgentService:
                 interaction_callback=interaction_callback,
                 event_callback=event_callback,
             )
-            stage_history.append("tech_lead_escalation")
+            stage_history.append("orchestrator_escalation")
             if resolved_noop:
                 final_outcomes = [
                     PipelineRunResult(
@@ -1029,7 +1066,7 @@ class SingleAgentService:
             if task.status == TaskStatus.PAUSED_BUDGET:
                 return [outcome], [f"[{label}] Paused on budget: {outcome.escalation_reason}"], local_history
             if allow_recovery and outcome.escalated_to_tech_lead:
-                lead_note, recovery_units, resolved_noop = await self._run_tech_lead_escalation(
+                lead_note, recovery_units, resolved_noop = await self._run_orchestrator_escalation(
                     task,
                     wu,
                     outcome.escalation_reason,
@@ -1038,7 +1075,7 @@ class SingleAgentService:
                     interaction_callback=interaction_callback,
                     event_callback=event_callback,
                 )
-                local_history.append("tech_lead_escalation")
+                local_history.append("orchestrator_escalation")
                 if resolved_noop:
                     resolved_outcome = PipelineRunResult(
                         completed=True,
@@ -1119,6 +1156,18 @@ class SingleAgentService:
             fast_path: bool = False,
         ) -> str:
             normalized_target = normalize_work_unit_target(domain, target)
+            eff_complexity = complexity or default_complexity
+            resolved_tpl_name = (
+                pipeline_template
+                or self._config.resolve_template_for_domain(domain).name
+            )
+            if (
+                not pipeline_template
+                and resolved_tpl_name == "tdd_coding"
+                and eff_complexity == "simple"
+                and "standard_change" in self._config.pipeline.templates
+            ):
+                resolved_tpl_name = "standard_change"
             wu = WorkUnit(
                 id=new_id("wu"),
                 task_id=task.id,
@@ -1129,9 +1178,8 @@ class SingleAgentService:
                 ),
                 domain=domain,
                 target=normalized_target,
-                pipeline_template=pipeline_template
-                or self._config.resolve_template_for_domain(domain).name,
-                complexity=complexity or default_complexity,
+                pipeline_template=resolved_tpl_name,
+                complexity=eff_complexity,
                 skills=list(skills or default_skills),
                 prompt=prompt or task.prompt,
             )
@@ -1176,6 +1224,178 @@ class SingleAgentService:
             return format_work_unit_ledger(units, worktree_status=wt_status)
 
         return _on_status
+
+    def _make_complete_session_callback(
+        self,
+        task: Task,
+        *,
+        report_holder: dict[str, Any],
+        event_callback: EventCallback | None = None,
+    ) -> Any:
+        async def _on_complete(
+            *,
+            summary: str,
+            highlights: str = "",
+            follow_ups: str = "",
+            land_to_main: bool = False,
+        ) -> str:
+            clean_summary = (summary or "").strip() or "Session completed."
+            report_holder["summary"] = clean_summary
+            report_holder["highlights"] = _parse_report_bullets(highlights)
+            report_holder["follow_ups"] = _parse_report_bullets(follow_ups)
+            report_holder["land_to_main"] = bool(land_to_main)
+            git_check, push_results = await self._verify_and_push_worktree(
+                task.id, auto_push=True
+            )
+            report_holder["git_check"] = git_check
+            report_holder["push_results"] = push_results
+            all_wus = await self._storage.list_work_units(task.id)
+            incomplete_wus = _unresolved_work_units(all_wus)
+            blockers = list(git_check.get("blockers") or [])
+            for wu in incomplete_wus:
+                blockers.append(
+                    f"WorkUnit {wu.id} ({wu.domain}/{wu.target or 'general'}) is {wu.status}"
+                )
+            if event_callback is not None:
+                event_callback(
+                    "COMPLETION_REPORT_SUBMITTED",
+                    {
+                        "summary": clean_summary[:300],
+                        "git_ok": bool(git_check.get("ok", True)),
+                        "blocker_count": len(blockers),
+                    },
+                )
+            if blockers:
+                return (
+                    "Completion report recorded, but completion gate found blockers:\n- "
+                    + "\n- ".join(blockers)
+                )
+            branch = task.branch_name or f"wintermute/{task.id}"
+            if land_to_main or not task.review_gate:
+                return (
+                    f"Completion report recorded. All changes are committed on `{branch}` "
+                    "and will be automatically merged and pushed to `origin/main` as this turn finalizes."
+                )
+            return (
+                f"Completion report recorded. All changes are committed and pushed to `origin/{branch}` "
+                "(awaiting Approve & Land to merge into `main`)."
+            )
+
+        return _on_complete
+
+    async def _verify_and_push_worktree(
+        self, task_id: str, *, auto_push: bool = True
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        verify_fn = getattr(self._worktree, "verify_git_completion", None)
+        push_fn = getattr(self._worktree, "push_worktree", None)
+        default_check: dict[str, Any] = {
+            "ok": True,
+            "has_changes": False,
+            "dirty_repos": [],
+            "unpushed_repos": [],
+            "repos": [],
+            "blockers": [],
+        }
+        if verify_fn is None:
+            return default_check, []
+        try:
+            git_check = await verify_fn(task_id)
+        except Exception:
+            return default_check, []
+
+        push_results: list[dict[str, Any]] = []
+        if auto_push and push_fn is not None and git_check.get("unpushed_repos"):
+            # Push repos that have commits on the session branch (skip repos with dirty uncommitted files
+            # only if you want strict cleanliness, or push their committed HEAD and still report dirty blockers).
+            try:
+                push_results = await push_fn(task_id)
+                git_check = await verify_fn(task_id)
+            except Exception as exc:
+                push_results = [
+                    {
+                        "repo": "worktree",
+                        "branch": f"wintermute/{task_id}",
+                        "remote": "origin",
+                        "pushed": False,
+                        "skipped": False,
+                        "commits": 0,
+                        "message": str(exc),
+                    }
+                ]
+            for pr in push_results:
+                if not pr.get("pushed") and not pr.get("skipped"):
+                    msg = f"{pr.get('repo')}: push failed ({pr.get('message')})"
+                    if msg not in git_check["blockers"]:
+                        git_check["blockers"].append(msg)
+                        git_check["ok"] = False
+        return git_check, push_results
+
+    async def _build_completion_report(
+        self,
+        task: Task,
+        *,
+        summary: str,
+        work_units: Sequence[WorkUnit],
+        git_check: dict[str, Any],
+        push_results: Sequence[dict[str, Any]] = (),
+        coordinator_report: dict[str, Any] | None = None,
+        blockers: Sequence[str] = (),
+        landed: bool = False,
+    ) -> dict[str, Any]:
+        total_usd, usage, _, per_wu_costs, _ = await self.get_task_detailed_cost_breakdown(
+            task.id
+        )
+        # Strip any appended markdown ledger table from the narrative summary
+        clean_summary = summary.split("### WorkUnit Status Ledger", 1)[0].strip()
+        narrative = (
+            (coordinator_report.get("summary") or "").strip()
+            if coordinator_report
+            else ""
+        ) or clean_summary or "Session finished."
+
+        wu_rows: list[dict[str, Any]] = []
+        for wu in work_units:
+            wu_usd, wu_tokens = per_wu_costs.get(wu.id, (0.0, 0))
+            norm_target = normalize_work_unit_target(wu.domain, wu.target) or wu.target or ""
+            first_line = ""
+            if wu.summary:
+                lines = [ln.strip() for ln in wu.summary.splitlines() if ln.strip()]
+                first_line = " ".join(lines[:2])[:160]
+            wu_rows.append(
+                {
+                    "id": wu.id,
+                    "title": wu.title,
+                    "domain": wu.domain,
+                    "target": norm_target,
+                    "status": wu.status or "PENDING",
+                    "stage": wu.current_stage_name or "-",
+                    "commit_sha": wu.commit_sha or "",
+                    "short_sha": wu.commit_sha[:7] if wu.commit_sha else "",
+                    "summary": first_line,
+                    "usd_cost": round(wu_usd, 6),
+                    "total_tokens": wu_tokens,
+                }
+            )
+
+        return {
+            "generated_at": utcnow_iso(),
+            "status": task.status.value,
+            "summary": narrative,
+            "highlights": list(coordinator_report.get("highlights") or [])
+            if coordinator_report
+            else [],
+            "follow_ups": list(coordinator_report.get("follow_ups") or [])
+            if coordinator_report
+            else [],
+            "branch": task.branch_name or f"wintermute/{task.id}",
+            "landed": landed,
+            "git": git_check,
+            "push_results": list(push_results),
+            "work_units": wu_rows,
+            "blockers": list(blockers),
+            "total_usd": round(total_usd, 6),
+            "total_tokens": usage.total_tokens,
+        }
 
     def _make_resolve_callback(
         self,
@@ -1288,6 +1508,156 @@ class SingleAgentService:
 
         return _on_resolve
 
+    def _make_commit_verified_callback(
+        self,
+        task: Task,
+        *,
+        default_work_unit: WorkUnit | None = None,
+        restrict_to_default: bool = False,
+        resolved_units: list[WorkUnit] | None = None,
+        event_callback: EventCallback | None = None,
+    ) -> Any:
+        async def _on_commit_verified(
+            *,
+            summary: str = "",
+            work_unit_id: str = "",
+            commit_message: str = "",
+        ) -> str:
+            target_wu: WorkUnit | None = None
+            clean_id = work_unit_id.strip()
+            if clean_id:
+                target_wu = await self._storage.get_work_unit(clean_id)
+                if target_wu is None:
+                    all_wus = await self._storage.list_work_units(task.id)
+                    target_wu = next(
+                        (
+                            w
+                            for w in all_wus
+                            if w.id == clean_id
+                            or w.target == clean_id
+                            or w.target == normalize_work_unit_target(w.domain, clean_id)
+                        ),
+                        None,
+                    )
+            if target_wu is None:
+                target_wu = default_work_unit
+            if target_wu is None:
+                all_wus = await self._storage.list_work_units(task.id)
+                target_wu = next(
+                    (w for w in all_wus if w.status != "COMPLETED"),
+                    all_wus[-1] if all_wus else None,
+                )
+            if target_wu is None:
+                return "No matching WorkUnit found to validate and commit."
+
+            if (
+                restrict_to_default
+                and default_work_unit is not None
+                and target_wu.id != default_work_unit.id
+            ):
+                return (
+                    f"Refusing to commit '{target_wu.id}' during escalation of "
+                    f"'{default_work_unit.id}'."
+                )
+
+            if target_wu.domain not in self._config.workspace.sub_repos:
+                return f"Domain '{target_wu.domain}' is not a git sub-repository."
+
+            diff_text = await self._worktree.get_git_diff(
+                task.id, sub_repos=[target_wu.domain]
+            )
+            dirty = _dirty_files_for_work_unit(diff_text, target_wu)
+            if not dirty:
+                return (
+                    f"No uncommitted changes found in '{target_wu.domain}' for '{target_wu.id}'. "
+                    "Use `resolve_work_unit` if no file changes are needed."
+                )
+
+            validators = list(
+                self._config.pipeline.domain_test_targets.get(target_wu.domain, ())
+            )
+            if target_wu.domain == "packages" and target_wu.target:
+                validators = ["pkg::verify", "pkg::resolve", "pkg::build"]
+
+            for validator in validators:
+                ok, out = await self._just_tools.run_validator(
+                    validator,
+                    task_id=task.id,
+                    domain=target_wu.domain,
+                    target=target_wu.target,
+                )
+                if not ok:
+                    compact_out = compact_command_output(out, max_chars=2000)
+                    return (
+                        f"Validation `{validator}` failed for '{target_wu.id}'; refusing to commit:\n"
+                        f"{compact_out}"
+                    )
+
+            clean_msg = (
+                commit_message.strip()
+                or f"wintermute({target_wu.domain}): {target_wu.title}"
+            )
+            sha = await self._worktree.commit_changes(
+                task.id,
+                clean_msg,
+                sub_repos=[target_wu.domain],
+                target=target_wu.target,
+            )
+            if not sha:
+                return f"Nothing was committed for '{target_wu.id}'."
+
+            now_ts = time.time()
+            target_wu.last_gate_passed_at = now_ts
+            target_wu.commit_sha = sha
+            target_wu.current_stage_name = "commit"
+            target_wu.status = "COMPLETED"
+            clean_summary = (
+                summary.strip()
+                or target_wu.summary
+                or f"Validated ({', '.join(validators) or 'clean'}) and committed {sha[:7]}."
+            )
+            target_wu.summary = clean_summary[:1000]
+            await self._storage.upsert_work_unit(target_wu)
+
+            # Also mark earlier escalated sibling WorkUnits targeting the exact same dirty repo/target
+            # as COMPLETED when the repo is now clean so stale blockers do not linger.
+            remaining_diff = await self._worktree.get_git_diff(
+                task.id, sub_repos=[target_wu.domain]
+            )
+            for sib in await self._storage.list_work_units(task.id):
+                if sib.id == target_wu.id or sib.status != "ESCALATED" or sib.domain != target_wu.domain:
+                    continue
+                if not _dirty_files_for_work_unit(remaining_diff, sib):
+                    sib.commit_sha = sha
+                    sib.current_stage_name = "commit"
+                    sib.status = "COMPLETED"
+                    sib.summary = f"Committed via {target_wu.id} ({sha[:7]})."
+                    await self._storage.upsert_work_unit(sib)
+
+            if resolved_units is not None and all(u.id != target_wu.id for u in resolved_units):
+                resolved_units.append(target_wu)
+            await self._storage.append_event(
+                TaskEvent(
+                    id=new_id("evt"),
+                    task_id=task.id,
+                    source="single_agent_service",
+                    event_type="WORK_UNIT_COMMITTED",
+                    content=f"[{target_wu.id}] Validated and committed ({sha})",
+                    metadata={"work_unit_id": target_wu.id, "commit_sha": sha},
+                )
+            )
+            if event_callback is not None:
+                event_callback(
+                    "WORK_UNIT_COMMITTED",
+                    {"work_unit_id": target_wu.id, "commit_sha": sha, "content": clean_summary},
+                )
+            return (
+                f"Validated ({', '.join(validators) or 'ok'}) and committed {target_wu.id} "
+                f"({target_wu.domain}/{target_wu.target or 'general'}) at `{sha[:7]}`."
+            )
+
+        return _on_commit_verified
+
     async def _execute_swarm_path(
         self,
         task: Task,
@@ -1300,8 +1670,7 @@ class SingleAgentService:
         use_worktree: bool | None = None,
         interaction_callback: InteractionCallback | None = None,
     ) -> tuple[list[WorkUnit], list[str], bool, str]:
-        has_coordinator = AgentRole.COORDINATOR.value in self._config.agents
-        route_mode = "coordinator" if has_coordinator else "tech_lead"
+        route_mode = "orchestrator"
         if event_callback:
             event_callback(
                 "route",
@@ -1320,15 +1689,26 @@ class SingleAgentService:
         lead_text = ""
         stage_history: list[str] = []
         resolved_this_turn: list[WorkUnit] = []
+        coordinator_report: dict[str, Any] = {}
         on_status = self._make_status_callback(task.id)
         on_resolve = self._make_resolve_callback(
             task,
             resolved_units=resolved_this_turn,
             event_callback=event_callback,
         )
+        on_commit_verified = self._make_commit_verified_callback(
+            task,
+            resolved_units=resolved_this_turn,
+            event_callback=event_callback,
+        )
+        on_complete_session = self._make_complete_session_callback(
+            task,
+            report_holder=coordinator_report,
+            event_callback=event_callback,
+        )
 
-        # On a fresh turn (no pending paused WorkUnits waiting to resume), let Coordinator
-        # converse, dispatch fast-path WorkUnits, or escalate complex asks to Tech Lead.
+        # On a fresh turn (no pending paused WorkUnits waiting to resume), let the unified
+        # Orchestrator converse, research, plan, and dispatch single or batched WorkUnits.
         if not queued_units or is_follow_up:
             dispatched_this_turn: list[WorkUnit] = []
             on_dispatch = self._make_dispatch_collector(
@@ -1338,87 +1718,26 @@ class SingleAgentService:
                 default_skills=route.skills,
                 fast_path_ids=fast_path_ids,
             )
-            escalated_to_lead = False
+            halted_reasons: list[dict[str, str]] = []
 
-            async def _on_escalate(
-                *,
-                brief: str,
-                domain: str = "",
-                target: str = "",
-            ) -> str:
-                nonlocal escalated_to_lead
-                escalated_to_lead = True
-                before_count = len(dispatched_this_turn)
-                effective_domain = domain.strip() or route.domain
-                effective_brief = (
-                    f"{brief.strip()}\n\nTarget hint: {target.strip()}"
-                    if target.strip()
-                    else brief.strip()
-                )
-                lead_reply = await self._run_tech_lead_decomposition(
-                    task,
-                    route,
-                    turn_prompt=effective_brief or turn_prompt,
-                    domain_override=effective_domain,
-                    is_follow_up=False,
-                    dispatch_callback=on_dispatch,
-                    resolve_callback=on_resolve,
-                    status_callback=on_status,
-                    model_override=model_override,
-                    conversation_id=None,
-                    use_worktree=use_worktree,
-                    interaction_callback=interaction_callback,
-                    event_callback=event_callback,
-                )
-                added = dispatched_this_turn[before_count:]
-                if added:
-                    summary_lines = [
-                        f"- {wu.id}: {wu.domain}/{wu.target or 'general'} ({wu.pipeline_template})"
-                        for wu in added
-                    ]
-                    return (
-                        f"Tech Lead dispatched {len(added)} WorkUnit(s):\n"
-                        + "\n".join(summary_lines)
-                        + (f"\n\nTech Lead notes: {lead_reply.strip()}" if lead_reply.strip() else "")
-                    )
-                return lead_reply.strip() or "Tech Lead completed without dispatching WorkUnits."
-
-            if has_coordinator:
-                stage_history.append("coordinator_turn")
-                lead_text = await self._run_coordinator_turn(
-                    task,
-                    route,
-                    turn_prompt=turn_prompt,
-                    is_follow_up=is_follow_up,
-                    existing_work_units=existing,
-                    dispatch_callback=on_dispatch,
-                    escalate_callback=_on_escalate,
-                    resolve_callback=on_resolve,
-                    status_callback=on_status,
-                    model_override=model_override,
-                    use_worktree=use_worktree,
-                    interaction_callback=interaction_callback,
-                    event_callback=event_callback,
-                )
-                if escalated_to_lead:
-                    stage_history.append("tech_lead_turn")
-            else:
-                stage_history.append("tech_lead_turn")
-                lead_text = await self._run_tech_lead_decomposition(
-                    task,
-                    route,
-                    turn_prompt=turn_prompt,
-                    is_follow_up=is_follow_up,
-                    existing_work_units=existing,
-                    dispatch_callback=on_dispatch,
-                    resolve_callback=on_resolve,
-                    status_callback=on_status,
-                    model_override=model_override,
-                    conversation_id=task.conversation_id,
-                    use_worktree=use_worktree,
-                    interaction_callback=interaction_callback,
-                    event_callback=event_callback,
-                )
+            stage_history.append("orchestrator_turn")
+            lead_text = await self._run_orchestrator_turn(
+                task,
+                route,
+                turn_prompt=turn_prompt,
+                is_follow_up=is_follow_up,
+                existing_work_units=existing,
+                dispatch_callback=on_dispatch,
+                resolve_callback=on_resolve,
+                commit_verified_callback=on_commit_verified,
+                status_callback=on_status,
+                complete_session_callback=on_complete_session,
+                model_override=model_override,
+                use_worktree=use_worktree,
+                interaction_callback=interaction_callback,
+                event_callback=event_callback,
+                halted_reasons=halted_reasons,
+            )
 
             if task.status == TaskStatus.PAUSED_BUDGET:
                 await self._finalize_task_status(task, [], lead_text)
@@ -1439,14 +1758,27 @@ class SingleAgentService:
                         for w in refreshed
                     ]
                     all_ok = all(o.completed for o in synth_outcomes)
-                    await self._finalize_task_status(task, synth_outcomes, summary)
+                    await self._finalize_task_status(
+                        task,
+                        synth_outcomes,
+                        summary,
+                        coordinator_report=coordinator_report or None,
+                        halted_reasons=halted_reasons,
+                    )
                     return refreshed, stage_history, all_ok, summary
-                # Conversational / planning turn without WorkUnit execution.
-                await self._finalize_task_status(task, [], summary)
-                return refreshed, stage_history, True, summary
+                # Conversational / planning turn without WorkUnit execution (or halted before dispatch).
+                await self._finalize_task_status(
+                    task,
+                    [],
+                    summary,
+                    coordinator_report=coordinator_report or None,
+                    halted_reasons=halted_reasons,
+                )
+                turn_ok = task.status not in {TaskStatus.BLOCKED, TaskStatus.FAILED}
+                return refreshed, stage_history, turn_ok, summary
             queued_units.extend(dispatched_this_turn)
         else:
-            stage_history.append("coordinator_turn" if has_coordinator else "tech_lead_turn")
+            stage_history.append("orchestrator_turn")
 
         outcomes, base_summary_batch = await self._execute_work_unit_batch(
             task,
@@ -1469,7 +1801,12 @@ class SingleAgentService:
             combined_summary = f"{base_summary}\n\n{ledger_report}"
         else:
             combined_summary = base_summary
-        await self._finalize_task_status(task, outcomes, combined_summary)
+        await self._finalize_task_status(
+            task,
+            outcomes,
+            combined_summary,
+            coordinator_report=coordinator_report or None,
+        )
         return all_work_units, stage_history, all_completed, combined_summary
 
     async def _invoke_orchestrator_turn(
@@ -1484,7 +1821,9 @@ class SingleAgentService:
         dispatch_callback: Any = None,
         escalate_callback: Any = None,
         resolve_callback: Any = None,
+        commit_verified_callback: Any = None,
         status_callback: Any = None,
+        complete_session_callback: Any = None,
         model_override: str | None = None,
         thinking_level_override: str | None = None,
         conversation_id: str | None = None,
@@ -1493,6 +1832,7 @@ class SingleAgentService:
         use_worktree: bool | None = None,
         interaction_callback: InteractionCallback | None = None,
         event_callback: EventCallback | None = None,
+        halted_reasons: list[dict[str, str]] | None = None,
     ) -> str:
         """Shared orchestrator execution helper for Coordinator and Tech Lead turns."""
         role_cfg = self._config.agents[role.value]
@@ -1518,7 +1858,9 @@ class SingleAgentService:
                 dispatch_callback=dispatch_callback,
                 escalate_callback=escalate_callback,
                 resolve_callback=resolve_callback,
+                commit_verified_callback=commit_verified_callback,
                 status_callback=status_callback,
+                complete_session_callback=complete_session_callback,
                 event_callback=event_callback,
             )
         )
@@ -1671,16 +2013,16 @@ class SingleAgentService:
             "MAX_TOTAL_TOKENS_EXCEEDED",
             "QUOTA_EXHAUSTED",
         }:
+            halt_info = {"stage": stage_name, "role": role.value, "stop_reason": normalized_stop}
+            if halted_reasons is not None:
+                halted_reasons.append(halt_info)
             if event_callback is not None:
-                event_callback(
-                    "STAGE_HALTED",
-                    {"stage": stage_name, "role": role.value, "stop_reason": normalized_stop},
-                )
+                event_callback("STAGE_HALTED", halt_info)
             notice = f"[Note: {role.value} turn halted early due to {normalized_stop}.]"
             return f"{turn.response_text}\n\n{notice}".strip()
         return turn.response_text
 
-    async def _run_coordinator_turn(
+    async def _run_orchestrator_turn(
         self,
         task: Task,
         route: RequestRoute,
@@ -1689,13 +2031,15 @@ class SingleAgentService:
         is_follow_up: bool = False,
         existing_work_units: Sequence[WorkUnit] = (),
         dispatch_callback: Any = None,
-        escalate_callback: Any = None,
         resolve_callback: Any = None,
+        commit_verified_callback: Any = None,
         status_callback: Any = None,
+        complete_session_callback: Any = None,
         model_override: str | None = None,
         use_worktree: bool | None = None,
         interaction_callback: InteractionCallback | None = None,
         event_callback: EventCallback | None = None,
+        halted_reasons: list[dict[str, str]] | None = None,
     ) -> str:
         verdict = await self._cost_controller.check_budget(task)
         if not verdict.allowed:
@@ -1720,30 +2064,39 @@ class SingleAgentService:
                 f"User follow-up in this session:\n{msg}{ledger_context}\n\n"
                 f"Respond directly if this is Q&A/clarification or status reporting, call "
                 f"`resolve_work_unit(summary=..., work_unit_id=...)` if confirming an escalated WorkUnit requires no changes, "
-                f"call `dispatch_work_unit(..., fast_path=True)` for a simple single-unit change, "
-                f"or gather key context and call `escalate_to_tech_lead(brief=...)` for complex planning."
+                f"call `commit_verified_work_unit(summary=..., work_unit_id=..., commit_message=...)` if valid uncommitted edits "
+                f"already exist in the worktree and need validation + commit, "
+                f"call `complete_session(summary=..., highlights=..., follow_ups=..., land_to_main=True|False)` when wrapping up "
+                f"the session (set `land_to_main=True` if the user asked to commit/land and push all changes to `main`), "
+                f"or call `dispatch_work_units(units_json=...)` / `dispatch_work_unit(..., fast_path=True|False)` when ready to execute work."
             )
         else:
             prompt = (
                 f"Session task ask (detected domains: {', '.join(route.sub_domains)}, "
                 f"suggested pipeline: {route.pipeline_template}, complexity: {route.complexity}):\n{msg}{ledger_context}\n\n"
-                f"You are the root Coordinator for this session:\n"
+                f"You are the unified Root Orchestrator for this session:\n"
                 f"- If this is a question, status check, or discussion, inspect concisely (or invoke `researcher` "
                 f"for broad reads) and reply directly without dispatching.\n"
                 f"- If it is a clear single-unit ask ready to execute, call `dispatch_work_unit(..., fast_path=True)`.\n"
-                f"- If it requires multi-repo/multi-package decomposition, architecture design, or resolving ambiguity, "
-                f"collect key facts and call `escalate_to_tech_lead(brief=...)` with a concise structured brief."
+                f"- For package-group upgrade requests, ALWAYS run `just_pkg_check_updates(group=...)` first to discover "
+                f"all outdated packages in 1 call (never read manifests or scrape URLs one-by-one), then dispatch all "
+                f"outdated packages in 1 call via `dispatch_work_units(units_json=..., default_domain=\"packages\", "
+                f"default_pipeline_template=\"package_lifecycle\", default_skills=\"packages-upgrade\")`.\n"
+                f"- For multi-repo or multi-component requests, inspect concisely and decompose directly into scoped "
+                f"`WorkUnit`s via `dispatch_work_units(units_json=...)` (for `packages`, each `target` must be a bare "
+                f"package name like `zlib`, NOT `packages/zlib`)."
             )
         return await self._invoke_orchestrator_turn(
             task,
-            role=AgentRole.COORDINATOR,
-            stage_name="coordinator",
+            role=AgentRole.ORCHESTRATOR,
+            stage_name="orchestrator",
             domain=route.domain,
             prompt=prompt,
             dispatch_callback=dispatch_callback,
-            escalate_callback=escalate_callback,
             resolve_callback=resolve_callback,
+            commit_verified_callback=commit_verified_callback,
             status_callback=status_callback,
+            complete_session_callback=complete_session_callback,
             model_override=model_override,
             conversation_id=task.conversation_id,
             persist_conversation_id=True,
@@ -1751,79 +2104,10 @@ class SingleAgentService:
             use_worktree=use_worktree,
             interaction_callback=interaction_callback,
             event_callback=event_callback,
+            halted_reasons=halted_reasons,
         )
 
-    async def _run_tech_lead_decomposition(
-        self,
-        task: Task,
-        route: RequestRoute,
-        *,
-        turn_prompt: str | None = None,
-        domain_override: str | None = None,
-        is_follow_up: bool = False,
-        existing_work_units: Sequence[WorkUnit] = (),
-        dispatch_callback: Any = None,
-        resolve_callback: Any = None,
-        status_callback: Any = None,
-        model_override: str | None = None,
-        conversation_id: str | None = None,
-        use_worktree: bool | None = None,
-        interaction_callback: InteractionCallback | None = None,
-        event_callback: EventCallback | None = None,
-    ) -> str:
-        verdict = await self._cost_controller.check_budget(task)
-        if not verdict.allowed:
-            if self._config.cost.policy.pause_on_budget_exceeded:
-                task.status = TaskStatus.PAUSED_BUDGET
-                await self._storage.upsert_task(task)
-            return verdict.reason
-
-        msg = (turn_prompt or task.prompt).strip()
-        effective_domain = domain_override or route.domain
-        wt_status = (
-            await self._get_worktree_dirty_summary(task.id)
-            if existing_work_units
-            else ""
-        )
-        ledger_context = (
-            f"\n\nCurrent Session WorkUnits:\n{format_work_unit_ledger(existing_work_units, worktree_status=wt_status)}"
-            if existing_work_units
-            else ""
-        )
-        if is_follow_up:
-            prompt = (
-                f"User follow-up in this session:\n{msg}{ledger_context}\n\n"
-                f"Respond directly if this is discussion/clarification, call "
-                f"`resolve_work_unit(summary=..., work_unit_id=...)` if confirming an escalated WorkUnit requires no changes, "
-                f"or call `dispatch_work_unit(..., fast_path=True|False)` when ready to execute work."
-            )
-        else:
-            prompt = (
-                f"Escalated planning brief (detected domains: {', '.join(route.sub_domains)}, "
-                f"suggested pipeline: {route.pipeline_template}):\n{msg}{ledger_context}\n\n"
-                f"Decompose into scoped `WorkUnit`s via `dispatch_work_unit` "
-                f"(for `packages` edits, each `target` must be a bare package name like `zlib`, NOT `packages/zlib`), "
-                f"or return a clear clarification/plan if user input is needed."
-            )
-        return await self._invoke_orchestrator_turn(
-            task,
-            role=AgentRole.TECH_LEAD,
-            stage_name="tech_lead",
-            domain=effective_domain,
-            prompt=prompt,
-            dispatch_callback=dispatch_callback,
-            resolve_callback=resolve_callback,
-            status_callback=status_callback,
-            model_override=model_override,
-            conversation_id=conversation_id,
-            persist_conversation_id=bool(conversation_id),
-            is_follow_up=is_follow_up,
-            use_worktree=use_worktree,
-            interaction_callback=interaction_callback,
-            event_callback=event_callback,
-        )
-
-    async def _run_tech_lead_escalation(
+    async def _run_orchestrator_escalation(
         self,
         task: Task,
         work_unit: WorkUnit,
@@ -1853,30 +2137,40 @@ class SingleAgentService:
             resolved_units=resolved_units,
             event_callback=event_callback,
         )
+        on_commit_verified = self._make_commit_verified_callback(
+            task,
+            default_work_unit=work_unit,
+            restrict_to_default=True,
+            resolved_units=resolved_units,
+            event_callback=event_callback,
+        )
         on_status = self._make_status_callback(task.id)
         prompt = (
             f"WorkUnit '{work_unit.title}' ({work_unit.domain}, target={work_unit.target or 'none'}) "
             f"escalated from stage '{work_unit.current_stage_name}'.\n"
             f"Reason: {reason}\n\n"
             f"Decide the next step:\n"
-            f"1. If the WorkUnit escalated because **no file changes are required** (e.g., package is already at "
-            f"the latest upstream version and passes `just pkg::verify`), confirm and call "
-            f"`resolve_work_unit(summary=...)` to mark it `COMPLETED`.\n"
-            f"2. If this task can recover by splitting or re-dispatching scoped WorkUnits "
-            f"(for `packages`, use bare package names like `zlib` as `target`), call `dispatch_work_unit` now — "
+            f"1. If the WorkUnit escalated because **no file changes are required** (and the worktree is clean), "
+            f"confirm and call `resolve_work_unit(summary=...)` to mark it `COMPLETED`.\n"
+            f"2. If valid uncommitted edits **already exist in the worktree** for this WorkUnit, call "
+            f"`commit_verified_work_unit(summary=..., commit_message=...)` (or dispatch a recovery unit with "
+            f"`pipeline_template=\"verify_and_commit\"`) to run domain validation and commit them.\n"
+            f"3. If this task can recover by splitting or re-dispatching scoped WorkUnits "
+            f"(for `packages`, use bare package names like `zlib` as `target`), call `dispatch_work_units` / `dispatch_work_unit` now — "
             f"those WorkUnits will be executed automatically.\n"
-            f"3. If user clarification or manual intervention is genuinely required, do not dispatch "
+            f"4. If user clarification or manual intervention is genuinely required, do not dispatch "
             f"and instead provide a clear diagnosis and concrete recovery plan."
         )
         text = await self._invoke_orchestrator_turn(
             task,
-            role=AgentRole.TECH_LEAD,
-            stage_name="tech_lead_escalation",
+            role=AgentRole.ORCHESTRATOR,
+            stage_name="orchestrator_escalation",
             domain=work_unit.domain,
             prompt=prompt,
             work_unit=work_unit,
             dispatch_callback=on_dispatch,
             resolve_callback=on_resolve,
+            commit_verified_callback=on_commit_verified,
             status_callback=on_status,
             model_override=model_override,
             thinking_level_override="high" if model_override is None else None,
@@ -1893,7 +2187,26 @@ class SingleAgentService:
         task: Task,
         outcomes: Sequence[PipelineRunResult],
         summary: str,
+        *,
+        coordinator_report: dict[str, Any] | None = None,
+        halted_reasons: Sequence[dict[str, str]] = (),
     ) -> None:
+        all_work_units = await self._storage.list_work_units(task.id)
+        is_worktree_session = bool(
+            task.worktree_path
+            and Path(task.worktree_path).resolve()
+            != self._config.workspace.workspace_root.resolve()
+        )
+        git_check: dict[str, Any] = {
+            "ok": True,
+            "has_changes": False,
+            "dirty_repos": [],
+            "unpushed_repos": [],
+            "repos": [],
+            "blockers": [],
+        }
+        push_results: list[dict[str, Any]] = []
+
         if task.status in {
             TaskStatus.PAUSED_BUDGET,
             TaskStatus.PAUSED,
@@ -1901,36 +2214,178 @@ class SingleAgentService:
         }:
             if task.status == TaskStatus.PAUSED_BUDGET:
                 task.error_message = summary
-        elif not outcomes or all(o.completed for o in outcomes):
-            is_worktree_session = bool(
-                task.worktree_path
-                and Path(task.worktree_path).resolve()
-                != self._config.workspace.workspace_root.resolve()
+        elif halted_reasons and not outcomes:
+            # Orchestrator turn halted early (e.g. MAX_TOOL_CALLS_EXCEEDED) before dispatching work.
+            # Never silently mark as COMPLETED.
+            halt_blockers = [
+                f"{h.get('role', 'agent')} halted ({h.get('stop_reason', 'UNKNOWN')})"
+                for h in halted_reasons
+            ]
+            task.status = TaskStatus.BLOCKED
+            task.review_summary = summary[:2000]
+            task.error_message = (
+                "Execution halted before work could be dispatched: "
+                + "; ".join(halt_blockers[:4])
             )
-            has_committed_or_dirty = False
-            if outcomes and is_worktree_session and task.review_gate:
-                has_committed_or_dirty = any(
-                    bool(o.work_unit.commit_sha) for o in outcomes
+            task.completion_report = await self._build_completion_report(
+                task,
+                summary=summary,
+                work_units=all_work_units,
+                git_check=git_check,
+                push_results=push_results,
+                coordinator_report=coordinator_report,
+                blockers=halt_blockers,
+                landed=False,
+            )
+        elif not outcomes or all(o.completed for o in outcomes):
+            should_check_git = is_worktree_session and (
+                bool(outcomes) or bool(all_work_units) or bool(coordinator_report)
+            )
+            if should_check_git:
+                git_check, push_results = await self._verify_and_push_worktree(
+                    task.id, auto_push=True
                 )
-                if not has_committed_or_dirty:
+
+            has_committed_or_dirty = bool(git_check.get("has_changes")) or any(
+                bool(o.work_unit.commit_sha) for o in outcomes
+            )
+            if not has_committed_or_dirty and outcomes and is_worktree_session and task.review_gate:
+                try:
+                    diffs = await self._worktree.get_structured_diff(task.id)
+                    has_committed_or_dirty = any(
+                        bool(d.get("has_changes")) for d in diffs
+                    )
+                except Exception:
+                    has_committed_or_dirty = False
+
+            blockers: list[str] = list(git_check.get("blockers") or [])
+            if outcomes or coordinator_report:
+                for wu in _unresolved_work_units(all_work_units):
+                    blockers.append(
+                        f"WorkUnit {wu.id} ({wu.domain}/{wu.target or 'general'}) is {wu.status}"
+                    )
+
+            landed = False
+            force_land = bool(coordinator_report and coordinator_report.get("land_to_main"))
+            should_auto_land = (
+                is_worktree_session
+                and has_committed_or_dirty
+                and not blockers
+                and (force_land or not task.review_gate)
+            )
+            if should_auto_land:
+                merge_fn = getattr(self._worktree, "merge_worktree", None)
+                push_main_fn = getattr(self._worktree, "push_main", None)
+                if merge_fn is not None:
                     try:
-                        diffs = await self._worktree.get_structured_diff(task.id)
-                        has_committed_or_dirty = any(
-                            bool(d.get("has_changes")) for d in diffs
-                        )
-                    except Exception:
-                        has_committed_or_dirty = False
-            if task.review_gate and is_worktree_session and has_committed_or_dirty:
+                        merge_outcomes = await merge_fn(task.id, strategy="ff")
+                    except Exception as exc:
+                        merge_outcomes = [
+                            {"repo": "worktree", "merged": False, "skipped": False, "message": str(exc)}
+                        ]
+                    merge_failures = [
+                        r for r in merge_outcomes if not r.get("merged") and not r.get("skipped")
+                    ]
+                    if merge_failures:
+                        for mf in merge_failures:
+                            blockers.append(
+                                f"{mf.get('repo')}: merge into main failed ({mf.get('message')})"
+                            )
+                    else:
+                        merged_repos = [r["repo"] for r in merge_outcomes if r.get("merged")]
+                        main_push_failures: list[dict[str, Any]] = []
+                        if merged_repos and push_main_fn is not None:
+                            try:
+                                main_push_res = await push_main_fn(task.id, merged_repos)
+                            except Exception as exc:
+                                main_push_res = [
+                                    {
+                                        "repo": "worktree",
+                                        "branch": "main",
+                                        "remote": "origin",
+                                        "pushed": False,
+                                        "skipped": False,
+                                        "message": str(exc),
+                                    }
+                                ]
+                            push_results.extend(main_push_res)
+                            main_push_failures = [
+                                r
+                                for r in main_push_res
+                                if not r.get("pushed") and not r.get("skipped")
+                            ]
+                        if main_push_failures:
+                            for pf in main_push_failures:
+                                blockers.append(
+                                    f"{pf.get('repo')}: push main to origin failed ({pf.get('message')})"
+                                )
+                        elif merged_repos or all(r.get("skipped") for r in merge_outcomes):
+                            landed = True
+                            promote_fn = getattr(self._worktree, "promote_built_packages", None)
+                            if promote_fn is not None:
+                                try:
+                                    await promote_fn(task.id)
+                                except Exception:
+                                    pass
+
+            if blockers and (outcomes or has_committed_or_dirty or coordinator_report):
+                # Hard completion gate: never mark COMPLETED or READY_FOR_REVIEW while dirty files,
+                # unpushed commits, or unfinished WorkUnits remain.
+                task.status = TaskStatus.BLOCKED
+                task.review_summary = summary[:2000]
+                task.error_message = (
+                    "Completion blocked until all changes are committed and pushed: "
+                    + "; ".join(blockers[:4])
+                )
+            elif task.review_gate and not force_land and is_worktree_session and has_committed_or_dirty:
                 task.status = TaskStatus.READY_FOR_REVIEW
                 task.review_summary = summary[:2000]
+                task.error_message = None
+            elif not outcomes and not all_work_units and not coordinator_report and not has_committed_or_dirty:
+                # Conversational / Q&A / open planning turn without WorkUnit execution or explicit completion.
+                task.status = TaskStatus.IDLE
+                task.review_summary = summary[:1000]
                 task.error_message = None
             else:
                 task.status = TaskStatus.COMPLETED
                 task.review_summary = summary[:1000]
                 task.error_message = None
+
+            if all_work_units or has_committed_or_dirty or coordinator_report:
+                task.completion_report = await self._build_completion_report(
+                    task,
+                    summary=summary,
+                    work_units=all_work_units,
+                    git_check=git_check,
+                    push_results=push_results,
+                    coordinator_report=coordinator_report,
+                    blockers=blockers,
+                    landed=landed,
+                )
         else:
             task.status = TaskStatus.FAILED
             task.error_message = summary[:1000]
+            if is_worktree_session:
+                git_check, _ = await self._verify_and_push_worktree(
+                    task.id, auto_push=False
+                )
+            blockers = list(git_check.get("blockers") or [])
+            for wu in all_work_units:
+                if wu.status != "COMPLETED":
+                    blockers.append(
+                        f"WorkUnit {wu.id} ({wu.domain}/{wu.target or 'general'}) is {wu.status}"
+                    )
+            task.completion_report = await self._build_completion_report(
+                task,
+                summary=summary,
+                work_units=all_work_units,
+                git_check=git_check,
+                push_results=push_results,
+                coordinator_report=coordinator_report,
+                blockers=blockers,
+                landed=False,
+            )
+
         task.updated_at = utcnow_iso()
         await self._storage.upsert_task(task)
         await self._storage.append_event(
@@ -1940,7 +2395,11 @@ class SingleAgentService:
                 source="single_agent_service",
                 event_type=f"TASK_{task.status.value}",
                 content=summary[:500],
-                metadata={"status": task.status.value},
+                metadata={
+                    "status": task.status.value,
+                    "git_ok": bool(git_check.get("ok", True)),
+                    "push_results": push_results,
+                },
             )
         )
 
@@ -1951,18 +2410,40 @@ class SingleAgentService:
         strategy: str = "ff",
         cleanup_worktree: bool = True,
     ) -> dict[str, Any]:
-        """Merge a READY_FOR_REVIEW session's worktree branches locally and finalize COMPLETED."""
+        """Verify clean worktree, merge session branches into main, push main to origin, and finalize COMPLETED."""
         task = await self.resolve_session(task_id)
-        if task.status.is_terminal and task.status != TaskStatus.COMPLETED:
+        if task.status == TaskStatus.CANCELLED:
             raise ValueError(
                 f"Cannot approve session '{task.id}' in terminal status {task.status.value}."
             )
         merge_results: list[dict[str, Any]] = []
+        push_results: list[dict[str, Any]] = []
+        promoted_packages: dict[str, Any] = {"promoted": [], "pruned": [], "errors": []}
+        git_check: dict[str, Any] = {
+            "ok": True,
+            "has_changes": False,
+            "dirty_repos": [],
+            "unpushed_repos": [],
+            "repos": [],
+            "blockers": [],
+        }
         if (
             task.worktree_path
             and Path(task.worktree_path).resolve()
             != self._config.workspace.workspace_root.resolve()
         ):
+            git_check, _ = await self._verify_and_push_worktree(
+                task.id, auto_push=False
+            )
+            if git_check.get("dirty_repos"):
+                dirty_blockers = [
+                    b for b in git_check.get("blockers", []) if "uncommitted" in b
+                ]
+                detail = "; ".join(dirty_blockers) or ", ".join(git_check["dirty_repos"])
+                raise RuntimeError(
+                    f"Cannot approve & land while uncommitted changes exist in worktree: {detail}"
+                )
+
             merge_results = await self._worktree.merge_worktree(task.id, strategy=strategy)
             failures = [
                 r for r in merge_results if not r.get("merged") and not r.get("skipped")
@@ -1980,12 +2461,69 @@ class SingleAgentService:
                     )
                 )
                 raise RuntimeError(f"Merge failed ({strategy}): {detail}")
+
+            merged_repos = [r["repo"] for r in merge_results if r.get("merged")]
+            push_main_fn = getattr(self._worktree, "push_main", None)
+            if merged_repos and push_main_fn is not None:
+                push_results = await push_main_fn(task.id, merged_repos)
+                push_failures = [
+                    r for r in push_results if not r.get("pushed") and not r.get("skipped")
+                ]
+                if push_failures:
+                    detail = "; ".join(
+                        f"{r['repo']}: {r['message']}" for r in push_failures
+                    )
+                    await self._storage.append_event(
+                        TaskEvent(
+                            id=new_id("evt"),
+                            task_id=task.id,
+                            source="single_agent_service",
+                            event_type="TASK_PUSH_FAILED",
+                            content=detail,
+                            metadata={"results": push_results},
+                        )
+                    )
+                    raise RuntimeError(f"Push to origin failed: {detail}")
+
+            promoted_packages: dict[str, Any] = {"promoted": [], "pruned": [], "errors": []}
+            promote_fn = getattr(self._worktree, "promote_built_packages", None)
+            if promote_fn is not None:
+                try:
+                    promoted_packages = await promote_fn(task.id)
+                except Exception as exc:
+                    promoted_packages = {"promoted": [], "pruned": [], "errors": [str(exc)]}
+
             if cleanup_worktree:
                 await self._worktree.cleanup_worktree(task.id, delete_branch=True)
                 task.worktree_path = None
 
         task.status = TaskStatus.COMPLETED
         task.error_message = None
+        all_wus = await self._storage.list_work_units(task.id)
+        existing_report = task.completion_report or {}
+        # Mark repos in report as pushed & clean after landing
+        for r in git_check.get("repos", []):
+            r["pushed"] = True
+            r["unpushed_count"] = 0
+        git_check["ok"] = True
+        git_check["unpushed_repos"] = []
+        git_check["blockers"] = []
+        task.completion_report = await self._build_completion_report(
+            task,
+            summary=existing_report.get("summary")
+            or task.review_summary
+            or "Approved, merged, and pushed.",
+            work_units=all_wus,
+            git_check=git_check if git_check.get("repos") else existing_report.get("git", git_check),
+            push_results=push_results or existing_report.get("push_results", []),
+            coordinator_report={
+                "summary": existing_report.get("summary") or "",
+                "highlights": existing_report.get("highlights") or [],
+                "follow_ups": existing_report.get("follow_ups") or [],
+            },
+            blockers=[],
+            landed=True,
+        )
         task.updated_at = utcnow_iso()
         await self._storage.upsert_task(task)
         await self._storage.append_event(
@@ -1994,15 +2532,22 @@ class SingleAgentService:
                 task_id=task.id,
                 source="single_agent_service",
                 event_type="TASK_APPROVED",
-                content=f"Approved & landed changes ({strategy}).",
+                content=f"Approved, merged ({strategy}), and pushed changes.",
                 metadata={
                     "strategy": strategy,
                     "cleanup_worktree": cleanup_worktree,
                     "merge_results": merge_results,
+                    "push_results": push_results,
+                    "promoted_packages": promoted_packages,
                 },
             )
         )
-        return {"task": task, "merge_results": merge_results}
+        return {
+            "task": task,
+            "merge_results": merge_results,
+            "push_results": push_results,
+            "promoted_packages": promoted_packages,
+        }
 
     async def request_changes(self, task_id: str, feedback: str) -> Task:
         """Record review feedback on a session so it continues iterating in its worktree."""
@@ -2025,27 +2570,51 @@ class SingleAgentService:
         return task
 
     async def get_work_unit_logs(self, work_unit_id: str) -> str:
-        """Fetch compacted build logs (pkg::logs) or recent gate failure events for a WorkUnit."""
+        """Fetch compacted build logs (pkg::logs) and/or stage events & runs for a WorkUnit."""
         wu = await self._storage.get_work_unit(work_unit_id)
         if wu is None:
             raise KeyError(f"WorkUnit '{work_unit_id}' not found")
+
+        sections: list[str] = []
         if wu.domain == "packages" and wu.target:
-            _, raw = await self._just_tools.run_validator(
+            ok, raw = await self._just_tools.run_validator(
                 "pkg::logs",
                 task_id=wu.task_id,
                 domain=wu.domain,
                 target=wu.target,
+                work_unit_id=wu.id,
             )
             cleaned = raw.strip()
-            if cleaned and "not found in justfiles" not in cleaned:
-                return compact_command_output(cleaned, max_chars=16_000)
-        events = await self._storage.list_events(wu.task_id, limit=200)
+            if (
+                ok
+                and cleaned
+                and "not found in justfiles" not in cleaned
+                and "No build logs found" not in cleaned
+            ):
+                sections.append(compact_command_output(cleaned, max_chars=12_000))
+
+        events = await self._storage.list_events(wu.task_id, limit=2000)
         matching = [
             f"[{e.timestamp}] {e.event_type}: {e.content}"
             for e in events
-            if e.metadata.get("work_unit_id") == wu.id
+            if (e.metadata or {}).get("work_unit_id") == wu.id
         ]
-        return "\n".join(matching[-25:]) if matching else (wu.summary or "No logs recorded.")
+        if matching:
+            sections.append("\n".join(matching[-50:]))
+
+        if not sections:
+            runs = await self._storage.list_subagent_runs(wu.task_id)
+            wu_runs = [
+                f"[{r.started_at}] {r.role.value} ({r.model_id or r.model_alias}) {r.status}: {(r.summary or '').splitlines()[0][:200]}"
+                for r in runs
+                if r.work_unit_id == wu.id
+            ]
+            if wu_runs:
+                sections.append("\n".join(wu_runs[-20:]))
+
+        if sections:
+            return compact_command_output("\n\n".join(sections), max_chars=16_000)
+        return wu.summary or "No logs recorded."
 
     async def _unblock_budget_paused_work_units(self, task_id: str) -> None:
         work_units = await self._storage.list_work_units(task_id)

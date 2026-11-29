@@ -105,11 +105,11 @@ def test_coordinator_subagent_config_wires_researcher_tools_skills_and_policies(
         """Search memory."""
         return query
 
-    coord_tools = [*just.get_tools_for(AgentRole.COORDINATOR, domain="packages"), search_memory]
+    coord_tools = [*just.get_tools_for(AgentRole.ORCHESTRATOR, domain="packages"), search_memory]
     res_tools = [*just.get_tools_for(AgentRole.RESEARCHER, domain="packages"), search_memory]
 
     sdk_cfg = harness.build_sdk_agent_config(
-        role=AgentRole.COORDINATOR,
+        role=AgentRole.ORCHESTRATOR,
         tools=coord_tools,
         worktree_path=str(repo_root),
         subagent_tools={"researcher": res_tools},
@@ -134,9 +134,17 @@ def test_coordinator_subagent_config_wires_researcher_tools_skills_and_policies(
     assert res_sub.skills_config.override_config is not None
     assert any(p.endswith("/packages-audit") for p in res_sub.skills_config.override_config.skills_paths)
 
-    # Shared tool names (search_memory) are passed as str to avoid duplicate callable error
+    # Shared tool names (search_memory) are passed as str to avoid duplicate callable error;
+    # researcher-only callables (http_fetch, escalate_to_orchestrator) are passed as callables.
     assert "search_memory" in res_sub.tools
-    assert any(callable(t) and getattr(t, "__name__", "") == "http_fetch" for t in res_sub.tools)
+    assert any(
+        callable(t) and getattr(t, "__name__", "") == "http_fetch"
+        for t in res_sub.tools
+    )
+    assert any(
+        callable(t) and getattr(t, "__name__", "") == "escalate_to_orchestrator"
+        for t in res_sub.tools
+    )
     # Must not raise ValueError("Duplicate custom tool name...")
     agent = Agent(config=sdk_cfg)
     assert len(agent._config._get_all_custom_tools()) >= 2

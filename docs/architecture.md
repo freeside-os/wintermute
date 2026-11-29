@@ -149,7 +149,7 @@ Every `WorkUnit` executes a declarative `PipelineTemplate` defined in [wintermut
    * Checks task and daily USD budgets via `CostController.check_budget()`.
    * Resolves the concrete `AgentRole` (e.g., `role = "coder"` maps to `doc_writer` when `domain == "docs"`, `senior_coder` when `complexity == "complex"`, or `junior_coder` when `complexity == "simple"`).
    * Builds an isolated stage prompt (`conversation_id = None`) combining stage instructions, explicit `WorkUnit.skills`, hybrid memory lessons (`KnowledgeService.prime_context`), optional `git diff` (`pass_git_diff = true`), failure output, and extracted package build logs (`attach_build_logs = true`).
-   * Enforces `@hooks.stop` when `require_file_edits = true`: the agent cannot finish its turn unless it modified files in the worktree or explicitly called `escalate_to_tech_lead`.
+   * Enforces `@hooks.stop` when `require_file_edits = true`: the agent cannot finish its turn unless files were modified in the worktree (either in the current turn or already present uncommitted in the worktree for that target) or it explicitly called `escalate_to_tech_lead`. During `write_tests`, `@hooks.pre_tool_call_decide` restricts edits to test files (`tests/`, `*_test.*`).
    * Evaluates `skip_next_gate_if_unmodified`: if a `reviewer` stage replies `LGTM` with zero file modifications, the engine skips the subsequent redundant validation gate.
 2. **`GATE` stage:**
    * Expands `@domain_test` (using `[pipeline.domain_test_targets]`) or explicit recipes (`pkg::verify`, `pkg::resolve`, `pkg::build`) and runs them deterministically via `JustToolSynthesizer.run_validator()`.

@@ -21,6 +21,7 @@ from app.application.knowledge_service import KnowledgeService
 from app.application.pipeline import WorkUnitPipelineEngine
 from app.application.scheduler import SessionScheduler
 from app.application.single_agent_service import SingleAgentService
+from app.application.workspace_service import WorkspaceService
 from app.bootstrap.config import WintermuteConfig, load_config
 from app.bootstrap.telemetry import TelemetryRuntime, initialize_telemetry
 
@@ -42,6 +43,7 @@ class AppContainer:
     single_agent_service: SingleAgentService
     event_bus: EventBus
     scheduler: SessionScheduler
+    workspace_service: WorkspaceService
     network_client: NetworkEgressClient | None = None
     telemetry: TelemetryRuntime | None = None
     _initialized: bool = False
@@ -59,6 +61,7 @@ class AppContainer:
 
     def shutdown(self) -> None:
         """Flush and shut down OpenTelemetry exporters and runtime hooks."""
+        self.workspace_service.shutdown()
         if self.telemetry is not None:
             self.telemetry.shutdown()
 
@@ -148,6 +151,11 @@ def build_container(
         just_tools=just_tools,
         event_bus=event_bus,
     )
+    workspace_service = WorkspaceService(
+        config=resolved_config,
+        just_tools=just_tools,
+        command_runner=command_runner,
+    )
     return AppContainer(
         config=resolved_config,
         workspace_root=resolved_config.workspace.workspace_root,
@@ -162,6 +170,7 @@ def build_container(
         single_agent_service=single_agent_service,
         event_bus=event_bus,
         scheduler=scheduler,
+        workspace_service=workspace_service,
         network_client=network_client,
     )
 

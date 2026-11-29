@@ -54,7 +54,7 @@
   {% endfor %}
   {% endif %}
 
-  {% if task.status.value in ["READY_FOR_REVIEW", "COMPLETED", "PAUSED"] and task.worktree_path %}
+  {% if task.status.value in ["READY_FOR_REVIEW", "BLOCKED", "COMPLETED", "PAUSED", "FAILED"] and task.worktree_path %}
   <hr>
   <p class="wm-section-label">Land or iterate</p>
   <div class="wm-landing">

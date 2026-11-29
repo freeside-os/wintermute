@@ -351,17 +351,17 @@ async def test_stop_gate_caps_continuations_when_no_files_modified(tmp_path: Pat
     assert result.completed is False
     assert result.escalated_to_tech_lead is True
     assert gate_decisions[0][0] is False
-    assert "escalate_to_tech_lead" in gate_decisions[0][1]
+    assert "escalate_to_orchestrator" in gate_decisions[0][1]
     assert gate_decisions[1] == (True, "")
 
 
 @pytest.mark.asyncio
-async def test_stage_agent_escalate_to_tech_lead_tool_bypasses_stop_gate(tmp_path: Path):
+async def test_stage_agent_escalate_to_orchestrator_tool_bypasses_stop_gate(tmp_path: Path):
     gate_decision: list[tuple[bool, str]] = []
 
     async def fake_turn_runner(ctx):
         escalate_tool = next(
-            t for t in ctx["tools"] if getattr(t, "__name__", "") == "escalate_to_tech_lead"
+            t for t in ctx["tools"] if getattr(t, "__name__", "") == "escalate_to_orchestrator"
         )
         await escalate_tool(
             brief="Missing upstream tarball URL: Which mirror should zlib 1.3.1 use?",
@@ -513,9 +513,6 @@ async def test_coordinator_and_tech_lead_receive_search_memory_tool(tmp_path: Pa
     async def _turn_runner(ctx: dict) -> StageTurnResult:
         role = ctx["role"]
         seen_tools[role] = {getattr(t, "__name__", str(t)) for t in ctx["tools"]}
-        if role == AgentRole.COORDINATOR:
-            esc = next(t for t in ctx["tools"] if getattr(t, "__name__", "") == "escalate_to_tech_lead")
-            await esc(brief="Needs tech lead", domain="packages", target="elfutils")
         return StageTurnResult(
             response_text="Done",
             usage=TokenUsage(prompt_tokens=10, candidate_tokens=5, total_tokens=15),
@@ -530,7 +527,6 @@ async def test_coordinator_and_tech_lead_receive_search_memory_tool(tmp_path: Pa
     await container.initialize(sync_pricing=False)
     await container.single_agent_service.execute_prompt("Check elfutils", use_worktree=False)
 
-    assert "search_memory" in seen_tools[AgentRole.COORDINATOR]
-    assert "search_memory" in seen_tools[AgentRole.TECH_LEAD]
+    assert "search_memory" in seen_tools[AgentRole.ORCHESTRATOR]
 
 

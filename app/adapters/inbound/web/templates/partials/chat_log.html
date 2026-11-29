@@ -1,5 +1,5 @@
 {% import "partials/_ui.html" as ui %}
-<div id="chat-log" class="wm-chat-log">
+<div id="chat-log" class="wm-chat-log" data-chat-fp="{{ chat_fingerprint }}" data-msg-count="{{ messages | length }}">
   {% if not messages %}
   <div class="wm-msg wm-msg-user">
     <div class="wm-msg-header"><strong>Initial prompt</strong> · {{ ui.ago(task.created_at) }}</div>
@@ -7,9 +7,17 @@
   </div>
   {% else %}
   {% for msg in messages %}
+  {% set has_ledger = "### WorkUnit Status Ledger" in msg.content %}
   <div class="wm-msg {% if msg.sender == 'user' %}wm-msg-user{% else %}wm-msg-assistant{% endif %}">
     <div class="wm-msg-header"><strong>{{ "You" if msg.sender == "user" else "Wintermute" }}</strong> · {{ ui.ago(msg.created_at) }}</div>
-    <div class="wm-msg-body wm-md">{{ msg.content | md }}</div>
+    <div class="wm-msg-body wm-md">{{ (msg.content | strip_ledger) | md }}</div>
+    {% if has_ledger %}
+    <div style="margin-block-start: 0.45rem;">
+      <button type="button" class="wm-btn-ghost wm-btn-sm" command="show-modal" commandfor="completion-report-dialog">
+        {{ ui.icon("activity", 13) }} View completion report
+      </button>
+    </div>
+    {% endif %}
   </div>
   {% endfor %}
   {% endif %}

@@ -130,23 +130,8 @@ def _make_test_container(
                 usage=usage,
                 files_modified=False,
             )
-        # COORDINATOR escalates complex/planning turns to TECH_LEAD via escalate_to_tech_lead.
-        if role == AgentRole.COORDINATOR:
-            for tool in ctx["tools"]:
-                if getattr(tool, "__name__", "") == "escalate_to_tech_lead":
-                    summary = await tool(brief=ctx["prompt"])
-                    return StageTurnResult(
-                        response_text=summary,
-                        usage=usage,
-                        files_modified=False,
-                    )
-            return StageTurnResult(
-                response_text="Coordinator turn completed.",
-                usage=usage,
-                files_modified=False,
-            )
-        # TECH_LEAD during decomposition can invoke dispatch_work_unit if available.
-        if role == AgentRole.TECH_LEAD:
+        # ORCHESTRATOR during decomposition can invoke dispatch_work_unit if available.
+        if role == AgentRole.ORCHESTRATOR:
             for tool in ctx["tools"]:
                 if getattr(tool, "__name__", "") == "dispatch_work_unit":
                     await tool(domain="straylight", target="straylightd", complexity="complex")
@@ -220,8 +205,7 @@ async def test_single_agent_service_swarm_path_multi_domain(tmp_path: Path) -> N
     assert "fstools" in result.route.sub_domains
     assert result.completed is True
     assert len(result.work_units) == 2
-    assert turns[0]["role"] == AgentRole.COORDINATOR
-    assert turns[1]["role"] == AgentRole.TECH_LEAD
+    assert turns[0]["role"] == AgentRole.ORCHESTRATOR
 
 
 @pytest.mark.asyncio
@@ -565,14 +549,14 @@ def test_tech_lead_default_welcome_banner_and_fast_path_opt_in(
     assert "All messages share one Session" in res_chat.output
     assert "/fast-path" in res_chat.output
     assert "/new" in res_chat.output
-    assert "Route: coordinator" in res_chat.output
+    assert "Route: orchestrator" in res_chat.output
     assert "Started new session" in res_chat.output
     assert "Fast-path mode: ON" in res_chat.output
     assert "Route: fast_path" in res_chat.output
-    assert turns[0]["role"] == AgentRole.COORDINATOR
+    assert turns[0]["role"] == AgentRole.ORCHESTRATOR
 
     turns.clear()
-    # 3. `exec --fast-path` opts into fast-path (skips Coordinator/Tech Lead upfront)
+    # 3. `exec --fast-path` opts into fast-path (skips Orchestrator upfront)
     res_exec = runner.invoke(
         cli,
         ["exec", "--fast-path", "--domain", "docs", "--no-worktree", "Tidy docs index"],
@@ -580,9 +564,7 @@ def test_tech_lead_default_welcome_banner_and_fast_path_opt_in(
     )
     assert res_exec.exit_code == 0, res_exec.output
     assert "Route: fast_path" in res_exec.output
-    assert all(
-        t["role"] not in {AgentRole.COORDINATOR, AgentRole.TECH_LEAD} for t in turns
-    )
+    assert all(t["role"] != AgentRole.ORCHESTRATOR for t in turns)
 
 
 @pytest.mark.asyncio
@@ -595,7 +577,7 @@ async def test_session_as_task_conversational_tech_lead_and_fast_path_delegation
 
     async def _turn_runner(ctx: dict[str, Any]) -> StageTurnResult:
         role: AgentRole = ctx["role"]
-        if role == AgentRole.COORDINATOR:
+        if role == AgentRole.ORCHESTRATOR:
             seen_prompts.append(ctx["prompt"])
             if len(seen_prompts) == 1:
                 # Turn 1: conversational answer without dispatching any WorkUnit
@@ -641,7 +623,7 @@ async def test_session_as_task_conversational_tech_lead_and_fast_path_delegation
     )
     await container.initialize()
 
-    # Turn 1: Conversational Tech Lead reply completes cleanly with 0 WorkUnits
+    # Turn 1: Conversational Coordinator reply rests cleanly in IDLE with 0 WorkUnits
     events: list[tuple[str, dict[str, Any]]] = []
     res1 = await container.single_agent_service.execute_prompt(
         "Which packages should we inspect first?",
@@ -649,7 +631,7 @@ async def test_session_as_task_conversational_tech_lead_and_fast_path_delegation
         event_callback=lambda kind, payload: events.append((kind, payload)),
     )
     assert res1.completed is True
-    assert res1.task.status == TaskStatus.COMPLETED
+    assert res1.task.status == TaskStatus.IDLE
     assert res1.work_units == []
     assert "Let's focus on zlib first" in res1.summary
 
@@ -682,7 +664,7 @@ async def test_tech_lead_escalation_executes_dispatched_recovery_units(
     async def _turn_runner(ctx: dict[str, Any]) -> StageTurnResult:
         role: AgentRole = ctx["role"]
         turns.append(role)
-        if role == AgentRole.TECH_LEAD:
+        if role == AgentRole.ORCHESTRATOR:
             for tool in ctx["tools"]:
                 if getattr(tool, "__name__", "") == "dispatch_work_unit":
                     await tool(
@@ -731,8 +713,8 @@ async def test_tech_lead_escalation_executes_dispatched_recovery_units(
         use_worktree=False,
     )
     assert result.route.is_fast_path is True
-    assert "tech_lead_escalation" in result.stage_history
-    assert AgentRole.TECH_LEAD in turns
+    assert "orchestrator_escalation" in result.stage_history
+    assert AgentRole.ORCHESTRATOR in turns
     assert result.completed is True
     assert result.task.status == TaskStatus.COMPLETED
     assert len(result.work_units) == 2
@@ -1018,7 +1000,7 @@ def test_cross_process_session_management_list_continue_resume_rename_delete(
     assert "Renamed session" in res_continue.output
     assert "Zlib Final" in res_continue.output
     assert any("What version was found?" in str(t.get("prompt", "")) for t in seen2)
-    assert any(t.get("role") == AgentRole.COORDINATOR for t in seen2)
+    assert any(t.get("role") == AgentRole.ORCHESTRATOR for t in seen2)
 
     # Verify follow-up turns persisted cleanly in SQLite task_messages
     msgs = asyncio.run(container2.storage.list_task_messages(res_s1.task.id))
@@ -1139,7 +1121,7 @@ def test_sessions_show_displays_work_unit_and_session_costs(tmp_path: Path) -> N
                 id="run_tl",
                 task_id=task.id,
                 work_unit_id=None,
-                role=AgentRole.TECH_LEAD,
+                role=AgentRole.ORCHESTRATOR,
                 model_alias="pro",
                 model_id="gemini-2.5-pro",
                 status="COMPLETED",
@@ -1465,7 +1447,7 @@ def test_tui_violet_palette_question_callout_compact_ledger_and_thinking_progres
         Task(id="task_1", title="Test", prompt="Test"),
         total_usd=0.25,
         usage=TokenUsage(prompt_tokens=100, candidate_tokens=50, total_tokens=150),
-        per_role_usd={"coordinator": 0.25},
+        per_role_usd={"orchestrator": 0.25},
         max_task_usd=50.0,
     )
     assert cost_panel.border_style == "medium_purple4"
@@ -1480,8 +1462,8 @@ def test_tui_violet_palette_question_callout_compact_ledger_and_thinking_progres
     cb = _make_cli_event_callback(con, progress=progress)
     with progress:
         assert progress.active is True
-        cb("route", {"mode": "coordinator", "domain": "packages", "pipeline_template": "package_lifecycle"})
-        assert "coordinator" in progress.current_message
+        cb("route", {"mode": "orchestrator", "domain": "packages", "pipeline_template": "package_lifecycle"})
+        assert "orchestrator" in progress.current_message
         cb("STAGE_STARTED", {"stage": "scaffold_or_edit", "role": "junior_coder", "kind": "agent"})
         assert "junior_coder" in progress.current_message
         cb("AGENT_INTENT", {"role": "junior_coder", "summary": "Checking upstream version"})

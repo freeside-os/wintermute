@@ -26,10 +26,12 @@ def new_conversation_id() -> str:
 class TaskStatus(StrEnum):
     QUEUED = "QUEUED"
     RUNNING = "RUNNING"
+    IDLE = "IDLE"
     WAITING_FOR_INPUT = "WAITING_FOR_INPUT"
     PAUSED = "PAUSED"
     PAUSED_BUDGET = "PAUSED_BUDGET"
     READY_FOR_REVIEW = "READY_FOR_REVIEW"
+    BLOCKED = "BLOCKED"
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
     CANCELLED = "CANCELLED"
@@ -40,6 +42,16 @@ class TaskStatus(StrEnum):
             TaskStatus.COMPLETED,
             TaskStatus.FAILED,
             TaskStatus.CANCELLED,
+        }
+
+    @property
+    def needs_attention(self) -> bool:
+        return self in {
+            TaskStatus.WAITING_FOR_INPUT,
+            TaskStatus.READY_FOR_REVIEW,
+            TaskStatus.BLOCKED,
+            TaskStatus.PAUSED_BUDGET,
+            TaskStatus.FAILED,
         }
 
     @property
@@ -54,14 +66,19 @@ class StageKind(StrEnum):
 
 
 class AgentRole(StrEnum):
-    COORDINATOR = "coordinator"
-    TECH_LEAD = "tech_lead"
+    ORCHESTRATOR = "orchestrator"
     SENIOR_CODER = "senior_coder"
     JUNIOR_CODER = "junior_coder"
     TROUBLESHOOTER = "troubleshooter"
     RESEARCHER = "researcher"
     REVIEWER = "reviewer"
     DOC_WRITER = "doc_writer"
+
+    @classmethod
+    def _missing_(cls, value: object) -> AgentRole | None:
+        if isinstance(value, str) and value.lower() in {"coordinator", "tech_lead"}:
+            return cls.ORCHESTRATOR
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +153,7 @@ class Task:
     review_gate: bool = False
     pending_question: str | None = None
     review_summary: str | None = None
+    completion_report: dict[str, Any] | None = None
     error_message: str | None = None
     created_at: str = field(default_factory=utcnow_iso)
     updated_at: str = field(default_factory=utcnow_iso)

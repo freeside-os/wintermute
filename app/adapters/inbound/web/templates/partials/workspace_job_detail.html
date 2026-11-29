@@ -1,0 +1,54 @@
+{% import "partials/_ui.html" as ui %}
+<div id="workspace-job-detail"
+     {% if job and job.status == 'running' %}
+     hx-get="/api/workspace/just/jobs/{{ job.id }}?partial=1"
+     hx-trigger="every 1s[!document.hidden]"
+     hx-swap="outerHTML"
+     {% endif %}>
+  {% if not job %}
+  <div class="wm-card">
+    <div class="wm-empty" style="padding: 1.5rem 1rem;">
+      {{ ui.icon("terminal", 20) }}
+      <span>Select a <code>just</code> target above and click <strong>Run target</strong> to execute it directly without an LLM.</span>
+    </div>
+  </div>
+  {% else %}
+  <div class="wm-card">
+    <div class="wm-card-head">
+      <div class="wm-row" style="gap: 0.6rem; flex-wrap: wrap;">
+        <code class="wm-mono" style="font-weight: 600;">{{ job.command_display }}</code>
+        {{ ui.status(job.status) }}
+        {% if job.exit_code is not none %}
+        <span class="wm-chip wm-mono">exit {{ job.exit_code }}</span>
+        {% endif %}
+        {% if job.duration_ms is not none %}
+        <span class="wm-faint wm-mono wm-small">{{ "%.2f" | format(job.duration_ms / 1000.0) }}s</span>
+        {% endif %}
+      </div>
+      <div class="wm-row" style="gap: 0.4rem;">
+        {% if job.status == 'running' %}
+        <button type="button"
+                class="wm-btn-danger wm-btn-sm"
+                hx-post="/api/workspace/just/jobs/{{ job.id }}/cancel"
+                hx-target="#workspace-job-detail"
+                hx-swap="outerHTML">
+          {{ ui.icon("x", 12) }} Cancel
+        </button>
+        {% else %}
+        <button type="button"
+                class="wm-btn-ghost wm-btn-sm"
+                hx-get="/api/workspace/just/jobs/{{ job.id }}?partial=1"
+                hx-target="#workspace-job-detail"
+                hx-swap="outerHTML">
+          {{ ui.icon("refresh", 12) }} Refresh
+        </button>
+        {% endif %}
+      </div>
+    </div>
+    {% if job.truncated_lines %}
+    <p class="wm-faint wm-small" style="margin-bottom: 0.4rem;">Showing last {{ job.line_count }} lines ({{ job.truncated_lines }} earlier lines truncated).</p>
+    {% endif %}
+    <pre class="wm-mono wm-small" style="max-height: 24rem; overflow: auto; margin: 0; padding: 0.75rem; border-radius: 6px; background: var(--pico-code-background-color, rgba(0,0,0,0.2)); white-space: pre-wrap; word-break: break-word;">{{ job.output or "(no output yet)" }}</pre>
+  </div>
+  {% endif %}
+</div>

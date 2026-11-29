@@ -35,6 +35,7 @@ _READ_ONLY_TARGETS = frozenset(
         "info",
         "resolve",
         "list",
+        "check-updates",
         "logs",
         "audit",
         "verify",
@@ -443,9 +444,14 @@ class JustToolSynthesizer(JustToolProviderPort):
         *,
         args: list[str],
         task_id: str | None,
+        work_unit_id: str | None = None,
     ) -> tuple[bool, str]:
         cwd = self.config.workspace.workspace_root
         env = os.environ.copy()
+        if task_id:
+            env["WINTERMUTE_TASK_ID"] = task_id
+        if work_unit_id:
+            env["WINTERMUTE_WORK_UNIT_ID"] = work_unit_id
 
         if task_id and self.worktree is not None:
             if spec.affected_repos:
@@ -576,7 +582,9 @@ class JustToolSynthesizer(JustToolProviderPort):
         dispatch_callback: Callable[..., Awaitable[str]] | None = None,
         escalate_callback: Callable[..., Awaitable[str]] | None = None,
         resolve_callback: Callable[..., Awaitable[str]] | None = None,
+        commit_verified_callback: Callable[..., Awaitable[str]] | None = None,
         status_callback: Callable[..., Awaitable[str]] | None = None,
+        complete_session_callback: Callable[..., Awaitable[str]] | None = None,
         event_callback: EventCallback | None = None,
     ) -> list[Callable[..., Any]]:
         specs = self.discover_recipes()
@@ -595,16 +603,42 @@ class JustToolSynthesizer(JustToolProviderPort):
                 lambda: self._build_dispatch_tool(dispatch_callback=dispatch_callback),
             ),
             (
+                "dispatch_work_units",
+                lambda: self._build_batch_dispatch_tool(dispatch_callback=dispatch_callback),
+            ),
+            (
+                "escalate_to_orchestrator",
+                lambda: self._build_escalate_tool(
+                    escalate_callback=escalate_callback,
+                    tool_name="escalate_to_orchestrator",
+                ),
+            ),
+            (
                 "escalate_to_tech_lead",
-                lambda: self._build_escalate_tool(escalate_callback=escalate_callback),
+                lambda: self._build_escalate_tool(
+                    escalate_callback=escalate_callback,
+                    tool_name="escalate_to_tech_lead",
+                ),
             ),
             (
                 "resolve_work_unit",
                 lambda: self._build_resolve_tool(resolve_callback=resolve_callback),
             ),
             (
+                "commit_verified_work_unit",
+                lambda: self._build_commit_verified_tool(
+                    commit_verified_callback=commit_verified_callback
+                ),
+            ),
+            (
                 "get_work_unit_status",
                 lambda: self._build_status_tool(status_callback=status_callback),
+            ),
+            (
+                "complete_session",
+                lambda: self._build_complete_session_tool(
+                    complete_session_callback=complete_session_callback
+                ),
             ),
             (
                 "http_fetch",
@@ -677,15 +711,90 @@ class JustToolSynthesizer(JustToolProviderPort):
 
         return dispatch_work_unit
 
-    def _build_escalate_tool(
-        self, escalate_callback: Callable[..., Awaitable[str]] | None = None
+    def _build_batch_dispatch_tool(
+        self, dispatch_callback: Callable[..., Awaitable[str]] | None = None
     ) -> Callable[..., Awaitable[str]]:
-        async def escalate_to_tech_lead(
+        synth = self
+
+        async def dispatch_work_units(
+            units_json: str,
+            default_domain: str = "",
+            default_pipeline_template: str = "",
+            default_complexity: str = "simple",
+            default_skills: str = "",
+        ) -> str:
+            """Dispatch multiple WorkUnits in a single tool call.
+
+            `units_json` must be a JSON array of objects, each supporting:
+            `domain`, `target`, `pipeline_template`, `complexity`, `skills`, `prompt`, `fast_path`.
+            """
+            try:
+                parsed = json.loads(units_json)
+            except Exception as exc:
+                return f"Error: invalid units_json ({exc}). Pass a JSON array of work unit objects."
+            if not isinstance(parsed, list) or not parsed:
+                return "Error: units_json must be a non-empty JSON array of work unit objects."
+
+            cb = dispatch_callback or synth.dispatch_callback
+            results: list[str] = []
+            for idx, item in enumerate(parsed):
+                if not isinstance(item, dict):
+                    results.append(f"[{idx}] skipped (not an object)")
+                    continue
+                domain = str(item.get("domain") or default_domain or "").strip()
+                target = str(item.get("target") or "").strip()
+                pipeline_template = str(
+                    item.get("pipeline_template") or default_pipeline_template or ""
+                ).strip()
+                complexity = str(
+                    item.get("complexity") or default_complexity or "simple"
+                ).strip()
+                raw_skills = item.get("skills", default_skills)
+                if isinstance(raw_skills, list):
+                    skills_list = [str(s).strip() for s in raw_skills if str(s).strip()]
+                else:
+                    skills_list = [
+                        s.strip() for s in str(raw_skills or "").split(",") if s.strip()
+                    ]
+                prompt = str(item.get("prompt") or "").strip()
+                fast_path = bool(item.get("fast_path", False))
+                if not domain:
+                    results.append(f"[{idx}] skipped (missing domain)")
+                    continue
+                if cb is not None:
+                    res = await cb(
+                        domain=domain,
+                        target=target,
+                        pipeline_template=pipeline_template,
+                        complexity=complexity,
+                        skills=skills_list,
+                        prompt=prompt,
+                        fast_path=fast_path,
+                    )
+                    results.append(res)
+                else:
+                    results.append(
+                        f"Queued work unit: domain={domain}, target={target}, "
+                        f"pipeline_template={pipeline_template or 'auto'}."
+                    )
+            return f"Dispatched {len(results)} WorkUnit(s):\n" + "\n".join(
+                f"- {r}" for r in results
+            )
+
+        return dispatch_work_units
+
+    def _build_escalate_tool(
+        self,
+        escalate_callback: Callable[..., Awaitable[str]] | None = None,
+        *,
+        tool_name: str = "escalate_to_orchestrator",
+    ) -> Callable[..., Awaitable[str]]:
+        async def escalate_to_orchestrator(
             brief: str,
             domain: str = "",
             target: str = "",
         ) -> str:
-            """Escalate complex planning, decomposition, or blocked asks to Tech Lead (`neon`)."""
+            """Escalate a blocked, no-op, or ambiguous WorkUnit back to the Orchestrator."""
             if escalate_callback is not None:
                 return await escalate_callback(
                     brief=brief,
@@ -693,11 +802,12 @@ class JustToolSynthesizer(JustToolProviderPort):
                     target=target,
                 )
             return (
-                f"Escalated to tech_lead: domain={domain or 'auto'}, "
+                f"Escalated to orchestrator: domain={domain or 'auto'}, "
                 f"target={target or 'none'}."
             )
 
-        return escalate_to_tech_lead
+        escalate_to_orchestrator.__name__ = tool_name
+        return escalate_to_orchestrator
 
     def _build_resolve_tool(
         self, resolve_callback: Callable[..., Awaitable[str]] | None = None
@@ -719,6 +829,25 @@ class JustToolSynthesizer(JustToolProviderPort):
 
         return resolve_work_unit
 
+    def _build_commit_verified_tool(
+        self, commit_verified_callback: Callable[..., Awaitable[str]] | None = None
+    ) -> Callable[..., Awaitable[str]]:
+        async def commit_verified_work_unit(
+            summary: str = "",
+            work_unit_id: str = "",
+            commit_message: str = "",
+        ) -> str:
+            """Run domain validation on existing uncommitted worktree edits for a WorkUnit, commit them if green, and mark it COMPLETED."""
+            if commit_verified_callback is not None:
+                return await commit_verified_callback(
+                    summary=summary,
+                    work_unit_id=work_unit_id,
+                    commit_message=commit_message,
+                )
+            return f"Validated and committed work unit {work_unit_id or 'active'}."
+
+        return commit_verified_work_unit
+
     def _build_status_tool(
         self, status_callback: Callable[..., Awaitable[str]] | None = None
     ) -> Callable[..., Awaitable[str]]:
@@ -729,6 +858,32 @@ class JustToolSynthesizer(JustToolProviderPort):
             return "No WorkUnits recorded in the current session."
 
         return get_work_unit_status
+
+    def _build_complete_session_tool(
+        self, complete_session_callback: Callable[..., Awaitable[str]] | None = None
+    ) -> Callable[..., Awaitable[str]]:
+        async def complete_session(
+            summary: str,
+            highlights: str = "",
+            follow_ups: str = "",
+            land_to_main: bool = False,
+        ) -> str:
+            """Submit the final structured session completion report (shown in the UI completion overlay).
+
+            Pass a concise executive `summary`, optional newline-separated `highlights`, optional
+            newline-separated `follow_ups`, and set `land_to_main=True` when the user explicitly requests
+            merging and pushing worktree changes directly onto `main` (`origin/main`).
+            """
+            if complete_session_callback is not None:
+                return await complete_session_callback(
+                    summary=summary,
+                    highlights=highlights,
+                    follow_ups=follow_ups,
+                    land_to_main=bool(land_to_main),
+                )
+            return f"Completion report recorded: {summary}"
+
+        return complete_session
 
     def _build_http_fetch_tool(
         self,
@@ -759,6 +914,7 @@ class JustToolSynthesizer(JustToolProviderPort):
         task_id: str,
         domain: str,
         target: str | None = None,
+        work_unit_id: str | None = None,
     ) -> tuple[bool, str]:
         if is_blocked_bootstrap_or_sandbox_recipe(validator):
             return (
@@ -793,5 +949,7 @@ class JustToolSynthesizer(JustToolProviderPort):
                 )
                 args.append(normalized_target)
 
-        return await self._execute_spec(spec, args=args, task_id=task_id)
+        return await self._execute_spec(
+            spec, args=args, task_id=task_id, work_unit_id=work_unit_id
+        )
 

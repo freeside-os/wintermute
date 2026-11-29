@@ -158,6 +158,7 @@ class SQLiteStorageAdapter(StoragePort):
                     review_gate INTEGER NOT NULL DEFAULT 0,
                     pending_question TEXT,
                     review_summary TEXT,
+                    completion_report_json TEXT,
                     error_message TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -310,6 +311,10 @@ class SQLiteStorageAdapter(StoragePort):
                 await conn.execute(
                     "ALTER TABLE tasks ADD COLUMN review_gate INTEGER NOT NULL DEFAULT 0"
                 )
+            if "completion_report_json" not in t_cols:
+                await conn.execute(
+                    "ALTER TABLE tasks ADD COLUMN completion_report_json TEXT"
+                )
             await conn.execute(
                 """
                 INSERT OR IGNORE INTO monthly_spend (
@@ -353,6 +358,11 @@ class SQLiteStorageAdapter(StoragePort):
             review_gate=bool(row["review_gate"]) if "review_gate" in raw_keys else False,
             pending_question=row["pending_question"],
             review_summary=row["review_summary"],
+            completion_report=(
+                json.loads(row["completion_report_json"])
+                if "completion_report_json" in raw_keys and row["completion_report_json"]
+                else None
+            ),
             error_message=row["error_message"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
@@ -366,8 +376,8 @@ class SQLiteStorageAdapter(StoragePort):
                     id, title, prompt, status, mode, domain, target, pipeline_template,
                     conversation_id, worktree_path, branch_name, touched_repos_json,
                     max_usd, extra_usd_granted, review_gate, pending_question, review_summary,
-                    error_message, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    completion_report_json, error_message, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     title=excluded.title,
                     prompt=excluded.prompt,
@@ -385,6 +395,7 @@ class SQLiteStorageAdapter(StoragePort):
                     review_gate=excluded.review_gate,
                     pending_question=excluded.pending_question,
                     review_summary=excluded.review_summary,
+                    completion_report_json=excluded.completion_report_json,
                     error_message=excluded.error_message,
                     updated_at=excluded.updated_at
                 """,
@@ -406,6 +417,11 @@ class SQLiteStorageAdapter(StoragePort):
                     int(bool(task.review_gate)),
                     task.pending_question,
                     task.review_summary,
+                    (
+                        json.dumps(task.completion_report)
+                        if task.completion_report is not None
+                        else None
+                    ),
                     task.error_message,
                     task.created_at,
                     task.updated_at,

@@ -1,0 +1,235 @@
+"""Integration tests for the Workspace view, git/package inspection, and direct `just` runner."""
+
+from __future__ import annotations
+
+import asyncio
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+from blacksheep.contents import FormContent, JSONContent
+from blacksheep.testing import TestClient
+
+from app.adapters.inbound.web import create_app
+from app.bootstrap.config import load_config
+from app.bootstrap.container import build_container
+
+
+def _fake_dump(_ws: Path) -> dict[str, Any]:
+    return {
+        "recipes": {},
+        "modules": {
+            "pkg": {
+                "recipes": {
+                    "build": {
+                        "name": "build",
+                        "doc": "Compile a user-space package",
+                        "parameters": [{"name": "pkg_name", "kind": "singular"}],
+                    },
+                    "build-group": {
+                        "name": "build-group",
+                        "doc": "Compile all packages in a group",
+                        "parameters": [{"name": "group_name", "kind": "singular"}],
+                    },
+                }
+            },
+            "git": {
+                "recipes": {
+                    "status": {
+                        "name": "status",
+                        "doc": "List git status of all repositories",
+                        "parameters": [],
+                    },
+                }
+            },
+        },
+    }
+
+
+def _init_git_repo(repo_dir: Path) -> None:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@freeside.local"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo_dir, check=True, capture_output=True)
+    (repo_dir / "README.md").write_text("init\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "--no-gpg-sign", "-m", "init"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+
+
+def _seed_workspace(tmp_path: Path) -> None:
+    (tmp_path / ".wintermute").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".gitignore").write_text(".wintermute/\nbuild/\npackages/\n", encoding="utf-8")
+    _init_git_repo(tmp_path)
+    subprocess.run(["git", "add", ".gitignore"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "--no-gpg-sign", "-m", "gitignore"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+    )
+
+    pkg_repo = tmp_path / "packages"
+    _init_git_repo(pkg_repo)
+    # Leave an untracked file in packages repo so it shows as dirty
+    (pkg_repo / "UNTRACKED.txt").write_text("dirty\n", encoding="utf-8")
+
+    # Seed package manifests
+    for name, version, group, desc in [
+        ("zlib", "1.4", "base", "Compression library"),
+        ("bash", "5.3", "base", "GNU Bourne-Again SHell"),
+        ("curl", "8.8.0", "net", "URL transfer tool"),
+    ]:
+        pdir = pkg_repo / name
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "package.manifest").write_text(
+            f'[package]\nname = "{name}"\nversion = "{version}"\ngroup = "{group}"\ndescription = "{desc}"\n',
+            encoding="utf-8",
+        )
+
+    out_dir = tmp_path / "build" / "packages"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "zlib-1.4-1.tar.gz").write_bytes(b"zlib-tar")
+    (out_dir / "bash-5.2-1.tar.gz").write_bytes(b"bash-old-tar")
+
+
+async def _csrf_header(client: TestClient) -> dict[str, str]:
+    r = await client.get("/health")
+    val = r.cookies["wintermute_csrf"].value
+    return {"X-CSRF-Token": val, "Cookie": f"wintermute_csrf={val}"}
+
+
+@pytest.mark.asyncio
+async def test_workspace_view_repos_packages_and_direct_just(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("STRAYLIGHT_PACKAGES_ROOT", raising=False)
+    monkeypatch.delenv("STRAYLIGHT_BUILDER_OUTPUT_ROOT", raising=False)
+    _seed_workspace(tmp_path)
+
+    recorded_cmds: list[list[str]] = []
+    release_slow = asyncio.Event()
+
+    async def _fake_runner(
+        cmd: list[str], _cwd: Path, _env: dict[str, str]
+    ) -> tuple[int, str, str]:
+        recorded_cmds.append(list(cmd))
+        if len(cmd) >= 3 and cmd[1] == "pkg::build" and cmd[2] == "curl":
+            await release_slow.wait()
+        return 0, f"ran {' '.join(cmd[1:])}\n", ""
+
+    default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
+    cfg = load_config(workspace_root=tmp_path, default_toml_path=default_toml)
+    container = build_container(
+        config=cfg,
+        dump_provider=_fake_dump,
+        command_runner=_fake_runner,
+    )
+    app = create_app(
+        container=container,
+        sync_pricing=False,
+        enable_telemetry_middleware=False,
+        start_scheduler=False,
+    )
+    await app.start()
+    try:
+        client = TestClient(app)
+        csrf = await _csrf_header(client)
+
+        # 1. HTML page renders and puts Workspace above Sessions in nav
+        page = await client.get("/workspace")
+        assert page.status == 200
+        html = await page.text()
+        nav_html = html[html.index('<nav aria-label="Main navigation">') :]
+        assert nav_html.index('href="/workspace"') < nav_html.index('href="/sessions"')
+        assert "zlib" in html
+        assert "pkg::build-group" in html
+
+        # 2. Git repo statuses
+        repos_r = await client.get("/api/workspace/repos")
+        assert repos_r.status == 200
+        repos = (await repos_r.json())["repos"]
+        by_rel = {r["rel_path"]: r for r in repos}
+        assert by_rel["."]["dirty"] is False
+        assert by_rel["."]["branch"] == "main"
+        assert by_rel["packages"]["dirty"] is True
+        assert by_rel["packages"]["untracked_count"] == 4
+
+        # 3. Packages & build state + filtering
+        pkgs_r = await client.get("/api/workspace/packages")
+        assert pkgs_r.status == 200
+        pkgs_data = await pkgs_r.json()
+        assert pkgs_data["summary"] == {"total": 3, "built": 1, "outdated": 1, "not_built": 1}
+        by_name = {p["name"]: p for p in pkgs_data["packages"]}
+        assert by_name["zlib"]["build_status"] == "built"
+        assert by_name["zlib"]["up_to_date"] is True
+        assert by_name["bash"]["build_status"] == "outdated"
+        assert by_name["bash"]["built_version"] == "5.2"
+        assert by_name["bash"]["manifest_version"] == "5.3"
+        assert by_name["curl"]["build_status"] == "not_built"
+
+        outdated_r = await client.get("/api/workspace/packages?status=outdated")
+        outdated = (await outdated_r.json())["packages"]
+        assert [p["name"] for p in outdated] == ["bash"]
+
+        # 4. Direct just target execution (no LLM)
+        run_r = await client.post(
+            "/api/workspace/just/run",
+            content=JSONContent({"recipe": "pkg::build-group", "params": {"group_name": "linux"}}),
+            headers=csrf,
+        )
+        assert run_r.status == 202
+        job = (await run_r.json())["job"]
+        await asyncio.sleep(0.05)
+
+        job_r = await client.get(f"/api/workspace/just/jobs/{job['id']}")
+        assert job_r.status == 200
+        finished = (await job_r.json())["job"]
+        assert finished["status"] == "completed"
+        assert finished["exit_code"] == 0
+        assert "ran pkg::build-group linux" in finished["output"]
+        assert any(cmd[1:] == ["pkg::build-group", "linux"] for cmd in recorded_cmds)
+
+        # Validation errors
+        bad_r = await client.post(
+            "/api/workspace/just/run",
+            content=JSONContent({"recipe": "pkg::build-group", "params": {}}),
+            headers=csrf,
+        )
+        assert bad_r.status == 400
+
+        missing_r = await client.post(
+            "/api/workspace/just/run",
+            content=JSONContent({"recipe": "nonexistent::target"}),
+            headers=csrf,
+        )
+        assert missing_r.status == 404
+
+        # HTMX form submission & cancellation
+        htmx_headers = {**csrf, "HX-Request": "true"}
+        slow_r = await client.post(
+            "/api/workspace/just/run",
+            content=FormContent({"recipe": "pkg::build", "param_pkg_name": "curl"}),
+            headers=htmx_headers,
+        )
+        assert slow_r.status == 200
+        assert slow_r.headers.get_first(b"hx-trigger") == b"wm:workspace-jobs-refresh"
+        slow_html = await slow_r.text()
+        assert "just pkg::build curl" in slow_html
+
+        jobs_list = (await (await client.get("/api/workspace/just/jobs")).json())["jobs"]
+        running_id = next(j["id"] for j in jobs_list if j["recipe"] == "pkg::build")
+        cancel_r = await client.post(
+            f"/api/workspace/just/jobs/{running_id}/cancel",
+            headers=csrf,
+        )
+        assert cancel_r.status == 200
+        assert (await cancel_r.json())["job"]["status"] == "cancelled"
+        release_slow.set()
+    finally:
+        await app.stop()

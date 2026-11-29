@@ -66,17 +66,13 @@ async def test_just_synthesizer_compacts_output_and_scopes_escalate_tool(tmp_pat
 
     synth = JustToolSynthesizer(config=cfg, dump_provider=_dump, command_runner=_runner)
 
-    coord_tools = synth.get_tools_for(AgentRole.COORDINATOR, domain="packages")
-    coord_names = [fn.__name__ for fn in coord_tools]
-    assert coord_names == sorted(coord_names)
-    assert "escalate_to_tech_lead" in coord_names
-    assert "dispatch_work_unit" in coord_names
+    orch_tools = synth.get_tools_for(AgentRole.ORCHESTRATOR, domain="packages")
+    orch_names = [fn.__name__ for fn in orch_tools]
+    assert orch_names == sorted(orch_names)
+    assert "dispatch_work_unit" in orch_names
+    assert "dispatch_work_units" in orch_names
 
-    lead_names = [fn.__name__ for fn in synth.get_tools_for(AgentRole.TECH_LEAD, domain="packages")]
-    assert "escalate_to_tech_lead" not in lead_names
-    assert "dispatch_work_unit" in lead_names
-
-    verify_fn = next(fn for fn in coord_tools if fn.__name__ == "just_pkg_verify")
+    verify_fn = next(fn for fn in orch_tools if fn.__name__ == "just_pkg_verify")
     output = await verify_fn()
     assert output.startswith("[FAILED] just pkg::verify")
     assert "error: bad checksum" in output
@@ -102,7 +98,7 @@ def test_harness_thinking_override_compaction_and_conversation_isolation(tmp_pat
         return "a"
 
     coord_cfg = harness.build_sdk_agent_config(
-        role=AgentRole.COORDINATOR,
+        role=AgentRole.ORCHESTRATOR,
         tools=[just_b, just_a],
         worktree_path=str(tmp_path),
         conversation_id="a" * 32,
@@ -110,7 +106,7 @@ def test_harness_thinking_override_compaction_and_conversation_isolation(tmp_pat
     assert [t.__name__ for t in coord_cfg.tools] == ["just_a", "just_b"]
     assert coord_cfg.compaction_config.token_threshold == 60_000
     assert coord_cfg.conversation_id == "a" * 32
-    assert coord_cfg.models[0].endpoint.options.thinking_level == types.ThinkingLevel.LOW
+    assert coord_cfg.models[0].endpoint.options.thinking_level == types.ThinkingLevel.MEDIUM
 
     # Stage turn with conversation_id=None must NOT inherit task.conversation_id
     coder_cfg = harness.build_sdk_agent_config(
@@ -125,7 +121,7 @@ def test_harness_thinking_override_compaction_and_conversation_isolation(tmp_pat
     assert not hasattr(cfg.models["neon"], "thinking_level")
     # Explicit thinking_level_override overrides role config
     esc_cfg = harness.build_sdk_agent_config(
-        role=AgentRole.TECH_LEAD,
+        role=AgentRole.ORCHESTRATOR,
         tools=[],
         worktree_path=str(tmp_path),
         thinking_level_override="high",
@@ -283,12 +279,7 @@ async def test_coordinator_escalate_and_pipeline_escalation_thinking_levels(tmp_
                 "conv_id": ctx["conversation_id"],
             }
         )
-        if role == AgentRole.COORDINATOR:
-            for tool in ctx["tools"]:
-                if getattr(tool, "__name__", "") == "escalate_to_tech_lead":
-                    msg = await tool(brief="Gathered facts: update zlib", domain="packages", target="zlib")
-                    return StageTurnResult(response_text=msg, usage=usage, files_modified=False)
-        if role == AgentRole.TECH_LEAD:
+        if role == AgentRole.ORCHESTRATOR:
             lead_calls += 1
             if lead_calls == 1:
                 for tool in ctx["tools"]:
@@ -326,20 +317,15 @@ async def test_coordinator_escalate_and_pipeline_escalation_thinking_levels(tmp_
     res = await container.single_agent_service.execute_prompt(
         "Update zlib across packages", use_worktree=False
     )
-    assert "coordinator_turn" in res.stage_history
-    assert "tech_lead_turn" in res.stage_history
-    assert "tech_lead_escalation" in res.stage_history
+    assert "orchestrator_turn" in res.stage_history
+    assert "orchestrator_escalation" in res.stage_history
 
-    coord_turn = next(r for r in recorded if r["role"] == AgentRole.COORDINATOR)
-    assert coord_turn["conv_id"] == res.task.conversation_id
-    assert coord_turn["thinking"] is None
-
-    lead_turns = [r for r in recorded if r["role"] == AgentRole.TECH_LEAD]
+    lead_turns = [r for r in recorded if r["role"] == AgentRole.ORCHESTRATOR]
     assert len(lead_turns) == 2
-    # Decomposition uses tech_lead's configured medium thinking + isolated context
+    # Main session turn uses orchestrator's configured medium thinking + session conversation_id
     assert lead_turns[0]["thinking"] is None
-    assert lead_turns[0]["conv_id"] is None
-    # Pipeline failure escalation overrides thinking_level to high
+    assert lead_turns[0]["conv_id"] == res.task.conversation_id
+    # Pipeline failure escalation overrides thinking_level to high + isolated context
     assert lead_turns[1]["thinking"] == "high"
     assert lead_turns[1]["conv_id"] is None
 
@@ -367,16 +353,7 @@ async def test_tech_lead_resolve_work_unit_confirms_noop_and_coordinator_ledger(
     async def _turn_runner(ctx: dict[str, Any]) -> StageTurnResult:
         nonlocal lead_calls
         role: AgentRole = ctx["role"]
-        if role == AgentRole.COORDINATOR:
-            for tool in ctx["tools"]:
-                if getattr(tool, "__name__", "") == "escalate_to_tech_lead":
-                    msg = await tool(
-                        brief="Update linux packages",
-                        domain="packages",
-                        target="packages/argp-standalone",
-                    )
-                    return StageTurnResult(response_text=msg, usage=usage, files_modified=False)
-        if role == AgentRole.TECH_LEAD:
+        if role == AgentRole.ORCHESTRATOR:
             lead_calls += 1
             if lead_calls == 1:
                 for tool in ctx["tools"]:
@@ -392,7 +369,7 @@ async def test_tech_lead_resolve_work_unit_confirms_noop_and_coordinator_ledger(
                     usage=usage,
                     files_modified=False,
                 )
-            # Second Tech Lead call: escalation from coder because no changes were needed
+            # Second Orchestrator call: escalation from coder because no changes were needed
             for tool in ctx["tools"]:
                 if getattr(tool, "__name__", "") == "resolve_work_unit":
                     await tool(
@@ -406,7 +383,7 @@ async def test_tech_lead_resolve_work_unit_confirms_noop_and_coordinator_ledger(
             )
         if role == AgentRole.JUNIOR_CODER:
             for tool in ctx["tools"]:
-                if getattr(tool, "__name__", "") == "escalate_to_tech_lead":
+                if getattr(tool, "__name__", "") == "escalate_to_orchestrator":
                     await tool(
                         brief="Already at latest upstream release 1.3; no edits required.",
                         domain="packages",

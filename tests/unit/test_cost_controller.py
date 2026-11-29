@@ -54,7 +54,7 @@ async def test_cost_controller_tracks_usage_pauses_on_budget_and_grants(tmp_path
     )
     entry, verdict = await controller.record_turn_usage(
         task=task,
-        role=AgentRole.TECH_LEAD,
+        role=AgentRole.ORCHESTRATOR,
         model_profile=cfg.models["neon"],
         usage=usage,
     )
@@ -88,7 +88,7 @@ async def test_monthly_spend_persists_when_sessions_deleted(tmp_path: Path):
             id="cost_m1",
             task_id=t1.id,
             subagent_run_id=None,
-            role="tech_lead",
+            role="orchestrator",
             model_id="gemini-4-argon",
             usage=TokenUsage(prompt_tokens=100, candidate_tokens=50, total_tokens=150),
             usd_cost=0.25,
@@ -176,7 +176,7 @@ async def test_reset_current_month_budget_clears_expenses_and_extra_budgets(tmp_
             id="cost_cur_1",
             task_id=t_cur.id,
             subagent_run_id=None,
-            role="tech_lead",
+            role="orchestrator",
             model_id="gemini-4-argon",
             usage=TokenUsage(prompt_tokens=500, candidate_tokens=200, total_tokens=700),
             usd_cost=4.50,

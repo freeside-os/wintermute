@@ -1,0 +1,210 @@
+{% extends "base.html" %}
+{% import "partials/_ui.html" as ui %}
+{% block title %}Workspace — Wintermute{% endblock %}
+{% block content %}
+<script type="application/json" id="wm-just-recipes">{{ recipes | tojson }}</script>
+
+<div class="wm-page"
+     x-data='{
+       tab: (["repos", "packages", "just"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "repos"),
+       recipes: JSON.parse(document.getElementById("wm-just-recipes").textContent || "[]"),
+       moduleFilter: "",
+       selectedRecipe: "{{ recipes[0].name if recipes else "" }}",
+       paramValues: {},
+       get filteredRecipes() {
+         if (!this.moduleFilter) return this.recipes;
+         return this.recipes.filter(r => r.module === this.moduleFilter);
+       },
+       get currentSpec() {
+         return this.recipes.find(r => r.name === this.selectedRecipe) || null;
+       },
+       selectPreset(name, params) {
+         this.moduleFilter = "";
+         this.selectedRecipe = name;
+         this.paramValues = Object.assign({}, params || {});
+         this.tab = "just";
+       },
+       commandPreview() {
+         if (!this.currentSpec) return "just";
+         const parts = ["just", this.currentSpec.name];
+         for (const p of this.currentSpec.parameters) {
+           const v = (this.paramValues[p.name] || "").trim();
+           if (v) parts.push(v);
+           else if (p.has_default) parts.push("[" + (p.default || "") + "]");
+           else parts.push("<" + p.name + ">");
+         }
+         return parts.join(" ");
+       }
+     }'
+     x-effect="history.replaceState(null, '', '#' + tab)">
+
+  <div class="wm-page-head">
+    <div>
+      <h1>Workspace</h1>
+      <p>Repository state, package build versions, and direct <code>just</code> execution in <code class="wm-mono">{{ workspace_root }}</code></p>
+    </div>
+    <div class="wm-page-actions">
+      <button type="button" class="wm-btn-ghost wm-btn-sm"
+              hx-get="/api/workspace/repos?partial=1"
+              hx-target="#workspace-repos"
+              hx-swap="outerHTML">{{ ui.icon("refresh", 13) }} Refresh git</button>
+      <button type="button" class="wm-btn-ghost wm-btn-sm"
+              hx-get="/api/workspace/packages?partial=1"
+              hx-target="#workspace-packages"
+              hx-swap="outerHTML">{{ ui.icon("refresh", 13) }} Refresh packages</button>
+    </div>
+  </div>
+
+  {%- set dirty_repos = repos | selectattr("dirty") | list -%}
+  {%- set running_jobs = jobs | selectattr("status", "equalto", "running") | list -%}
+  <div class="wm-stat-inline" aria-label="Workspace summary">
+    <span>Repos <strong>{{ repos | length }}</strong></span>
+    <span>Uncommitted <strong class="{% if dirty_repos %}wm-tone-warn{% else %}wm-tone-ok{% endif %}">{{ dirty_repos | length }}</strong></span>
+    <span>Packages <strong>{{ pkg_data.summary.total }}</strong></span>
+    <span>Built <strong class="wm-tone-ok">{{ pkg_data.summary.built }}</strong></span>
+    <span>Outdated <strong class="{% if pkg_data.summary.outdated %}wm-tone-warn{% endif %}">{{ pkg_data.summary.outdated }}</strong></span>
+    <span>Not built <strong>{{ pkg_data.summary.not_built }}</strong></span>
+    <span>Just targets <strong>{{ recipes | length }}</strong></span>
+    <span>Running jobs <strong class="{% if running_jobs %}wm-tone-run{% endif %}">{{ running_jobs | length }}</strong></span>
+  </div>
+
+  <div class="wm-tabs" role="tablist">
+    <button type="button" class="wm-tab" role="tab"
+            x-bind:aria-selected="tab === 'repos'"
+            x-on:click="tab = 'repos'">
+      Repositories <span class="wm-count">{{ repos | length }}</span>
+    </button>
+    <button type="button" class="wm-tab" role="tab"
+            x-bind:aria-selected="tab === 'packages'"
+            x-on:click="tab = 'packages'">
+      Packages <span class="wm-count">{{ pkg_data.summary.total }}</span>
+    </button>
+    <button type="button" class="wm-tab" role="tab"
+            x-bind:aria-selected="tab === 'just'"
+            x-on:click="tab = 'just'">
+      Just runner <span class="wm-count">{{ recipes | length }}</span>
+    </button>
+  </div>
+
+  <section x-show="tab === 'repos'" x-cloak>
+    {% include "partials/workspace_repos.html" %}
+  </section>
+
+  <section x-show="tab === 'packages'" x-cloak>
+    <search>
+      <form class="wm-toolbar"
+            method="GET"
+            action="/workspace"
+            hx-get="/api/workspace/packages?partial=1"
+            hx-target="#workspace-packages"
+            hx-trigger="submit, change, input changed delay:250ms from:#pkg-filter-q"
+            hx-swap="outerHTML">
+        <div class="wm-segmented" role="radiogroup" aria-label="Build status">
+          {% for val, label in [("", "All"), ("built", "Built"), ("outdated", "Outdated"), ("not_built", "Not built")] %}
+          <label><input type="radio" name="status" value="{{ val }}" {% if pkg_filters.status == val %}checked{% endif %}><span>{{ label }}</span></label>
+          {% endfor %}
+        </div>
+        <div class="wm-searchbar">
+          {{ ui.icon("search", 14) }}
+          <label for="pkg-filter-q" class="visually-hidden">Search packages</label>
+          <input id="pkg-filter-q" name="q" type="search" value="{{ pkg_filters.q }}" placeholder="Search package name or description…">
+        </div>
+        <label for="pkg-filter-group" class="visually-hidden">Package group</label>
+        <select id="pkg-filter-group" name="group" class="wm-select-chip">
+          <option value="">All groups</option>
+          {% for g in pkg_data.groups %}
+          <option value="{{ g }}" {% if pkg_filters.group == g %}selected{% endif %}>{{ g }}</option>
+          {% endfor %}
+        </select>
+      </form>
+    </search>
+
+    {% include "partials/workspace_packages.html" %}
+  </section>
+
+  <section x-show="tab === 'just'" x-cloak>
+    <div class="wm-card">
+      <div class="wm-card-head">
+        <h2>Run <code>just</code> target directly</h2>
+        <span class="wm-faint wm-small">Direct subprocess execution · no LLM involved</span>
+      </div>
+
+      <div class="wm-row" style="gap: 0.4rem; flex-wrap: wrap; margin-bottom: 0.9rem;">
+        <span class="wm-faint wm-small">Presets:</span>
+        <button type="button" class="wm-btn-ghost wm-btn-sm" x-on:click="selectPreset('pkg::build-group', { group_name: 'linux' })">pkg::build-group linux</button>
+        <button type="button" class="wm-btn-ghost wm-btn-sm" x-on:click="selectPreset('pkg::verify-all', {})">pkg::verify-all</button>
+        <button type="button" class="wm-btn-ghost wm-btn-sm" x-on:click="selectPreset('git::status', {})">git::status</button>
+        <button type="button" class="wm-btn-ghost wm-btn-sm" x-on:click="selectPreset('wintermute::test', {})">wintermute::test</button>
+      </div>
+
+      <form method="POST"
+            action="/api/workspace/just/run"
+            hx-post="/api/workspace/just/run"
+            hx-target="#workspace-job-detail"
+            hx-swap="outerHTML">
+        <div class="wm-form-grid">
+          <div>
+            <label for="just-module">Module</label>
+            <select id="just-module" x-model="moduleFilter" x-on:change="if (filteredRecipes.length && !filteredRecipes.some(r => r.name === selectedRecipe)) { selectedRecipe = filteredRecipes[0].name; paramValues = {}; }">
+              <option value="">All modules</option>
+              {% for m in recipe_modules %}
+              <option value="{{ m }}">{{ m }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div>
+            <label for="just-recipe">Target</label>
+            <select id="just-recipe" name="recipe" x-model="selectedRecipe" x-on:change="paramValues = {}">
+              <template x-for="r in filteredRecipes" :key="r.name">
+                <option :value="r.name" x-text="r.name"></option>
+              </template>
+            </select>
+          </div>
+        </div>
+
+        <template x-if="currentSpec">
+          <div style="margin-top: 0.5rem;">
+            <p class="wm-muted wm-small" x-text="currentSpec.doc" style="margin-bottom: 0.6rem;"></p>
+            <template x-if="currentSpec.parameters.length > 0">
+              <div class="wm-form-grid" style="margin-bottom: 0.75rem;">
+                <template x-for="p in currentSpec.parameters" :key="p.name">
+                  <div>
+                    <label :for="'just-param-' + p.name">
+                      <span class="wm-mono" x-text="p.name"></span>
+                      <span class="wm-faint wm-small" x-text="p.has_default ? '(optional)' : '(required)'"></span>
+                    </label>
+                    <input type="text"
+                           :id="'just-param-' + p.name"
+                           :name="'param_' + p.name"
+                           :required="!p.has_default"
+                           :placeholder="p.has_default ? ('default: ' + (p.default || 'empty')) : ('Enter ' + p.name)"
+                           x-model="paramValues[p.name]">
+                  </div>
+                </template>
+              </div>
+            </template>
+          </div>
+        </template>
+
+        <div class="wm-row-between" style="gap: 0.75rem; flex-wrap: wrap; margin-top: 0.75rem;">
+          <code class="wm-mono wm-small wm-muted" x-text="commandPreview()"></code>
+          <button type="submit">{{ ui.icon("play", 14) }} Run target</button>
+        </div>
+      </form>
+    </div>
+
+    <div style="margin-top: 1rem;">
+      {% set job = active_job %}
+      {% include "partials/workspace_job_detail.html" %}
+    </div>
+
+    <section class="wm-card wm-card-flush" style="margin-top: 1rem;">
+      <div class="wm-card-head" style="padding-block-end: 0.75rem;">
+        <h2>Recent runs <span class="wm-count">{{ jobs | length }}</span></h2>
+      </div>
+      {% set active_job_id = active_job.id if active_job else "" %}
+      {% include "partials/workspace_jobs.html" %}
+    </section>
+  </section>
+</div>
+{% endblock %}

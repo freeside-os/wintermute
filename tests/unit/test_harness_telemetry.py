@@ -145,3 +145,33 @@ def test_summarize_gate_failure_extracts_meaningful_error_lines() -> None:
     assert "missing field 'source'" in summary
     assert "status 1" in summary
 
+
+def test_tool_loop_detector_allows_fanout_and_blocks_identical_or_failing_loops() -> None:
+    from app.adapters.outbound.antigravity_harness import ToolLoopDetector
+
+    det = ToolLoopDetector(max_identical_calls=3, max_consecutive_failures=4)
+
+    # 1. Legitimate multi-item fan-out (26 distinct targets) is never blocked
+    for i in range(26):
+        assert det.check_before_call("view_file", {"path": f"packages/pkg-{i}/package.manifest"}) is None
+        det.record_outcome("view_file", failed=False)
+
+    # 2. Identical (tool, args) called 3 times -> blocked on 3rd attempt
+    assert det.check_before_call("http_fetch", {"url": "https://example.com/a"}) is None
+    assert det.check_before_call("http_fetch", {"url": "https://example.com/a"}) is None
+    reason = det.check_before_call("http_fetch", {"url": "https://example.com/a"})
+    assert reason is not None and "identical arguments" in reason
+
+    # 3. Consecutive failures on a tool -> blocked after 4 failures, reset on success
+    det2 = ToolLoopDetector(max_identical_calls=5, max_consecutive_failures=4)
+    for i in range(4):
+        assert det2.check_before_call("just_pkg_build", {"pkg_name": f"p{i}"}) is None
+        det2.record_outcome("just_pkg_build", failed=True)
+    fail_reason = det2.check_before_call("just_pkg_build", {"pkg_name": "p4"})
+    assert fail_reason is not None and "failed 4 times consecutively" in fail_reason
+
+    # Reset on success unblocks
+    det2.record_outcome("just_pkg_build", failed=False)
+    assert det2.check_before_call("just_pkg_build", {"pkg_name": "p5"}) is None
+
+

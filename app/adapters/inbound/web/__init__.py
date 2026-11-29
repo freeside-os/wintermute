@@ -15,6 +15,7 @@ from blacksheep.server.routing import Router
 from app.adapters.inbound.web.rendering import STATIC_DIR, build_jinja_env
 from app.adapters.inbound.web.routes_admin import register_admin_routes
 from app.adapters.inbound.web.routes_sessions import register_session_routes
+from app.adapters.inbound.web.routes_workspace import register_workspace_routes
 from app.adapters.inbound.web.security import (
     make_auth_middleware,
     make_csrf_middleware,
@@ -67,6 +68,7 @@ def create_app(
         cookie_secret=cookie_secret,
     )
     register_admin_routes(bs_app, resolved_container, jinja_env)
+    register_workspace_routes(bs_app, resolved_container, jinja_env)
 
     pricing_sync_task: asyncio.Task[Any] | None = None
 

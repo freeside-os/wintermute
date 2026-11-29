@@ -8,7 +8,7 @@ skills:
   - release-and-git
 allowed_tools:
   - "@domain"
-  - escalate_to_tech_lead
+  - escalate_to_orchestrator
   - search_memory
   - save_memory_note
   - view_file

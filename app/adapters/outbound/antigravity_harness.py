@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import re
@@ -49,6 +50,66 @@ _BLOCKED_RAW_COMMANDS = (
 )
 _CONVERSATION_ID_RE = re.compile(r"^[a-zA-Z0-9-]+$")
 _logger = logging.getLogger(__name__)
+_LOOP_EXEMPT_TOOLS = frozenset({"get_work_unit_status", "list_directory"})
+
+
+class ToolLoopDetector:
+    """Detect stuck agent tool-call loops without blocking legitimate multi-item fan-out."""
+
+    def __init__(
+        self,
+        *,
+        max_identical_calls: int = 3,
+        max_consecutive_failures: int = 4,
+        window_size: int = 16,
+    ) -> None:
+        self.max_identical_calls = max_identical_calls
+        self.max_consecutive_failures = max_consecutive_failures
+        self.window_size = window_size
+        self._recent_sigs: list[tuple[str, str]] = []
+        self._consecutive_failures: dict[str, int] = {}
+
+    @staticmethod
+    def _canonical_args(args: Any) -> str:
+        if args is None:
+            return ""
+        try:
+            return json.dumps(args, sort_keys=True, default=str)[:400]
+        except Exception:
+            return str(args)[:400]
+
+    def check_before_call(self, tool_name: str, args: Any) -> str | None:
+        """Return a rejection reason if calling *tool_name* with *args* is a loop, else None."""
+        if not tool_name or tool_name in _LOOP_EXEMPT_TOOLS:
+            return None
+        fail_count = self._consecutive_failures.get(tool_name, 0)
+        if fail_count >= self.max_consecutive_failures:
+            return (
+                f"Loop detected: '{tool_name}' failed {fail_count} times consecutively. "
+                f"Change strategy, inspect the error, delegate, or escalate instead of retrying."
+            )
+        sig = (tool_name, self._canonical_args(args))
+        seen = sum(1 for item in self._recent_sigs if item == sig)
+        if seen >= self.max_identical_calls - 1:
+            return (
+                f"Loop detected: '{tool_name}' was called with identical arguments "
+                f"{seen + 1} times. Try a different approach, delegate, or escalate."
+            )
+        self._recent_sigs.append(sig)
+        if len(self._recent_sigs) > self.window_size:
+            del self._recent_sigs[0]
+        return None
+
+    def record_outcome(self, tool_name: str, *, failed: bool) -> None:
+        """Update consecutive failure count for *tool_name* after execution."""
+        if not tool_name:
+            return
+        if failed:
+            self._consecutive_failures[tool_name] = (
+                self._consecutive_failures.get(tool_name, 0) + 1
+            )
+        else:
+            self._consecutive_failures.pop(tool_name, None)
 
 
 def build_question_hook_result(
@@ -893,7 +954,9 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                         or ""
                     )
                     if raw_path:
-                        await pre_write_callback(str(raw_path))
+                        rejection = await pre_write_callback(str(raw_path))
+                        if rejection:
+                            return types.HookResult(allow=False, reason=rejection)
                 return types.HookResult(allow=True)
 
             agent_hooks.append(_materialize_before_write)
@@ -921,6 +984,23 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
 
         pending_calls = _pending_calls if _pending_calls is not None else {}
         recorded_call_ids = _recorded_call_ids if _recorded_call_ids is not None else set()
+        loop_detector = ToolLoopDetector()
+
+        @hooks.pre_tool_call_decide
+        async def _detect_tool_loop(data: Any) -> Any:
+            tname = str(getattr(data, "name", "") or "")
+            args = getattr(data, "args", None)
+            rejection = loop_detector.check_before_call(tname, args)
+            if rejection:
+                if event_callback is not None:
+                    event_callback(
+                        "LOOP_DETECTED",
+                        {"tool": tname, "reason": rejection, "role": role.value},
+                    )
+                return types.HookResult(allow=False, reason=rejection)
+            return types.HookResult(allow=True)
+
+        agent_hooks.append(_detect_tool_loop)
 
         @hooks.post_tool_call
         async def _on_post_tool_call(data: Any) -> None:
@@ -937,6 +1017,9 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                 args_summary = ""
                 duration_ms = None
             err = getattr(data, "error", None)
+            raw_res = getattr(data, "result", None)
+            res_failed = isinstance(raw_res, str) and raw_res.lstrip().startswith("[FAILED]")
+            loop_detector.record_outcome(tool_name, failed=bool(err or res_failed))
             wintermute_metrics.record_tool_call(
                 tool=tool_name,
                 role=role.value,
@@ -1255,6 +1338,7 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                             "model_override": model_override,
                             "thinking_level_override": thinking_level_override,
                             "conversation_id": conversation_id,
+                            "pre_write_callback": pre_write_callback,
                             "interaction_callback": interaction_callback,
                             "subagent_tools": subagent_tools,
                             "extra_skills": extra_skills,

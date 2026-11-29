@@ -1,10 +1,68 @@
 {% import "partials/_ui.html" as ui %}
 <div id="wu-details" {% if wu_oob %}hx-swap-oob="true"{% endif %}>
-  {% if not work_units %}
-  <div class="wm-empty">
-    {{ ui.icon("activity", 22) }}
-    <span>No work units yet. The coordinator dispatches them as the session plans its work.</span>
-  </div>
+  {% if orchestrator %}
+  {% set orch_tone = orchestrator.status | tone %}
+  <article x-show="sel === 'orchestrator'" {% if default_wu != 'orchestrator' %}x-cloak{% endif %} aria-label="Orchestrator activity">
+    <div class="wm-wu-head">
+      <div class="wm-grow">
+        <h2>Orchestrator <span class="wm-faint" style="font-weight: 400;">· {{ task.domain or "auto" }}</span></h2>
+        <div class="wm-kv">
+          {{ ui.status(orchestrator.status) }}
+          {% if orchestrator.active_tool %}<span class="wm-chip wm-tone-run"><span class="wm-dot wm-pulse"></span><span class="wm-mono">{{ orchestrator.active_tool }}</span></span>{% endif %}
+          <span>Dispatched <strong>{{ orchestrator.dispatched_count }}</strong></span>
+          <span>Tools <strong>{{ orchestrator.tool_calls }}</strong></span>
+          <span>Cost <strong>{{ orchestrator.usd_cost | usd }}</strong></span>
+          <span>Tokens <strong>{{ orchestrator.total_tokens | tokens_short }}</strong></span>
+        </div>
+      </div>
+    </div>
+
+    <p class="wm-section-label">Current focus</p>
+    <div class="wm-summary wm-tone-{{ orch_tone }}">{{ orchestrator.phase }}</div>
+
+    {% if orchestrator.intents %}
+    <p class="wm-section-label">Planning steps</p>
+    <ol class="wm-timeline">
+      {% for step in orchestrator.intents %}
+      {% set is_last = loop.last %}
+      {% set st_cls = "is-active" if (is_last and orchestrator.status == "RUNNING") else ("is-fail" if (is_last and orchestrator.status in ["BLOCKED", "FAILED"]) else "is-done") %}
+      <li class="{{ st_cls }}">
+        <span class="wm-tl-dot"></span>
+        <span>{{ step.text | compact(140) }}</span>
+        <span class="wm-tl-meta" data-local-time="{{ step.timestamp }}">{{ (step.timestamp | ts)[11:] }}</span>
+      </li>
+      {% endfor %}
+    </ol>
+    {% endif %}
+
+    {% if orchestrator.runs %}
+    <p class="wm-section-label">Orchestrator turns</p>
+    <ul class="wm-bars" style="margin-block-end: 0.9rem;">
+      {% for r in orchestrator.runs %}
+      <li>
+        <span class="wm-mono">{{ r.role }} <span class="wm-faint">({{ r.model }})</span></span>
+        <span class="wm-mono">{{ r.usd_cost | usd }} · {{ r.total_tokens | tokens_short }} tok</span>
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+
+    <p class="wm-section-label">Live activity</p>
+    {% if orchestrator.recent %}
+    <div class="wm-events-inline">
+      {% for ev in orchestrator.recent %}
+      {% set cat = ev.event_type | event_cat %}
+      <div class="wm-event-line wm-ev-{{ cat }}">
+        <span class="wm-faint" title="{{ ev.timestamp }}" data-local-time="{{ ev.timestamp }}">{{ (ev.timestamp | ts)[11:] }}</span>
+        <span class="wm-ev-type">{{ ev.event_type }}</span>
+        <span>{{ ev.content | compact(200) }}</span>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="wm-faint wm-small">Waiting for orchestrator events…</p>
+    {% endif %}
+  </article>
   {% endif %}
   {% for wu in work_units %}
   {% set tone = wu.status | tone %}
@@ -61,11 +119,6 @@
       </li>
       {% endfor %}
     </ol>
-
-    <details class="wm-disclosure" x-on:toggle="if ($el.open) loadLogs('{{ wu.id }}')">
-      <summary>{{ ui.icon("terminal", 14) }} Logs {{ ui.icon("chevron-down", 14, "wm-chev") }}</summary>
-      <pre class="wm-pre" style="margin-block-start: 0.5rem;" x-text="logs['{{ wu.id }}'] || 'Loading…'"></pre>
-    </details>
   </article>
   {% endfor %}
 </div>

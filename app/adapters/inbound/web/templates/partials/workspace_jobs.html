@@ -1,0 +1,38 @@
+{% import "partials/_ui.html" as ui %}
+<div id="workspace-jobs"
+     hx-get="/api/workspace/just/jobs?partial=1{% if active_job_id %}&job_id={{ active_job_id }}{% endif %}"
+     hx-trigger="wm:workspace-jobs-refresh from:body"
+     hx-swap="outerHTML">
+  {% if not jobs %}
+  <div class="wm-empty" style="padding: 1.25rem 1rem;">{{ ui.icon("terminal", 18) }}<span>No direct <code>just</code> runs yet.</span></div>
+  {% else %}
+  <div class="table-wrapper" style="border: 0; border-radius: 0;">
+    <table>
+      <thead>
+        <tr>
+          <th>Command</th>
+          <th>Status</th>
+          <th class="wm-num">Exit</th>
+          <th class="wm-num">Duration</th>
+          <th class="wm-num">Started</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for j in jobs %}
+        <tr class="{% if j.status == 'running' %}wm-row-tone wm-tone-run is-running{% endif %}"
+            style="cursor: pointer;"
+            hx-get="/api/workspace/just/jobs/{{ j.id }}?partial=1"
+            hx-target="#workspace-job-detail"
+            hx-swap="outerHTML">
+          <td class="wm-mono wm-small">{{ j.command_display }}</td>
+          <td>{{ ui.status(j.status) }}</td>
+          <td class="wm-num wm-mono">{{ j.exit_code if j.exit_code is not none else "—" }}</td>
+          <td class="wm-num wm-mono wm-small wm-muted">{% if j.duration_ms is not none %}{{ "%.1f" | format(j.duration_ms / 1000.0) }}s{% else %}—{% endif %}</td>
+          <td class="wm-num wm-small wm-muted">{{ ui.ago(j.started_at) }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>

@@ -1,9 +1,20 @@
 {% import "partials/_ui.html" as ui %}
 <div id="work-units-panel">
-  {% if not work_units_sorted %}
-  <p class="wm-empty">No work units dispatched yet.</p>
-  {% else %}
   <ul class="wm-wu-list">
+    {% if orchestrator %}
+    {% set orch_tone = orchestrator.status | tone %}
+    <li>
+      <button type="button" class="wm-wu-item wm-tone-{{ orch_tone }}" data-wu-id="orchestrator"
+              x-on:click="select('orchestrator')" x-bind:aria-current="sel === 'orchestrator'">
+        <span class="wm-dot {% if orchestrator.status == 'RUNNING' %}wm-pulse{% endif %}" title="{{ orchestrator.status }}"></span>
+        <span class="wm-wu-name" title="Root Orchestrator">Orchestrator</span>
+        <span class="wm-wu-cost">{% if orchestrator.usd_cost %}{{ orchestrator.usd_cost | usd2 }}{% endif %}</span>
+        <span class="wm-wu-sub">
+          <span class="wm-truncate">{{ orchestrator.phase | compact(48) }}</span>
+        </span>
+      </button>
+    </li>
+    {% endif %}
     {% for wu in work_units_sorted %}
     {% set tone = wu.status | tone %}
     <li>
@@ -25,5 +36,7 @@
     </li>
     {% endfor %}
   </ul>
+  {% if not work_units_sorted %}
+  <p class="wm-empty" style="padding-block: 0.9rem;">No work units dispatched yet.</p>
   {% endif %}
 </div>

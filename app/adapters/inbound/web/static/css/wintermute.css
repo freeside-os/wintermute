@@ -1342,6 +1342,12 @@ details>summary::after {
   border-block-end: 1px solid var(--wm-border);
   margin-block-end: 1rem;
   overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.wm-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .wm-tab {
@@ -1354,8 +1360,7 @@ details>summary::after {
   padding: 0.55rem 0;
   font-size: 0.82rem;
   color: var(--wm-muted);
-  border-block-end: 1px solid transparent;
-  margin-block-end: -1px;
+  border-block-end: 2px solid transparent;
 }
 
 .wm-tab:hover {
@@ -1438,6 +1443,84 @@ dialog>article form>footer {
   text-transform: uppercase;
   letter-spacing: 0.1em;
   font-weight: 500;
+}
+
+dialog.wm-report-dialog:modal {
+  max-inline-size: min(920px, 94vw);
+  max-block-size: 86vh;
+  overflow: hidden;
+}
+
+dialog.wm-report-dialog > article {
+  display: flex;
+  flex-direction: column;
+  max-block-size: 86vh;
+}
+
+.wm-report-body {
+  overflow-y: auto;
+  flex: 1 1 auto;
+  padding-block: 0.25rem 0.5rem;
+}
+
+.wm-report-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  margin-block-end: 0.85rem;
+}
+
+.wm-report-section {
+  margin-block-start: 1rem;
+}
+
+.wm-report-list {
+  margin: 0.35rem 0 0 1.15rem;
+  padding: 0;
+  font-size: 0.84rem;
+}
+
+.wm-report-list li + li {
+  margin-block-start: 0.25rem;
+}
+
+.wm-report-repos {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.wm-report-repo-card {
+  border: 1px solid var(--wm-border);
+  border-radius: var(--wm-radius);
+  padding: 0.7rem 0.85rem;
+  background: var(--wm-surface);
+}
+
+.wm-sha-btn {
+  border: 0;
+  padding: 0.1rem 0.35rem;
+  cursor: pointer;
+  font: inherit;
+}
+
+.wm-sha-btn:hover {
+  filter: brightness(1.15);
+}
+
+.wm-table-scroll {
+  overflow-x: auto;
+}
+
+.wm-report-table td,
+.wm-report-table th {
+  white-space: nowrap;
+}
+
+.wm-report-table td:last-child {
+  white-space: normal;
+  min-inline-size: 16rem;
 }
 
 dialog.wm-palette:modal {
@@ -1612,6 +1695,10 @@ dialog.wm-palette:modal {
   min-block-size: 0;
   display: grid;
   grid-template-columns: 18.5rem minmax(0, 1fr) minmax(23rem, 29rem);
+}
+
+.wm-session-body.is-chat-collapsed {
+  grid-template-columns: 18.5rem minmax(0, 1fr) 2.5rem;
 }
 
 .wm-diff-backdrop {
@@ -1827,8 +1914,6 @@ dialog.wm-palette:modal {
   border-radius: var(--wm-radius);
   background: var(--wm-surface);
   border: 1px solid var(--wm-border);
-  max-block-size: 380px;
-  overflow-y: auto;
   margin-block-end: 1.1rem;
 }
 
@@ -2327,6 +2412,49 @@ pre.wm-pre {
   overflow: hidden;
 }
 
+.wm-pane-chat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.wm-chat-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-block-size: 0;
+}
+
+.wm-chat-rail {
+  all: unset;
+  box-sizing: border-box;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.7rem;
+  inline-size: 100%;
+  block-size: 100%;
+  padding-block: 0.75rem;
+  color: var(--wm-muted);
+  transition: color 0.12s ease, background 0.12s ease;
+}
+
+.wm-chat-rail:hover {
+  color: var(--wm-text);
+  background: color-mix(in srgb, var(--wm-text) 4%, transparent);
+}
+
+.wm-chat-rail-label {
+  writing-mode: vertical-rl;
+  text-orientation: mixed;
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
 #session-chat {
   display: flex;
   flex-direction: column;
@@ -2533,7 +2661,7 @@ pre.wm-pre {
 
 .wm-event-line {
   display: grid;
-  grid-template-columns: 4.6rem 13.5rem minmax(0, 1fr);
+  grid-template-columns: 4.6rem 13.5rem 9.5rem minmax(0, 1fr);
   gap: 0.9rem;
 }
 
@@ -2541,7 +2669,7 @@ pre.wm-pre {
   color: #66655f;
 }
 
-.wm-event-line> :nth-child(3) {
+.wm-event-line> :last-child {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2552,7 +2680,7 @@ pre.wm-pre {
   background: rgb(255 255 255 / 3%);
 }
 
-.wm-event-line:hover> :nth-child(3) {
+.wm-event-line:hover> :last-child {
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -2562,6 +2690,30 @@ pre.wm-pre {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--ev, #a09f9a);
+}
+
+.wm-event-line .wm-ev-wu {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #7c7a74;
+}
+
+.wm-event-line .wm-ev-wu[data-wu-key] {
+  cursor: pointer;
+}
+
+.wm-event-line .wm-ev-wu[data-wu-key]:hover {
+  text-decoration: underline;
+}
+
+.wm-event-line .wm-ev-wu.is-wu {
+  color: #d6c89a;
+}
+
+.wm-filter-chip.is-wu-filter {
+  border-color: #d6c89a66;
+  color: #d6c89a;
 }
 
 .wm-ev-error {
@@ -3113,4 +3265,22 @@ pre.wm-pre {
     grid-template-columns: 1fr;
     gap: 0;
   }
+}
+
+.wm-events-inline {
+  background: var(--wm-code-bg, var(--wm-surface));
+  color: var(--wm-code-fg);
+  border: 1px solid var(--wm-border);
+  border-radius: 6px;
+  padding: 0.45rem 0.65rem;
+  max-block-size: 340px;
+  overflow-y: auto;
+  font-family: var(--wm-mono);
+  font-size: 0.68rem;
+  line-height: 1.55;
+}
+
+.wm-events-inline .wm-event-line {
+  grid-template-columns: 3.8rem 8.5rem minmax(0, 1fr);
+  gap: 0.55rem;
 }

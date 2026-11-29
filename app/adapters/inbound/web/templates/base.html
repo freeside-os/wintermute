@@ -17,6 +17,7 @@
 </head>
 <body class="{% block body_class %}{% endblock %}">
   {% set nav = [
+    ("/workspace", "Workspace", "folder", current_path.startswith("/workspace")),
     ("/sessions", "Sessions", "sessions", current_path == "/" or current_path.startswith("/sessions")),
     ("/admin/memory", "Memory", "memory", current_path.startswith("/admin/memory")),
   ] %}

@@ -88,6 +88,68 @@ def _is_trivial_summary(text: str) -> bool:
     return cleaned in {"", "lgtm", "ok", "done", "no changes needed", "no edits needed"}
 
 
+def _is_test_file_path(rel_path: str) -> bool:
+    """Return True when *rel_path* (relative to workspace or sub-repo) is a test file or test fixture."""
+    parts = [p for p in Path(rel_path).parts if p and p != "."]
+    if not parts:
+        return False
+    if any(p in {"tests", "test", "__tests__", "benches"} for p in parts[:-1]):
+        return True
+    fname = parts[-1].lower()
+    if fname == "conftest.py":
+        return True
+    if fname.startswith("test_") or fname.endswith(
+        ("_test.py", "_tests.py", "_test.rs", "_tests.rs", ".spec.js", ".test.js", ".spec.ts", ".test.ts")
+    ):
+        return True
+    return False
+
+
+def _has_dirty_files_in_diff(
+    diff_text: str, *, domain: str, target: str | None
+) -> bool:
+    """Return True when `WorktreePort.get_git_diff()` reports uncommitted files for `(domain, target)`."""
+    if not diff_text or not diff_text.strip():
+        return False
+    current_repo: str | None = None
+    in_diff_body = False
+    clean_pkg: str | None = None
+    if domain == "packages" and target:
+        cand = target.strip().strip("/").removeprefix("packages/").strip("/")
+        for suffix in ("/package.manifest", "/package.justfile", "/README.md"):
+            if cand.endswith(suffix):
+                cand = cand[: -len(suffix)].strip("/")
+        clean_pkg = cand or None
+
+    for raw_line in diff_text.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("=== ") and stripped.endswith(" ==="):
+            current_repo = stripped[4:-4].strip()
+            in_diff_body = False
+            continue
+        if current_repo != domain:
+            continue
+        if raw_line.startswith("diff --git "):
+            in_diff_body = True
+            if clean_pkg is None:
+                return True
+            if f" a/{clean_pkg}/" in raw_line or f" b/{clean_pkg}/" in raw_line:
+                return True
+            continue
+        if in_diff_body or not stripped:
+            continue
+        if len(raw_line) > 3 and raw_line[2] == " ":
+            rel_path = raw_line[3:].strip()
+            if " -> " in rel_path:
+                rel_path = rel_path.split(" -> ", 1)[1].strip()
+            rel_path = rel_path.strip('"')
+            if not rel_path:
+                continue
+            if clean_pkg is None or rel_path == clean_pkg or rel_path.startswith(f"{clean_pkg}/"):
+                return True
+    return False
+
+
 def _summarize_gate_failure(gate_report: str, max_chars: int = 200) -> str:
     """Extract up to 2 concise error lines from a failed gate report."""
     lines = [
@@ -179,6 +241,24 @@ class WorkUnitPipelineEngine:
                 task_id, domain=domain, target=target
             )
         return await self.worktree.get_latest_mtime(task_id, domain=domain)
+
+    async def _has_uncommitted_target_edits(
+        self, task_id: str, work_unit: WorkUnit
+    ) -> bool:
+        """Return True if uncommitted edits already exist in the worktree for `work_unit`."""
+        if work_unit.last_file_modified_at > 0:
+            return True
+        if work_unit.domain not in self.config.workspace.sub_repos:
+            return False
+        try:
+            diff_text = await self.worktree.get_git_diff(
+                task_id, sub_repos=[work_unit.domain]
+            )
+        except Exception:
+            return False
+        return _has_dirty_files_in_diff(
+            diff_text, domain=work_unit.domain, target=work_unit.target
+        )
 
     async def _commit_changes(
         self,
@@ -361,24 +441,36 @@ class WorkUnitPipelineEngine:
             task.branch_name = wt_info.branch_name
             await self.storage.upsert_task(task)
 
-        async def _pre_write_materialize(raw_path: str) -> None:
+        current_stage_ref: dict[str, str] = {"name": ""}
+
+        async def _pre_write_materialize(raw_path: str) -> str | None:
             wt_abs = Path(os.path.abspath(wt_info.root_path))
             ws_abs = Path(os.path.abspath(self.config.workspace.workspace_root))
             raw_p = Path(raw_path)
             cand = Path(os.path.abspath(raw_p if raw_p.is_absolute() else wt_abs / raw_p))
             matched_repo: str | None = None
+            repo_rel_str: str = raw_path
             for base in (wt_abs, ws_abs):
                 try:
                     rel = cand.relative_to(base)
                     if rel.parts and rel.parts[0] in self.config.workspace.sub_repos:
                         matched_repo = rel.parts[0]
+                        repo_rel_str = str(Path(*rel.parts[1:])) if len(rel.parts) > 1 else ""
                         break
+                    repo_rel_str = str(rel)
                 except ValueError:
                     continue
+            if current_stage_ref["name"] == "write_tests" and repo_rel_str and not _is_test_file_path(repo_rel_str):
+                return (
+                    f"Stage 'write_tests' only allows creating or editing test files "
+                    f"(e.g. under `tests/` or `*_test.*`); '{repo_rel_str}' is a production file. "
+                    f"Save production changes for the next `implement` stage."
+                )
             if matched_repo:
                 await self.worktree.ensure_materialized(task.id, [matched_repo])
             elif work_unit.domain in self.config.workspace.sub_repos:
                 await self.worktree.ensure_materialized(task.id, [work_unit.domain])
+            return None
 
         stage_history: list[str] = []
         last_failure_output = ""
@@ -408,6 +500,7 @@ class WorkUnitPipelineEngine:
 
             work_unit.current_stage_idx = idx
             work_unit.current_stage_name = stage.name
+            current_stage_ref["name"] = stage.name
             await self.storage.upsert_work_unit(work_unit)
             stage_history.append(stage.name)
 
@@ -497,16 +590,21 @@ class WorkUnitPipelineEngine:
                     stage=stage,
                     last_failure_output=last_failure_output,
                 )
-                if role_cfg.is_tool_allowed("escalate_to_tech_lead"):
+                if role_cfg.is_tool_allowed("escalate_to_orchestrator") or role_cfg.is_tool_allowed("escalate_to_tech_lead"):
                     prompt = (
                         f"{prompt}\n\n"
                         "If no file changes are needed (e.g. target is already up-to-date and passes verification), "
-                        "or if you are blocked or need clarification from the Tech Lead, call "
-                        "`escalate_to_tech_lead(brief=...)` instead of making dummy edits or stopping with a question."
+                        "or if you are blocked or need clarification from the Orchestrator, call "
+                        "`escalate_to_orchestrator(brief=...)` instead of making dummy edits or stopping with a question."
                     )
 
                 before_mtime = await self._get_latest_mtime(
                     task.id, domain=work_unit.domain, target=work_unit.target
+                )
+                pre_existing_dirty = (
+                    await self._has_uncommitted_target_edits(task.id, work_unit)
+                    if stage.require_file_edits
+                    else False
                 )
 
                 async def _stop_gate(
@@ -516,6 +614,7 @@ class WorkUnitPipelineEngine:
                     req_edits: bool = stage.require_file_edits,
                     stage_name: str = stage.name,
                     baseline_mtime: float = before_mtime,
+                    has_prior_dirty: bool = pre_existing_dirty,
                     esc_state: dict[str, str] = escalation_state,
                 ) -> tuple[bool, str]:
                     if not req_edits or esc_state:
@@ -527,9 +626,13 @@ class WorkUnitPipelineEngine:
                     )
                     if current_mtime > baseline_mtime:
                         return True, ""
+                    if has_prior_dirty or await self._has_uncommitted_target_edits(
+                        task.id, work_unit
+                    ):
+                        return True, ""
                     reason = (
                         f"Stage '{stage_name}' requires creating or editing files "
-                        "in the worktree before stopping (or call `escalate_to_tech_lead` if no changes are needed or if blocked)."
+                        "in the worktree before stopping (or call `escalate_to_orchestrator` if no changes are needed or if blocked)."
                     )
                     await self._emit(
                         task.id,
@@ -556,12 +659,26 @@ class WorkUnitPipelineEngine:
                         "STRAYLIGHT_BUILDER_OUTPUT_ROOT": str(
                             Path(wt_info.build_root) / "packages"
                         ),
+                        "WINTERMUTE_TASK_ID": task.id,
+                        "WINTERMUTE_WORK_UNIT_ID": work_unit.id,
                     }
                     use_review_schema = (
                         ReviewVerdict is not None
                         and stage.pass_git_diff
                         and role == AgentRole.REVIEWER
                     )
+
+                    def _wu_event_callback(
+                        ev_type: str, ev_payload: dict[str, Any]
+                    ) -> None:
+                        if event_callback is None:
+                            return
+                        enriched = dict(ev_payload) if ev_payload else {}
+                        enriched.setdefault("work_unit_id", work_unit.id)
+                        if work_unit.target:
+                            enriched.setdefault("work_unit_target", work_unit.target)
+                        event_callback(ev_type, enriched)
+
                     turn = await self.harness.run_stage_turn(
                         task=task,
                         work_unit=work_unit,
@@ -577,7 +694,7 @@ class WorkUnitPipelineEngine:
                             None if effective_read_only else _pre_write_materialize
                         ),
                         interaction_callback=interaction_callback,
-                        event_callback=event_callback,
+                        event_callback=_wu_event_callback if event_callback is not None else None,
                         exclude_skills=work_unit.skills or None,
                         env_overrides=wt_env,
                         response_schema=ReviewVerdict if use_review_schema else None,
@@ -703,6 +820,50 @@ class WorkUnitPipelineEngine:
                     continue
 
                 if escalation_state:
+                    has_dirty_now = (
+                        files_modified
+                        or pre_existing_dirty
+                        or await self._has_uncommitted_target_edits(task.id, work_unit)
+                    )
+                    # If coder escalated purely because uncommitted edits are already present in
+                    # the worktree (e.g. written in write_tests or a prior attempt) and the next
+                    # stage is a deterministic validation gate, advance into validation -> commit
+                    # instead of deadlocking in escalation.
+                    brief_lower = (escalation_state.get("brief") or "").lower()
+                    already_present_escalation = has_dirty_now and any(
+                        phrase in brief_lower
+                        for phrase in (
+                            "no file changes",
+                            "no additional file",
+                            "no file edits",
+                            "no edits needed",
+                            "no changes needed",
+                            "already present",
+                            "already has",
+                            "already updated",
+                            "already implemented",
+                        )
+                    )
+                    next_is_gate = (
+                        idx + 1 < len(template.stages)
+                        and template.stages[idx + 1].kind == StageKind.GATE
+                    )
+                    if already_present_escalation and next_is_gate:
+                        work_unit.last_file_modified_at = max(
+                            work_unit.last_file_modified_at, after_mtime or time.time()
+                        )
+                        await self._emit(
+                            task.id,
+                            "STAGE_ADVANCED_WITH_EXISTING_EDITS",
+                            (
+                                f"[{work_unit.id}] Stage '{stage.name}' found existing uncommitted edits "
+                                "in worktree; proceeding to validation gate."
+                            ),
+                            {"work_unit_id": work_unit.id, "stage": stage.name},
+                            event_callback=event_callback,
+                        )
+                        idx += 1
+                        continue
                     detail = escalation_state.get("brief") or (
                         f"Stage '{stage.name}' escalated to Tech Lead."
                     )
@@ -715,21 +876,38 @@ class WorkUnitPipelineEngine:
                     )
 
                 if stage.require_file_edits and not files_modified:
-                    attempts = work_unit.gate_attempts.get(stage.name, 0) + 1
-                    work_unit.gate_attempts[stage.name] = attempts
-                    await self.storage.upsert_work_unit(work_unit)
-                    if attempts >= template.max_retries_per_gate:
-                        return await self._escalate(
-                            task,
-                            work_unit,
-                            stage_history,
-                            f"Stage '{stage.name}' required file edits but none were made after {attempts} attempt(s).",
+                    if pre_existing_dirty or await self._has_uncommitted_target_edits(
+                        task.id, work_unit
+                    ):
+                        work_unit.last_file_modified_at = max(
+                            work_unit.last_file_modified_at, after_mtime or time.time()
+                        )
+                        await self._emit(
+                            task.id,
+                            "STAGE_ADVANCED_WITH_EXISTING_EDITS",
+                            (
+                                f"[{work_unit.id}] Stage '{stage.name}' satisfied by existing "
+                                "uncommitted worktree edits; advancing."
+                            ),
+                            {"work_unit_id": work_unit.id, "stage": stage.name},
                             event_callback=event_callback,
                         )
-                    last_failure_output = (
-                        f"Stage '{stage.name}' completed without modifying any files."
-                    )
-                    continue
+                    else:
+                        attempts = work_unit.gate_attempts.get(stage.name, 0) + 1
+                        work_unit.gate_attempts[stage.name] = attempts
+                        await self.storage.upsert_work_unit(work_unit)
+                        if attempts >= template.max_retries_per_gate:
+                            return await self._escalate(
+                                task,
+                                work_unit,
+                                stage_history,
+                                f"Stage '{stage.name}' required file edits but none were made after {attempts} attempt(s).",
+                                event_callback=event_callback,
+                            )
+                        last_failure_output = (
+                            f"Stage '{stage.name}' completed without modifying any files."
+                        )
+                        continue
 
                 review_rejected = (
                     isinstance(turn.structured_output, dict)
@@ -781,6 +959,7 @@ class WorkUnitPipelineEngine:
                             task_id=task.id,
                             domain=work_unit.domain,
                             target=work_unit.target,
+                            work_unit_id=work_unit.id,
                         )
                         wintermute_metrics.record_gate(
                             stage=stage.name, validator=validator, passed=ok
@@ -962,7 +1141,7 @@ class WorkUnitPipelineEngine:
         await self._emit(
             task.id,
             "WORK_UNIT_ESCALATED",
-            f"[{work_unit.id}] Escalated to tech_lead: {reason}",
+            f"[{work_unit.id}] Escalated to orchestrator: {reason}",
             {"work_unit_id": work_unit.id, "reason": reason},
             event_callback=event_callback,
         )
