@@ -1,8 +1,14 @@
 {% import "partials/_ui.html" as ui %}
-<div id="workspace-jobs"
-     hx-get="/api/workspace/just/jobs?partial=1{% if active_job_id %}&job_id={{ active_job_id }}{% endif %}"
-     hx-trigger="wm:workspace-jobs-refresh from:body"
-     hx-swap="outerHTML">
+{%- set has_running = jobs | selectattr("status", "equalto", "running") | list | length > 0 -%}
+<section id="workspace-jobs"
+         class="wm-card wm-card-flush"
+         style="margin-top: 1rem;"
+         hx-get="/api/workspace/just/jobs?partial=1{% if active_job_id %}&job_id={{ active_job_id }}{% endif %}"
+         hx-trigger="{% if has_running %}every 2s[!document.hidden], {% endif %}wm:workspace-jobs-refresh from:body"
+         hx-swap="outerHTML">
+  <div class="wm-card-head" style="padding-block-end: 0.75rem;">
+    <h2>Recent runs <span class="wm-count">{{ jobs | length }}</span></h2>
+  </div>
   {% if not jobs %}
   <div class="wm-empty" style="padding: 1.25rem 1rem;">{{ ui.icon("terminal", 18) }}<span>No direct <code>just</code> runs yet.</span></div>
   {% else %}
@@ -35,4 +41,4 @@
     </table>
   </div>
   {% endif %}
-</div>
+</section>

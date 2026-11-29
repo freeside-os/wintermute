@@ -216,12 +216,15 @@ def register_workspace_routes(
         if job is None:
             return json_response({"error": "Job not found"}, status=404)
         if is_htmx(request) or _as_bool(_query_param(request, "partial")):
-            return render_template(
+            resp = render_template(
                 jinja_env,
                 request,
                 "partials/workspace_job_detail.html",
                 {"job": job.to_dict()},
             )
+            if job.status != "running":
+                resp.add_header(b"HX-Trigger", b"wm:workspace-jobs-refresh")
+            return resp
         return json_response({"job": job.to_dict()})
 
     @app.router.post("/api/workspace/just/jobs/{job_id}/cancel")

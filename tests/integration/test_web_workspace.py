@@ -147,6 +147,7 @@ async def test_workspace_view_repos_packages_and_direct_just(
         html = await page.text()
         nav_html = html[html.index('<nav aria-label="Main navigation">') :]
         assert nav_html.index('href="/workspace"') < nav_html.index('href="/sessions"')
+        assert html.index('id="workspace-jobs"') < html.index('id="workspace-job-detail"')
         assert "zlib" in html
         assert "pkg::build-group" in html
 
@@ -222,6 +223,10 @@ async def test_workspace_view_repos_packages_and_direct_just(
         slow_html = await slow_r.text()
         assert "just pkg::build curl" in slow_html
 
+        jobs_partial = await client.get("/api/workspace/just/jobs?partial=1", headers=htmx_headers)
+        assert jobs_partial.status == 200
+        assert "every 2s[!document.hidden]" in (await jobs_partial.text())
+
         jobs_list = (await (await client.get("/api/workspace/just/jobs")).json())["jobs"]
         running_id = next(j["id"] for j in jobs_list if j["recipe"] == "pkg::build")
         cancel_r = await client.post(
@@ -230,6 +235,13 @@ async def test_workspace_view_repos_packages_and_direct_just(
         )
         assert cancel_r.status == 200
         assert (await cancel_r.json())["job"]["status"] == "cancelled"
+
+        done_partial = await client.get(
+            f"/api/workspace/just/jobs/{running_id}?partial=1",
+            headers=htmx_headers,
+        )
+        assert done_partial.status == 200
+        assert done_partial.headers.get_first(b"hx-trigger") == b"wm:workspace-jobs-refresh"
         release_slow.set()
     finally:
         await app.stop()
