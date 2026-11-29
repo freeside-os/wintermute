@@ -141,6 +141,14 @@ async def test_workspace_view_repos_packages_and_direct_just(
         client = TestClient(app)
         csrf = await _csrf_header(client)
 
+        # 0. Landing page at / and brand link
+        home = await client.get("/")
+        assert home.status == 200
+        home_html = await home.text()
+        assert "Wintermute Mission Control" in home_html
+        assert 'class="wm-brand" href="/"' in home_html
+        assert "CLI &amp; Shortcuts" in home_html
+
         # 1. HTML page renders and puts Workspace above Sessions in nav
         page = await client.get("/workspace")
         assert page.status == 200
@@ -226,6 +234,12 @@ async def test_workspace_view_repos_packages_and_direct_just(
         jobs_partial = await client.get("/api/workspace/just/jobs?partial=1", headers=htmx_headers)
         assert jobs_partial.status == 200
         assert "every 2s[!document.hidden]" in (await jobs_partial.text())
+
+        shell_r = await client.get("/ui/shell")
+        assert shell_r.status == 200
+        shell_html = await shell_r.text()
+        assert "just pkg::build curl" in shell_html
+        assert "just runner" in shell_html
 
         jobs_list = (await (await client.get("/api/workspace/just/jobs")).json())["jobs"]
         running_id = next(j["id"] for j in jobs_list if j["recipe"] == "pkg::build")

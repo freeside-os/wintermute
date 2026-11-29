@@ -1,0 +1,124 @@
+{% extends "base.html" %}
+{% import "partials/_ui.html" as ui %}
+{% block title %}Wintermute Mission Control{% endblock %}
+{% block content %}
+<div class="wm-page">
+  <div class="wm-page-head">
+    <div>
+      <h1>Wintermute Mission Control</h1>
+      <p>Autonomous &amp; direct-control cockpit for <strong>Freeside OS</strong> in <code class="wm-mono">{{ workspace_root }}</code></p>
+    </div>
+    <div class="wm-page-actions">
+      <a href="/workspace" role="button" class="wm-btn-ghost wm-btn-sm">{{ ui.icon("folder", 14) }} Open Workspace</a>
+      <a href="/sessions?new=1" role="button">{{ ui.icon("plus", 14) }} New session</a>
+    </div>
+  </div>
+
+  <div class="wm-stat-inline" aria-label="Live system overview">
+    <span>Repos <strong class="{% if dirty_repos %}wm-tone-warn{% else %}wm-tone-ok{% endif %}">{{ dirty_repos }} dirty</strong> / {{ total_repos }}</span>
+    <span>Packages <strong class="wm-tone-ok">{{ pkg_summary.built }} built</strong> / {{ pkg_summary.total }}</span>
+    <span>Just targets <strong>{{ recipe_count }}</strong></span>
+    <span>Active runners <strong class="{% if shell.just_jobs %}wm-tone-run{% endif %}">{{ shell.just_jobs | length }}</strong></span>
+    <span>Running sessions <strong class="{% if shell.running %}wm-tone-run{% endif %}">{{ shell.running | length }}</strong></span>
+    <span>Inbox <strong class="{% if shell.attention %}wm-tone-warn{% else %}wm-tone-ok{% endif %}">{{ shell.attention | length }}</strong></span>
+    <span>Today <strong>{{ shell.daily_usd | usd2 }}</strong> <span class="wm-faint">/ {{ shell.max_daily_usd | usd2 }}</span></span>
+  </div>
+
+  <div class="wm-form-grid" style="margin-top: 1rem;">
+    <article class="wm-card">
+      <div class="wm-card-head">
+        <h2>{{ ui.icon("folder", 16) }} Workspace</h2>
+        <a href="/workspace" class="wm-btn-ghost wm-btn-sm">Open →</a>
+      </div>
+      <p class="wm-muted wm-small">
+        Inspect uncommitted git changes across all Freeside sub-repositories, compare
+        <code>package.manifest</code> versions against built <code>.tar.gz</code> artifacts,
+        and execute <code>just</code> targets directly with live output and <strong>zero LLM cost</strong>.
+      </p>
+      <div class="wm-chips">
+        <a href="/workspace#repos" class="wm-chip">Repositories</a>
+        <a href="/workspace#packages" class="wm-chip">Packages</a>
+        <a href="/workspace#just" class="wm-chip">Just runner</a>
+      </div>
+    </article>
+
+    <article class="wm-card">
+      <div class="wm-card-head">
+        <h2>{{ ui.icon("sessions", 16) }} Sessions &amp; Pipelines</h2>
+        <a href="/sessions" class="wm-btn-ghost wm-btn-sm">Open →</a>
+      </div>
+      <p class="wm-muted wm-small">
+        Launch multi-agent or single-agent sessions backed by isolated git worktrees.
+        Monitor WorkUnit stage gates (<code>package_lifecycle</code>, <code>tdd_coding</code>,
+        <code>standard_change</code>), answer HITL questions, and review diffs inline before committing.
+      </p>
+      <div class="wm-chips">
+        <a href="/sessions" class="wm-chip">All sessions</a>
+        <a href="/sessions?group=attention" class="wm-chip">Needs attention</a>
+        <a href="/sessions?new=1" class="wm-chip">+ New session</a>
+      </div>
+    </article>
+
+    <article class="wm-card">
+      <div class="wm-card-head">
+        <h2>{{ ui.icon("platform", 16) }} Platform, Memory &amp; Ops</h2>
+        <a href="/admin/platform" class="wm-btn-ghost wm-btn-sm">Inspect →</a>
+      </div>
+      <p class="wm-muted wm-small">
+        Browse configured models, agent roles, and synthesized tools; search or consolidate
+        hybrid vector + FTS memory; monitor build locks, subprocesses, and daily/session budgets.
+      </p>
+      <div class="wm-chips">
+        <a href="/admin/memory" class="wm-chip">Memory</a>
+        <a href="/admin/operations" class="wm-chip">Operations</a>
+        <a href="/admin/budget" class="wm-chip">Budget</a>
+        <a href="/admin/platform" class="wm-chip">Platform</a>
+      </div>
+    </article>
+
+    <article class="wm-card">
+      <div class="wm-card-head">
+        <h2>{{ ui.icon("terminal", 16) }} CLI &amp; Shortcuts</h2>
+        <span class="wm-faint wm-small wm-mono">Ctrl K</span>
+      </div>
+      <p class="wm-muted wm-small">
+        Press <kbd>Ctrl</kbd>+<kbd>K</kbd> anywhere to jump between pages and sessions, or drive Wintermute from the terminal:
+      </p>
+      <ul class="wm-mono wm-small wm-muted" style="margin: 0; padding-left: 1.1rem;">
+        <li><code>just wintermute::ui</code> — start Mission Control</li>
+        <li><code>just wintermute::chat</code> — interactive REPL</li>
+        <li><code>just wintermute::exec "…"</code> — single-shot run</li>
+      </ul>
+    </article>
+  </div>
+
+  {% if recent_sessions %}
+  <section class="wm-card wm-card-flush" style="margin-top: 1rem;">
+    <div class="wm-card-head" style="padding-block-end: 0.75rem;">
+      <h2>Recent sessions</h2>
+      <a href="/sessions" class="wm-btn-ghost wm-btn-sm">View all →</a>
+    </div>
+    <div class="table-wrapper" style="border: 0; border-radius: 0;">
+      <table>
+        <thead>
+          <tr>
+            <th>Session</th>
+            <th>Status</th>
+            <th class="wm-num">Updated</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for s in recent_sessions %}
+          <tr>
+            <td><a href="/sessions/{{ s.id }}" style="font-weight: 500;">{{ s.title }}</a></td>
+            <td>{{ ui.status(s.status) }}</td>
+            <td class="wm-num wm-small wm-muted">{{ ui.ago(s.updated_at) }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  {% endif %}
+</div>
+{% endblock %}

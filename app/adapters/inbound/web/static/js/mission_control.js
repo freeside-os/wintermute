@@ -501,6 +501,7 @@
   // Command palette (Ctrl+K)
   // ---------------------------------------------------------------------------
   const STATIC_COMMANDS = [
+    { label: "Home — Quick guide", href: "/", group: "Go to" },
     { label: "Workspace — repos, packages & just", href: "/workspace", group: "Go to" },
     { label: "Sessions", href: "/sessions", group: "Go to" },
     { label: "Sessions needing attention", href: "/sessions?group=attention", group: "Go to" },

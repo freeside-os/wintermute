@@ -206,7 +206,7 @@ max_tool_calls = 40
 max_total_tokens = 150_000
 
 [agents.troubleshooter]
-model = "neon"
+model = "hydrogen"
 thinking_level = "medium"
 max_model_calls = 25
 max_tool_calls = 50
@@ -220,7 +220,7 @@ max_tool_calls = 40
 max_total_tokens = 150_000
 
 [agents.reviewer]
-model = "neon"
+model = "hydrogen"
 thinking_level = "medium"
 max_model_calls = 12
 max_tool_calls = 20

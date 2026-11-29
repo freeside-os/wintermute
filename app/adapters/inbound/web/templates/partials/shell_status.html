@@ -1,37 +1,59 @@
 {% import "partials/_ui.html" as ui %}
-<section class="wm-inbox" aria-label="Needs your attention">
+<section class="wm-inbox" aria-label="Inbox">
   <h2 class="wm-side-label">
-    {{ ui.icon("inbox", 13) }} Needs you
+    {{ ui.icon("inbox", 13) }} Inbox
     {% if attention %}<span class="wm-count wm-tone-warn">{{ attention | length }}</span>{% endif %}
   </h2>
   {% if not attention %}
   <p class="wm-faint wm-inbox-empty">{{ ui.icon("check", 13) }} All clear</p>
   {% else %}
   <ul class="wm-inbox-list">
-    {% for item in attention[:8] %}
+    {% for item in attention[:6] %}
     <li>
       <a href="{{ item.href }}" class="wm-tone-{{ item.tone }}" title="{{ item.title }}">
         <span class="wm-dot"></span>
         <span class="wm-inbox-text">
-          <span class="wm-inbox-title">{{ item.title | compact(34) }}</span>
+          <span class="wm-inbox-title">{{ item.title | compact(32) }}</span>
           <span class="wm-inbox-reason">{{ item.reason }}</span>
         </span>
       </a>
     </li>
     {% endfor %}
-    {% if attention | length > 8 %}
-    <li class="wm-faint">+{{ attention | length - 8 }} more</li>
+    {% if attention | length > 6 %}
+    <li class="wm-faint">+{{ attention | length - 6 }} more</li>
     {% endif %}
   </ul>
   {% endif %}
 </section>
 
-{% if running %}
-<section class="wm-inbox" aria-label="Running sessions">
-  <h2 class="wm-side-label">{{ ui.icon("activity", 13) }} Running</h2>
+{% if running or just_jobs %}
+<section class="wm-inbox" aria-label="Active runners">
+  <h2 class="wm-side-label">
+    {{ ui.icon("activity", 13) }} Active
+    <span class="wm-count wm-tone-run">{{ (running | length) + (just_jobs | length) }}</span>
+  </h2>
   <ul class="wm-inbox-list">
+    {% for j in just_jobs[:5] %}
+    <li>
+      <a href="{{ j.href }}" class="wm-tone-run" title="{{ j.command }}">
+        <span class="wm-dot wm-pulse"></span>
+        <span class="wm-inbox-text">
+          <span class="wm-inbox-title wm-mono">{{ j.command | compact(28) }}</span>
+          <span class="wm-inbox-reason">just runner</span>
+        </span>
+      </a>
+    </li>
+    {% endfor %}
     {% for r in running[:5] %}
-    <li><a href="/sessions/{{ r.id }}" class="wm-tone-run" title="{{ r.title }}"><span class="wm-dot wm-pulse"></span><span class="wm-inbox-title">{{ r.title | compact(34) }}</span></a></li>
+    <li>
+      <a href="/sessions/{{ r.id }}" class="wm-tone-run" title="{{ r.title }}">
+        <span class="wm-dot wm-pulse"></span>
+        <span class="wm-inbox-text">
+          <span class="wm-inbox-title">{{ r.title | compact(32) }}</span>
+          <span class="wm-inbox-reason">session</span>
+        </span>
+      </a>
+    </li>
     {% endfor %}
   </ul>
 </section>

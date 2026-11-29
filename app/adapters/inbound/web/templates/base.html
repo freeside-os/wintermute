@@ -18,7 +18,7 @@
 <body class="{% block body_class %}{% endblock %}">
   {% set nav = [
     ("/workspace", "Workspace", "folder", current_path.startswith("/workspace")),
-    ("/sessions", "Sessions", "sessions", current_path == "/" or current_path.startswith("/sessions")),
+    ("/sessions", "Sessions", "sessions", current_path.startswith("/sessions")),
     ("/admin/memory", "Memory", "memory", current_path.startswith("/admin/memory")),
   ] %}
   {% set secondary_nav = [
@@ -28,7 +28,7 @@
   ] %}
   {% block shell %}
   <aside class="wm-sidebar" aria-label="Mission Control">
-    <a class="wm-brand" href="/sessions">
+    <a class="wm-brand" href="/" {% if current_path == "/" %}aria-current="page"{% endif %}>
       <span class="wm-brand-mark" aria-hidden="true"></span>
       <span>Wintermute</span>
     </a>
@@ -50,8 +50,8 @@
       </ul>
     </nav>
 
-    {#- Attention inbox + global meters: polled so every page answers "what needs me?" -#}
-    <div id="wm-shell-status" class="wm-shell-status" hx-get="/ui/shell" hx-trigger="load, every 15s, wm:refresh, wm:sessions-refresh from:body" hx-swap="innerHTML">
+    {#- Attention inbox + active runners + global meters: polled so every page answers "what needs me?" -#}
+    <div id="wm-shell-status" class="wm-shell-status" hx-get="/ui/shell" hx-trigger="load, every 5s[!document.hidden], wm:refresh, wm:sessions-refresh from:body, wm:workspace-jobs-refresh from:body" hx-swap="innerHTML">
       <p class="wm-faint wm-shell-loading">Loading status…</p>
     </div>
   </aside>

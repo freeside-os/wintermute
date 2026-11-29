@@ -254,9 +254,21 @@ async def _load_shell_context(container: AppContainer) -> dict[str, Any]:
             },
         )
 
+    just_jobs = [
+        {
+            "id": j["id"],
+            "command": j["command_display"],
+            "recipe": j["recipe"],
+            "href": f"/workspace?job_id={j['id']}#just",
+        }
+        for j in container.workspace_service.list_jobs()
+        if j.get("status") == "running"
+    ]
+
     return {
         "attention": attention,
         "running": [{"id": t.id, "title": t.title} for t in tasks if t.id in running_set],
+        "just_jobs": just_jobs,
         "scheduler": sched,
         "daily_usd": daily_usd,
         "max_daily_usd": policy.max_daily_usd,
@@ -646,6 +658,30 @@ def register_session_routes(
         }
 
     @app.router.get("/")
+    async def home_page(request: Request) -> Response:
+        shell = await _load_shell_context(container)
+        repos = await container.workspace_service.get_repo_statuses()
+        pkg_data = await container.workspace_service.get_packages()
+        recipes = container.workspace_service.list_recipes()
+        recent_tasks = await container.storage.list_tasks(limit=5)
+        return render_template(
+            jinja_env,
+            request,
+            "home.html",
+            {
+                "shell": shell,
+                "dirty_repos": sum(1 for r in repos if r.get("dirty")),
+                "total_repos": len(repos),
+                "pkg_summary": pkg_data["summary"],
+                "recipe_count": len(recipes["recipes"]),
+                "recent_sessions": [
+                    {"id": t.id, "title": t.title, "status": t.status.value, "updated_at": t.updated_at}
+                    for t in recent_tasks
+                ],
+                "workspace_root": str(container.workspace_root),
+            },
+        )
+
     @app.router.get("/sessions")
     async def sessions_index(request: Request) -> Response:
         data = await _list_sessions_data(request)
