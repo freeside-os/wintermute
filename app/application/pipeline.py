@@ -403,6 +403,29 @@ class WorkUnitPipelineEngine:
                     "CANCELLED" if task.status == TaskStatus.CANCELLED else "PAUSED"
                 )
                 await self.storage.upsert_work_unit(work_unit)
+                ev_type = (
+                    "WORK_UNIT_CANCELLED"
+                    if work_unit.status == "CANCELLED"
+                    else "WORK_UNIT_PAUSED"
+                )
+                try:
+                    await asyncio.shield(
+                        self._emit(
+                            task.id,
+                            ev_type,
+                            f"[{work_unit.id}] {work_unit.status.title()}",
+                            {
+                                "work_unit_id": work_unit.id,
+                                "domain": work_unit.domain,
+                                "target": work_unit.target,
+                                "status": work_unit.status,
+                                "title": work_unit.title,
+                            },
+                            event_callback=event_callback,
+                        )
+                    )
+                except (asyncio.CancelledError, Exception):
+                    pass
                 raise
             except Exception as exc:
                 record_span_exception(span, exc)

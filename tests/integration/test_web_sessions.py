@@ -972,3 +972,244 @@ async def test_web_screenshot_attachments_ui(tmp_path: Path) -> None:
         assert '<div class="wm-msg-body wm-md"></div>' not in msg_html
     finally:
         await app.stop()
+
+
+def test_mission_control_refresh_panels_uses_distinct_per_panel_sources() -> None:
+    """runAjaxPartial must pass source=targetEl so concurrent htmx.ajax calls do not evict each other."""
+    import shutil
+
+    node = shutil.which("node")
+    assert node is not None, "node is required to execute mission_control.js"
+    js_path = (
+        Path(__file__).resolve().parents[2]
+        / "app"
+        / "adapters"
+        / "inbound"
+        / "web"
+        / "static"
+        / "js"
+        / "mission_control.js"
+    )
+    script = r"""
+const fs = require("fs");
+const vm = require("vm");
+
+const listeners = {};
+const body = { id: "body" };
+function makeEl(id, extra = {}) {
+  return {
+    id,
+    dataset: {},
+    contains: () => false,
+    matches: () => false,
+    querySelector: () => null,
+    getAttribute: (name) => (extra.attrs ? extra.attrs[name] || null : null),
+    ...extra,
+  };
+}
+const rootEl = makeEl("session-root", { attrs: { "data-session-id": "sess_123" } });
+const headerEl = makeEl("session-header");
+const workUnitsEl = makeEl("work-units-panel");
+const chatLogEl = makeEl("chat-log", { dataset: { chatFp: "fp1" } });
+const reportEl = makeEl("completion-report-body");
+
+const byId = {
+  "session-header": headerEl,
+  "work-units-panel": workUnitsEl,
+  "chat-log": chatLogEl,
+  "completion-report-body": reportEl,
+};
+const bySel = {
+  "[data-session-id]": rootEl,
+  "#session-header": headerEl,
+  "#work-units-panel": workUnitsEl,
+  "#chat-log": chatLogEl,
+  "#completion-report-body": reportEl,
+};
+
+const ajaxCalls = [];
+const htmxStub = {
+  ajax(verb, url, opts) {
+    ajaxCalls.push({ verb, url, source: opts && opts.source, target: opts && opts.target, swap: opts && opts.swap });
+    return Promise.resolve();
+  },
+  trigger() {},
+};
+
+const sandbox = {
+  console,
+  setTimeout,
+  clearTimeout,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  Promise,
+  URLSearchParams,
+  CustomEvent: function (type, init) { this.type = type; this.detail = init && init.detail; },
+  HTMLButtonElement: function () {},
+  localStorage: { getItem: () => null, setItem: () => {} },
+  sessionStorage: { getItem: () => null, setItem: () => {} },
+  location: { search: "", pathname: "/sessions/sess_123" },
+  navigator: {},
+  htmx: htmxStub,
+  window: null,
+  document: {
+    hidden: false,
+    activeElement: null,
+    body,
+    cookie: "",
+    addEventListener(type, fn) {
+      (listeners[type] = listeners[type] || []).push(fn);
+    },
+    dispatchEvent(evt) {
+      for (const fn of listeners[evt.type] || []) fn(evt);
+    },
+    querySelector(sel) { return bySel[sel] || null; },
+    querySelectorAll() { return []; },
+    getElementById(id) { return byId[id] || null; },
+  },
+};
+sandbox.window = sandbox;
+vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+sandbox.document.dispatchEvent({ type: "wm:refresh-panels" });
+
+setTimeout(() => {
+  const out = ajaxCalls.map((c) => ({
+    url: c.url,
+    sourceId: c.source && c.source.id,
+    targetId: c.target && c.target.id,
+    isBody: c.source === body,
+    sameSourceAndTarget: c.source === c.target,
+    swap: c.swap,
+  }));
+  console.log(JSON.stringify(out));
+}, 10);
+"""
+    proc = subprocess.run(
+        [node, "-e", script, str(js_path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    calls = json.loads(proc.stdout.strip())
+    assert len(calls) == 4
+    expected_ids = ["session-header", "work-units-panel", "chat-log", "completion-report-body"]
+    assert [c["sourceId"] for c in calls] == expected_ids
+    assert [c["targetId"] for c in calls] == expected_ids
+    assert all(not c["isBody"] for c in calls)
+    assert all(c["sameSourceAndTarget"] for c in calls)
+    assert all(c["swap"] == "outerHTML" for c in calls)
+
+
+@pytest.mark.asyncio
+async def test_work_units_partial_reflects_new_units_status_and_no_store(tmp_path: Path) -> None:
+    from app.domain.models import Task, TaskStatus, WorkUnit
+
+    container, _ = _make_web_container(tmp_path)
+    app = create_app(container)
+    await app.start()
+    try:
+        client = TestClient(app)
+        task = Task(
+            id="sess_wu_partial",
+            title="Work units partial test",
+            prompt="Run updates",
+            status=TaskStatus.RUNNING,
+            mode="auto",
+        )
+        await container.storage.upsert_task(task)
+        hx = {"HX-Request": "true"}
+
+        r0 = await client.get(f"/sessions/{task.id}?partial=work_units", headers=hx)
+        assert r0.status == 200
+        assert r0.headers.get_first(b"cache-control") == b"no-store"
+        assert "No work units dispatched yet." in await r0.text()
+
+        wu1 = WorkUnit(
+            id="wu_part_1",
+            task_id=task.id,
+            title="docs: README.md",
+            domain="docs",
+            target="README.md",
+            pipeline_template="standard_change",
+            status="PENDING",
+        )
+        await container.storage.upsert_work_unit(wu1)
+        r1 = await client.get(f"/sessions/{task.id}?partial=work_units", headers=hx)
+        assert r1.status == 200
+        assert r1.headers.get_first(b"cache-control") == b"no-store"
+        html1 = await r1.text()
+        assert "wu_part_1" in html1
+        assert "pending" in html1
+
+        wu1.status = "RUNNING"
+        await container.storage.upsert_work_unit(wu1)
+        r2 = await client.get(f"/sessions/{task.id}?partial=work_units", headers=hx)
+        assert r2.status == 200
+        assert "running" in await r2.text()
+
+        wu1.status = "COMPLETED"
+        await container.storage.upsert_work_unit(wu1)
+        wu2 = WorkUnit(
+            id="wu_part_2",
+            task_id=task.id,
+            title="packages: curl",
+            domain="packages",
+            target="curl",
+            pipeline_template="standard_change",
+            status="ESCALATED",
+        )
+        await container.storage.upsert_work_unit(wu2)
+        r3 = await client.get(f"/sessions/{task.id}?partial=work_units", headers=hx)
+        assert r3.status == 200
+        assert r3.headers.get_first(b"cache-control") == b"no-store"
+        html3 = await r3.text()
+        assert "wu_part_1" in html3
+        assert "completed" in html3
+        assert "wu_part_2" in html3
+        assert "escalated" in html3
+        assert '<span id="wu-count" class="wm-count" hx-swap-oob="true">2</span>' in html3
+    finally:
+        await app.stop()
+
+
+@pytest.mark.asyncio
+async def test_dispatch_collector_emits_work_unit_dispatched_event(tmp_path: Path) -> None:
+    from app.domain.models import Task, TaskStatus, WorkUnit
+
+    container, _ = _make_web_container(tmp_path)
+    await container.storage.initialize()
+    task = Task(
+        id="sess_dispatch_evt",
+        title="Dispatch event test",
+        prompt="Update docs",
+        status=TaskStatus.RUNNING,
+        mode="auto",
+    )
+    await container.storage.upsert_task(task)
+
+    queued: list[WorkUnit] = []
+    emitted: list[tuple[str, dict[str, Any]]] = []
+    on_dispatch = container.session_runner._make_dispatch_collector(
+        task,
+        queued,
+        event_callback=lambda et, payload: emitted.append((et, payload)),
+    )
+
+    msg = await on_dispatch(domain="docs", target="README.md", prompt="Update README")
+    assert "Dispatched" in msg
+    assert len(queued) == 1
+    wu = queued[0]
+
+    assert len(emitted) == 1
+    ev_type, ev_payload = emitted[0]
+    assert ev_type == "WORK_UNIT_DISPATCHED"
+    assert ev_payload["work_unit_id"] == wu.id
+    assert ev_payload["domain"] == "docs"
+    assert ev_payload["target"] == "README.md"
+    assert ev_payload["status"] == "PENDING"
+
+    stored_events = await container.storage.list_events(task.id)
+    dispatched_events = [e for e in stored_events if e.event_type == "WORK_UNIT_DISPATCHED"]
+    assert len(dispatched_events) == 1
+    assert dispatched_events[0].metadata["work_unit_id"] == wu.id
+

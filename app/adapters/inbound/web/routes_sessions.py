@@ -1021,9 +1021,13 @@ def register_session_routes(
             if partial == "chat_log":
                 client_fp = _query_param(request, "fp", "")
                 if client_fp and client_fp == ctx.get("chat_fingerprint"):
-                    return Response(204)
+                    resp = Response(204)
+                    resp.add_header(b"Cache-Control", b"no-store")
+                    return resp
                 ctx["chat_log_partial"] = True
-            return render_template(jinja_env, request, _DETAIL_PARTIALS[partial], ctx)
+            resp = render_template(jinja_env, request, _DETAIL_PARTIALS[partial], ctx)
+            resp.add_header(b"Cache-Control", b"no-store")
+            return resp
         return render_template(jinja_env, request, "sessions/detail.html", ctx)
 
     @app.router.get("/api/sessions/{task_id}")

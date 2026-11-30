@@ -854,6 +854,13 @@ class SessionRunnerService:
         if prompt and prompt.strip() and prompt.strip() not in work_unit.prompt:
             work_unit.prompt = f"{work_unit.prompt}\n\nRetry guidance: {prompt.strip()}"
         await self._storage.upsert_work_unit(work_unit)
+        await self._emit_work_unit_event(
+            task.id,
+            work_unit,
+            "WORK_UNIT_UPDATED",
+            f"[{work_unit.id}] Reset to {work_unit.status}",
+            event_callback=event_callback,
+        )
 
         if (
             not task.conversation_id
@@ -991,6 +998,13 @@ class SessionRunnerService:
                 prompt=effective,
             )
             await self._storage.upsert_work_unit(work_unit)
+            await self._emit_work_unit_event(
+                task.id,
+                work_unit,
+                "WORK_UNIT_DISPATCHED",
+                f"[{work_unit.id}] Dispatched {work_unit.domain}/{work_unit.target or 'general'}",
+                event_callback=event_callback,
+            )
 
         return await self._run_work_unit_with_recovery(
             task,
@@ -1228,6 +1242,35 @@ class SessionRunnerService:
                     break
         return outcomes, "\n".join(s for s in summaries if s)
 
+    async def _emit_work_unit_event(
+        self,
+        task_id: str,
+        work_unit: WorkUnit,
+        event_type: str,
+        content: str,
+        *,
+        event_callback: EventCallback | None = None,
+    ) -> None:
+        payload = {
+            "work_unit_id": work_unit.id,
+            "domain": work_unit.domain,
+            "target": work_unit.target,
+            "status": work_unit.status,
+            "title": work_unit.title,
+        }
+        await self._storage.append_event(
+            TaskEvent(
+                id=new_id("evt"),
+                task_id=task_id,
+                source="session_runner",
+                event_type=event_type,
+                content=content,
+                metadata=payload,
+            )
+        )
+        if event_callback is not None:
+            event_callback(event_type, {"content": content, **payload})
+
     def _make_dispatch_collector(
         self,
         task: Task,
@@ -1237,6 +1280,7 @@ class SessionRunnerService:
         default_skills: Sequence[str] = (),
         fast_path_ids: set[str] | None = None,
         plan_state: dict[str, bool] | None = None,
+        event_callback: EventCallback | None = None,
     ) -> Any:
         async def _on_dispatch(
             *,
@@ -1282,6 +1326,13 @@ class SessionRunnerService:
                 prompt=prompt or task.prompt,
             )
             await self._storage.upsert_work_unit(wu)
+            await self._emit_work_unit_event(
+                task.id,
+                wu,
+                "WORK_UNIT_DISPATCHED",
+                f"[{wu.id}] Dispatched {domain}/{normalized_target or 'general'}",
+                event_callback=event_callback,
+            )
             queued_units.append(wu)
             if fast_path and fast_path_ids is not None:
                 fast_path_ids.add(wu.id)
@@ -2058,6 +2109,7 @@ class SessionRunnerService:
                 default_skills=route.skills,
                 fast_path_ids=fast_path_ids,
                 plan_state=plan_state,
+                event_callback=event_callback,
             )
             halted_reasons: list[dict[str, str]] = []
 
@@ -2586,6 +2638,7 @@ class SessionRunnerService:
             recovery_units,
             default_complexity=work_unit.complexity,
             default_skills=work_unit.skills,
+            event_callback=event_callback,
         )
         on_resolve = self._make_resolve_callback(
             task,

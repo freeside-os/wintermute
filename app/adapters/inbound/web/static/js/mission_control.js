@@ -179,7 +179,7 @@
     }
     // Close any menu whose action just fired.
     document.querySelectorAll("details.wm-menu[open]").forEach((d) => d.removeAttribute("open"));
-    // When a mutating header action (Resume/Pause/Cancel/etc.) completes, refresh the sidebar too.
+    // When a mutating header action (Resume/Pause/Cancel/etc.) completes, refresh the sidebar and panels too.
     if (
       target &&
       target.id === "session-header" &&
@@ -188,6 +188,7 @@
       window.htmx
     ) {
       htmx.trigger("#wm-shell-status", "wm:refresh");
+      refreshPanels();
     }
   });
 
@@ -298,12 +299,14 @@
       dirtyPartials[key] = true;
       return;
     }
+    const targetEl = document.querySelector(targetSelector);
+    if (!targetEl) return;
     if (onBefore && !onBefore()) return;
     inFlight[key] = true;
     dirtyPartials[key] = false;
     let req;
     try {
-      req = htmx.ajax("GET", url, { target: targetSelector, swap: "outerHTML" });
+      req = htmx.ajax("GET", url, { source: targetEl, target: targetEl, swap: "outerHTML" });
     } catch (_e) {
       inFlight[key] = false;
       return;
