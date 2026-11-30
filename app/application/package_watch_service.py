@@ -564,6 +564,14 @@ class PackageWatchService:
         recent_runs = await self.storage.list_package_watch_runs(limit=10)
         latest_run = recent_runs[0] if recent_runs else None
         all_cves = await self.storage.list_package_cves()
+        for c in all_cves:
+            if c.status == CveStatus.SESSION_LAUNCHED and not await self._is_session_active(
+                c.session_id
+            ):
+                c.status = CveStatus.OPEN
+                c.session_id = None
+                c.last_seen_at = utcnow_iso()
+                await self.storage.upsert_package_cve(c)
         open_cves = [c for c in all_cves if c.status in {CveStatus.OPEN, CveStatus.SESSION_LAUNCHED}]
         cves_by_pkg: dict[str, int] = {}
         for c in open_cves:
@@ -617,6 +625,48 @@ class PackageWatchService:
 
             rec = stored_map.get(m.name)
             if rec is not None:
+                include_pre = self.config.package_watch.include_prereleases
+                reconciled = False
+                if rec.status == PackageCheckStatus.SESSION_LAUNCHED and not await self._is_session_active(
+                    rec.session_id
+                ):
+                    rec.session_id = None
+                    if rec.latest_version and is_newer_version(
+                        m.version,
+                        rec.latest_version,
+                        package_name=m.name,
+                        include_prereleases=include_pre,
+                    ):
+                        rec.status = PackageCheckStatus.UPDATE_AVAILABLE
+                    elif rec.latest_version and is_valid_version(
+                        rec.latest_version, package_name=m.name
+                    ):
+                        rec.status = PackageCheckStatus.UP_TO_DATE
+                    else:
+                        rec.latest_version = None
+                        rec.status = PackageCheckStatus.UNKNOWN
+                    reconciled = True
+                elif rec.status == PackageCheckStatus.UPDATE_AVAILABLE and not (
+                    rec.latest_version
+                    and is_newer_version(
+                        m.version,
+                        rec.latest_version,
+                        package_name=m.name,
+                        include_prereleases=include_pre,
+                    )
+                ):
+                    if rec.latest_version and is_valid_version(
+                        rec.latest_version, package_name=m.name
+                    ):
+                        rec.status = PackageCheckStatus.UP_TO_DATE
+                    else:
+                        rec.latest_version = None
+                        rec.status = PackageCheckStatus.UNKNOWN
+                    reconciled = True
+                if reconciled:
+                    rec.updated_at = utcnow_iso()
+                    await self.storage.upsert_package_update(rec)
+
                 row_status = str(rec.status)
                 row = {
                     "package_name": m.name,

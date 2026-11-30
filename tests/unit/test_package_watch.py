@@ -300,6 +300,13 @@ mode = "multi"
     assert linked.status == PackageCheckStatus.SESSION_LAUNCHED
     assert linked.session_id == task.id
 
+    # If the linked session is cancelled or deleted, dashboard reconciles it back to UPDATE_AVAILABLE
+    await container.scheduler.cancel_session(task.id)
+    dash_after_cancel = await pw.get_dashboard_data()
+    curl_dash = next(p for p in dash_after_cancel["packages"] if p["package_name"] == "curl")
+    assert curl_dash["status"] == PackageCheckStatus.UPDATE_AVAILABLE.value
+    assert curl_dash["session_id"] is None
+
     # Once manifest catches up to 8.25.0, next check clears session_id and marks UP_TO_DATE
     _write_manifest(tmp_path, "curl", "8.25.0", url="https://github.com/curl/curl/releases/download/curl-8_25_0/curl-8.25.0.tar.xz")
     await pw.run_check(trigger="manual")
