@@ -745,5 +745,23 @@ async def test_web_collapsible_sidebar_plan_mode_and_ask_mode(tmp_path: Path) ->
         assert "wm-pr-popover" in pr_detail_html
         assert "https://github.com/freeside-os/packages/pull/12" in pr_detail_html
         assert "https://github.com/freeside-os/docs/pull/4" in pr_detail_html
+
+        # 6. Sending a follow-up message immediately renders the user's message in session_chat
+        idle_task = Task(
+            id="session_idle_msg",
+            title="Idle chat session",
+            prompt="Initial prompt",
+            status=TaskStatus.IDLE,
+            mode="ask",
+        )
+        await container.storage.upsert_task(idle_task)
+        msg_r = await client.post(
+            f"/api/sessions/{idle_task.id}/messages",
+            content=JSONContent({"content": "Show me my message immediately"}),
+            headers={**hdrs, "HX-Request": "true"},
+        )
+        assert msg_r.status == 200
+        msg_html = await msg_r.text()
+        assert "Show me my message immediately" in msg_html
     finally:
         await app.stop()

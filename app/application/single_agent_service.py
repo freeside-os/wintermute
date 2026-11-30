@@ -566,14 +566,20 @@ class SingleAgentService:
             await self._storage.upsert_task(task)
 
         if effective_prompt.strip():
-            await self._storage.append_task_message(
-                TaskMessage(
-                    id=new_id("msg"),
-                    task_id=task.id,
-                    sender="user",
-                    content=effective_prompt,
+            existing_msgs = await self._storage.list_task_messages(task.id)
+            if not (
+                existing_msgs
+                and existing_msgs[-1].sender == "user"
+                and existing_msgs[-1].content.strip() == effective_prompt.strip()
+            ):
+                await self._storage.append_task_message(
+                    TaskMessage(
+                        id=new_id("msg"),
+                        task_id=task.id,
+                        sender="user",
+                        content=effective_prompt,
+                    )
                 )
-            )
 
         wrapped_interaction = self._wrap_interaction(
             task,

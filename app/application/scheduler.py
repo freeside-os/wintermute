@@ -423,6 +423,14 @@ class SessionScheduler:
         task.completion_report = None
         task.updated_at = utcnow_iso()
         await self.storage.upsert_task(task)
+        await self.storage.append_task_message(
+            TaskMessage(
+                id=new_id("msg"),
+                task_id=task.id,
+                sender="user",
+                content=clean,
+            )
+        )
         await self.storage.append_event(
             TaskEvent(
                 id=new_id("evt"),
