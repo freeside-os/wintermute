@@ -309,6 +309,17 @@ class SQLiteStorageAdapter(StoragePort):
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS daily_spend (
+                    day TEXT PRIMARY KEY,
+                    total_usd REAL NOT NULL DEFAULT 0.0,
+                    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    cached_tokens INTEGER NOT NULL DEFAULT 0,
+                    candidate_tokens INTEGER NOT NULL DEFAULT 0,
+                    thoughts_tokens INTEGER NOT NULL DEFAULT 0,
+                    total_tokens INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS package_watch_runs (
                     id TEXT PRIMARY KEY,
                     trigger TEXT NOT NULL,
@@ -421,6 +432,27 @@ class SQLiteStorageAdapter(StoragePort):
                 FROM cost_ledger
                 WHERE length(timestamp) >= 7
                 GROUP BY substr(timestamp, 1, 7)
+                """,
+                (utcnow_iso(),),
+            )
+            await conn.execute(
+                """
+                INSERT OR IGNORE INTO daily_spend (
+                    day, total_usd, prompt_tokens, cached_tokens,
+                    candidate_tokens, thoughts_tokens, total_tokens, updated_at
+                )
+                SELECT
+                    substr(timestamp, 1, 10) AS day,
+                    COALESCE(SUM(usd_cost), 0.0),
+                    COALESCE(SUM(prompt_tokens), 0),
+                    COALESCE(SUM(cached_tokens), 0),
+                    COALESCE(SUM(candidate_tokens), 0),
+                    COALESCE(SUM(thoughts_tokens), 0),
+                    COALESCE(SUM(total_tokens), 0),
+                    ?
+                FROM cost_ledger
+                WHERE length(timestamp) >= 10
+                GROUP BY substr(timestamp, 1, 10)
                 """,
                 (utcnow_iso(),),
             )
@@ -1037,7 +1069,9 @@ class SQLiteStorageAdapter(StoragePort):
                     entry.timestamp,
                 ),
             )
-            month = entry.timestamp[:7] if len(entry.timestamp) >= 7 else utcnow_iso()[:7]
+            now = utcnow_iso()
+            month = entry.timestamp[:7] if len(entry.timestamp) >= 7 else now[:7]
+            day = entry.timestamp[:10] if len(entry.timestamp) >= 10 else now[:10]
             await conn.execute(
                 """
                 INSERT INTO monthly_spend (
@@ -1061,7 +1095,33 @@ class SQLiteStorageAdapter(StoragePort):
                     entry.usage.candidate_tokens,
                     entry.usage.thoughts_tokens,
                     entry.usage.total_tokens,
-                    utcnow_iso(),
+                    now,
+                ),
+            )
+            await conn.execute(
+                """
+                INSERT INTO daily_spend (
+                    day, total_usd, prompt_tokens, cached_tokens,
+                    candidate_tokens, thoughts_tokens, total_tokens, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(day) DO UPDATE SET
+                    total_usd = daily_spend.total_usd + excluded.total_usd,
+                    prompt_tokens = daily_spend.prompt_tokens + excluded.prompt_tokens,
+                    cached_tokens = daily_spend.cached_tokens + excluded.cached_tokens,
+                    candidate_tokens = daily_spend.candidate_tokens + excluded.candidate_tokens,
+                    thoughts_tokens = daily_spend.thoughts_tokens + excluded.thoughts_tokens,
+                    total_tokens = daily_spend.total_tokens + excluded.total_tokens,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    day,
+                    entry.usd_cost,
+                    entry.usage.prompt_tokens,
+                    entry.usage.cached_tokens,
+                    entry.usage.candidate_tokens,
+                    entry.usage.thoughts_tokens,
+                    entry.usage.total_tokens,
+                    now,
                 ),
             )
 
@@ -1187,11 +1247,11 @@ class SQLiteStorageAdapter(StoragePort):
             return float(row["total"]) if row else 0.0
 
     async def get_daily_usd_spent(self, day_prefix: str | None = None) -> float:
-        prefix = day_prefix or utcnow_iso()[:10]
+        prefix = (day_prefix or utcnow_iso())[:10]
         async with self._connect() as conn:
             cursor = await conn.execute(
-                "SELECT COALESCE(SUM(usd_cost), 0.0) AS total FROM cost_ledger WHERE timestamp LIKE ?",
-                (f"{prefix}%",),
+                "SELECT COALESCE(total_usd, 0.0) AS total FROM daily_spend WHERE day = ?",
+                (prefix,),
             )
             row = await cursor.fetchone()
             return float(row["total"]) if row else 0.0
@@ -1232,19 +1292,19 @@ class SQLiteStorageAdapter(StoragePort):
             )
 
     async def get_daily_token_usage(self, day_prefix: str | None = None) -> TokenUsage:
-        prefix = day_prefix or utcnow_iso()[:10]
+        prefix = (day_prefix or utcnow_iso())[:10]
         async with self._connect() as conn:
             cursor = await conn.execute(
                 """
                 SELECT
-                    COALESCE(SUM(prompt_tokens), 0) AS pt,
-                    COALESCE(SUM(cached_tokens), 0) AS ct,
-                    COALESCE(SUM(candidate_tokens), 0) AS cdt,
-                    COALESCE(SUM(thoughts_tokens), 0) AS tt,
-                    COALESCE(SUM(total_tokens), 0) AS tot
-                FROM cost_ledger WHERE timestamp LIKE ?
+                    prompt_tokens AS pt,
+                    cached_tokens AS ct,
+                    candidate_tokens AS cdt,
+                    thoughts_tokens AS tt,
+                    total_tokens AS tot
+                FROM daily_spend WHERE day = ?
                 """,
-                (f"{prefix}%",),
+                (prefix,),
             )
             row = await cursor.fetchone()
             if not row:
@@ -1332,6 +1392,11 @@ class SQLiteStorageAdapter(StoragePort):
 
             await conn.execute(
                 "DELETE FROM monthly_spend WHERE month = ?",
+                (prefix,),
+            )
+
+            await conn.execute(
+                "DELETE FROM daily_spend WHERE substr(day, 1, 7) = ?",
                 (prefix,),
             )
 

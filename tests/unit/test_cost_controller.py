@@ -230,6 +230,135 @@ async def test_reset_current_month_budget_clears_expenses_and_extra_budgets(tmp_
     # Re-initializing DB does NOT resurrect 2026-11 spend from cost_ledger
     await storage.initialize()
     assert await storage.get_monthly_usd_spent("2026-11") == pytest.approx(0.0)
+    assert await storage.get_daily_usd_spent("2026-11-15") == pytest.approx(0.0)
+
+
+@pytest.mark.asyncio
+async def test_daily_spend_persists_when_sessions_deleted_and_enforces_daily_cap(
+    tmp_path: Path,
+):
+    from app.domain.models import utcnow_iso
+
+    default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
+    cfg = load_config(workspace_root=tmp_path, default_toml_path=default_toml)
+    storage = SQLiteStorageAdapter(db_path=tmp_path / "wm_daily.db")
+    await storage.initialize()
+
+    pricing = PricingCatalogAdapter(config=cfg, storage=storage)
+    controller = CostController(config=cfg, storage=storage, pricing_catalog=pricing)
+    await controller.set_daily_limit(1.00)
+
+    today_iso = utcnow_iso()
+    today_day = today_iso[:10]
+    today_month = today_iso[:7]
+
+    t1 = Task(id="task_d1", title="session one", prompt="one")
+    t2 = Task(id="task_d2", title="session two", prompt="two")
+    await storage.upsert_task(t1)
+    await storage.upsert_task(t2)
+
+    await storage.record_cost_entry(
+        CostLedgerEntry(
+            id="cost_d1",
+            task_id=t1.id,
+            subagent_run_id=None,
+            role="orchestrator",
+            model_id="gemini-4-argon",
+            usage=TokenUsage(prompt_tokens=100, candidate_tokens=50, total_tokens=150),
+            usd_cost=0.60,
+            timestamp=today_iso,
+        )
+    )
+    await storage.record_cost_entry(
+        CostLedgerEntry(
+            id="cost_d2",
+            task_id=t1.id,
+            subagent_run_id=None,
+            role="senior_coder",
+            model_id="gemini-4-hydrogen",
+            usage=TokenUsage(prompt_tokens=200, candidate_tokens=100, total_tokens=300),
+            usd_cost=0.50,
+            timestamp=today_iso,
+        )
+    )
+
+    assert await storage.get_daily_usd_spent() == pytest.approx(1.10)
+    assert await storage.get_daily_usd_spent(today_day) == pytest.approx(1.10)
+    assert await storage.get_monthly_usd_spent(today_month) == pytest.approx(1.10)
+
+    # Delete t1; both daily_spend and monthly_spend must retain its spend
+    assert await storage.delete_task(t1.id) is True
+
+    assert await storage.get_daily_usd_spent() == pytest.approx(1.10)
+    assert await storage.get_daily_usd_spent(today_day) == pytest.approx(1.10)
+    assert await storage.get_monthly_usd_spent(today_month) == pytest.approx(1.10)
+    daily_tokens = await storage.get_daily_token_usage(today_day)
+    assert daily_tokens.prompt_tokens == 300
+    assert daily_tokens.candidate_tokens == 150
+    assert daily_tokens.total_tokens == 450
+
+    # New session t2 has $0 task spend, but daily cap ($1.00) is already exceeded
+    verdict = await controller.check_budget(t2)
+    assert verdict.allowed is False
+    assert verdict.daily_usd_spent == pytest.approx(1.10)
+    assert verdict.daily_usd_limit == pytest.approx(1.00)
+    assert "Daily budget exceeded" in (verdict.reason or "")
+
+    # Re-initializing DB preserves daily_spend without double-counting
+    await storage.initialize()
+    assert await storage.get_daily_usd_spent(today_day) == pytest.approx(1.10)
+
+
+@pytest.mark.asyncio
+async def test_daily_spend_backfill_migration_is_idempotent(tmp_path: Path):
+    import aiosqlite
+
+    db_path = tmp_path / "wm_backfill.db"
+    storage = SQLiteStorageAdapter(db_path=db_path)
+    await storage.initialize()
+
+    t1 = Task(id="task_bf", title="backfill", prompt="backfill")
+    await storage.upsert_task(t1)
+    await storage.record_cost_entry(
+        CostLedgerEntry(
+            id="cost_bf1",
+            task_id=t1.id,
+            subagent_run_id=None,
+            role="orchestrator",
+            model_id="gemini-4-argon",
+            usage=TokenUsage(prompt_tokens=100, candidate_tokens=50, total_tokens=150),
+            usd_cost=0.40,
+            timestamp="2026-11-20T09:00:00+00:00",
+        )
+    )
+    await storage.record_cost_entry(
+        CostLedgerEntry(
+            id="cost_bf2",
+            task_id=t1.id,
+            subagent_run_id=None,
+            role="orchestrator",
+            model_id="gemini-4-argon",
+            usage=TokenUsage(prompt_tokens=100, candidate_tokens=50, total_tokens=150),
+            usd_cost=0.35,
+            timestamp="2026-11-20T18:00:00+00:00",
+        )
+    )
+
+    # Simulate pre-migration database where daily_spend is empty while cost_ledger has rows
+    async with aiosqlite.connect(db_path) as conn:
+        await conn.execute("DELETE FROM daily_spend")
+        await conn.commit()
+
+    assert await storage.get_daily_usd_spent("2026-11-20") == pytest.approx(0.0)
+
+    # Startup migration backfills daily_spend from cost_ledger
+    await storage.initialize()
+    assert await storage.get_daily_usd_spent("2026-11-20") == pytest.approx(0.75)
+
+    # Subsequent initializations must not double-count
+    await storage.initialize()
+    assert await storage.get_daily_usd_spent("2026-11-20") == pytest.approx(0.75)
+
 
 
 
