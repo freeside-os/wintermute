@@ -880,3 +880,95 @@ async def test_web_collapsible_sidebar_plan_mode_and_ask_mode(tmp_path: Path) ->
         assert "Review &amp; report" in diff_html
     finally:
         await app.stop()
+
+
+@pytest.mark.asyncio
+async def test_web_screenshot_attachments_ui(tmp_path: Path) -> None:
+    from blacksheep.contents import FormPart, MultiPartFormData
+
+    from app.domain.models import Task, TaskStatus
+
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+        b"\x00\x00\x03\x01\x01\x00\xc9\xfe\x92\xef\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+
+    container, _ = _make_web_container(tmp_path)
+    app = create_app(
+        container=container,
+        sync_pricing=False,
+        enable_telemetry_middleware=False,
+        start_scheduler=False,
+    )
+    await app.start()
+    try:
+        client = TestClient(app)
+        csrf_hdr = await _get_csrf_headers(client)
+
+        # 1. New-session modal includes multipart/form-data, attachments input, and dropzone
+        sessions_html = await (await client.get("/sessions")).text()
+        assert 'enctype="multipart/form-data"' in sessions_html
+        assert 'hx-encoding="multipart/form-data"' in sessions_html
+        assert 'name="attachments"' in sessions_html
+        assert "data-attachment-dropzone" in sessions_html
+
+        # 2. Multipart POST to /api/sessions with image-only prompt (no text) renders in initial prompt bubble
+        create_form = MultiPartFormData(
+            [
+                FormPart(b"prompt", b""),
+                FormPart(b"mode", b"ask"),
+                FormPart(b"attachments", png_bytes, content_type=b"image/png", file_name=b"initial.png"),
+            ]
+        )
+        create_r = await client.post("/api/sessions", content=create_form, headers=csrf_hdr)
+        assert create_r.status == 201
+        created = (await create_r.json())["session"]
+        task_id = created["id"]
+        assert len(created["attachments"]) == 1
+        init_att_id = created["attachments"][0]["id"]
+
+        detail_html = await (await client.get(f"/sessions/{task_id}")).text()
+        assert f'/api/sessions/{task_id}/attachments/{init_att_id}' in detail_html
+        assert 'enctype="multipart/form-data"' in detail_html
+        assert 'name="attachments"' in detail_html
+        assert "data-attachment-dropzone" in detail_html
+        assert 'data-lightbox-src="/api/sessions/' in detail_html
+
+        chat_log_html = await (
+            await client.get(f"/sessions/{task_id}?partial=chat_log", headers={"HX-Request": "true"})
+        ).text()
+        assert f'<img src="/api/sessions/{task_id}/attachments/{init_att_id}"' in chat_log_html
+        assert "initial.png" in chat_log_html
+
+        # 3. End-to-end multipart POST to /api/sessions/{task_id}/messages with HX-Request: true
+        #    and empty content (image-only message) returns rendered HTML containing the thumbnail
+        await container.storage.upsert_task(
+            Task(
+                id="session_att_msg",
+                title="Attachment msg test",
+                prompt="Initial",
+                status=TaskStatus.IDLE,
+                mode="ask",
+            )
+        )
+        msg_form = MultiPartFormData(
+            [
+                FormPart(b"content", b""),
+                FormPart(b"attachments", png_bytes, content_type=b"image/png", file_name=b"shot.png"),
+            ]
+        )
+        msg_r = await client.post(
+            "/api/sessions/session_att_msg/messages",
+            content=msg_form,
+            headers={**csrf_hdr, "HX-Request": "true"},
+        )
+        assert msg_r.status == 200
+        msg_html = await msg_r.text()
+        assert 'id="session-chat"' in msg_html
+        assert "shot.png" in msg_html
+        assert '/api/sessions/session_att_msg/attachments/' in msg_html
+        # Empty content should not render an empty .wm-msg-body div for the image-only message
+        assert '<div class="wm-msg-body wm-md"></div>' not in msg_html
+    finally:
+        await app.stop()

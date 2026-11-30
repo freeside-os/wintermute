@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from app.domain.cost import CostLedgerEntry, ModelPricing, TokenUsage
 from app.domain.models import (
     AgentRole,
+    Attachment,
     JustRecipeSpec,
     KnowledgeEntry,
     SubagentRun,
@@ -73,6 +74,7 @@ class AgentHarnessPort(Protocol):
         exclude_skills: Sequence[str] | None = None,
         env_overrides: dict[str, str] | None = None,
         response_schema: type[Any] | dict[str, Any] | None = None,
+        attachments: Sequence[Attachment] = (),
     ) -> StageTurnResult: ...
 
     async def cancel_task(self, task_id: str) -> None: ...
@@ -103,6 +105,18 @@ class StoragePort(Protocol):
     async def list_task_messages(
         self, task_id: str, limit: int = 200
     ) -> list[TaskMessage]: ...
+
+    async def save_attachments(self, attachments: Sequence[Attachment]) -> None: ...
+
+    async def list_attachments(
+        self, task_id: str, *, message_id: str | None = None
+    ) -> list[Attachment]: ...
+
+    async def get_attachment(
+        self, task_id: str, attachment_id: str
+    ) -> Attachment | None: ...
+
+    async def delete_attachments(self, task_id: str) -> int: ...
 
     async def get_session_stats(
         self, task_ids: Sequence[str]

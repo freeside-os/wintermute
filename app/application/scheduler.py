@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.application.attachments import ValidatedUpload, persist_uploads_to_disk
 from app.application.cost_service import CostController
 from app.application.event_bus import EventBus
 from app.application.ports import (
@@ -23,6 +24,7 @@ from app.application.ports import (
 from app.application.session_runner_service import SessionRunnerService
 from app.bootstrap.config import WintermuteConfig
 from app.domain.models import (
+    Attachment,
     Task,
     TaskEvent,
     TaskMessage,
@@ -81,6 +83,7 @@ class ScheduledJob:
     use_worktree: bool | None = None
     work_unit_id: str | None = None
     from_start: bool = False
+    attachments: tuple[Attachment, ...] = ()
 
 
 @dataclass(slots=True)
@@ -311,9 +314,10 @@ class SessionScheduler:
         plan_mode: bool = False,
         model_override: str | None = None,
         max_usd: float | None = None,
+        attachments: Sequence[ValidatedUpload] = (),
     ) -> Task:
         clean_prompt = prompt.strip()
-        if not clean_prompt:
+        if not clean_prompt and not attachments:
             raise ValueError("Prompt cannot be empty.")
         effective_fast_path = False if plan_mode or mode == "ask" else fast_path
         route = self.session_runner.classify_request(
@@ -333,9 +337,11 @@ class SessionScheduler:
             if review_gate is not None
             else (self.config.pipeline.review_gate if use_worktree else False)
         )
+        first_line = clean_prompt.splitlines()[0] if clean_prompt else ""
+        default_title = "Screenshot attachment" if attachments else "Wintermute Session"
         task = Task(
             id=new_id("session"),
-            title=(title or clean_prompt.splitlines()[0])[:120] or "Wintermute Session",
+            title=(title or first_line)[:120] or default_title,
             prompt=clean_prompt,
             status=TaskStatus.QUEUED,
             mode=resolved_mode,
@@ -351,6 +357,16 @@ class SessionScheduler:
             ),
         )
         await self.storage.upsert_task(task)
+        saved_attachments: list[Attachment] = []
+        if attachments:
+            saved_attachments = persist_uploads_to_disk(
+                self.config.workspace.app_data_dir,
+                task.id,
+                attachments,
+                message_id=None,
+            )
+            await self.storage.save_attachments(saved_attachments)
+            task.attachments = list(saved_attachments)
         await self.storage.append_event(
             TaskEvent(
                 id=new_id("evt"),
@@ -385,6 +401,7 @@ class SessionScheduler:
                 plan_mode=task.plan_mode,
                 model_override=model_override,
                 use_worktree=use_worktree,
+                attachments=tuple(saved_attachments),
             )
         )
         return task
@@ -396,13 +413,14 @@ class SessionScheduler:
         *,
         fast_path: bool | None = None,
         model_override: str | None = None,
+        attachments: Sequence[ValidatedUpload] = (),
     ) -> Task:
         clean = prompt.strip()
-        if not clean:
+        if not clean and not attachments:
             raise ValueError("Message cannot be empty.")
         task = await self.session_runner.resolve_session(task_id)
         if task.status == TaskStatus.WAITING_FOR_INPUT:
-            return await self.answer_interaction(task.id, [clean])
+            return await self.answer_interaction(task.id, [clean or "See attached screenshot."])
         if task.id in self._running_tasks or task.id in self._queued_jobs:
             raise RuntimeError(
                 f"Session '{task.id}' is currently {task.status.value}; pause or wait before sending another turn."
@@ -416,28 +434,40 @@ class SessionScheduler:
             self.harness.uncancel_task(task.id)
 
         if task.status == TaskStatus.READY_FOR_REVIEW:
-            await self.session_runner.request_changes(task.id, clean)
+            await self.session_runner.request_changes(task.id, clean or "See attached screenshot.")
 
         task.status = TaskStatus.QUEUED
         task.error_message = None
         task.completion_report = None
         task.updated_at = utcnow_iso()
         await self.storage.upsert_task(task)
+        msg_id = new_id("msg")
+        saved_attachments: list[Attachment] = []
+        if attachments:
+            saved_attachments = persist_uploads_to_disk(
+                self.config.workspace.app_data_dir,
+                task.id,
+                attachments,
+                message_id=msg_id,
+            )
+            await self.storage.save_attachments(saved_attachments)
         await self.storage.append_task_message(
             TaskMessage(
-                id=new_id("msg"),
+                id=msg_id,
                 task_id=task.id,
                 sender="user",
                 content=clean,
+                attachments=list(saved_attachments),
             )
         )
+        preview = clean[:120] if clean else f"{len(saved_attachments)} attachment(s)"
         await self.storage.append_event(
             TaskEvent(
                 id=new_id("evt"),
                 task_id=task.id,
                 source="scheduler",
                 event_type="TASK_QUEUED",
-                content=f"Queued follow-up turn: {clean[:120]}",
+                content=f"Queued follow-up turn: {preview}",
                 metadata={"follow_up": True},
             )
         )
@@ -463,6 +493,7 @@ class SessionScheduler:
                 review_gate=task.review_gate,
                 model_override=model_override or saved_opts.get("model_override"),
                 use_worktree=use_wt,
+                attachments=tuple(saved_attachments),
             )
         )
         return task
@@ -832,6 +863,7 @@ class SessionScheduler:
                     use_worktree=job.use_worktree,
                     event_callback=event_cb,
                     interaction_callback=interaction_cb,
+                    attachments=job.attachments,
                 )
         except asyncio.CancelledError:
             task = await self.storage.get_task(job.task_id)
