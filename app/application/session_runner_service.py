@@ -2458,7 +2458,9 @@ class SessionRunnerService:
                     "\n\nPLAN MODE IS ACTIVE:\n"
                     "- If the user approved the plan, dispatch the planned `WorkUnit`s immediately.\n"
                     "- If the user requested changes or a revision, update the plan and call "
-                    "`ask_question` to get explicit approval before dispatching any `WorkUnit`s."
+                    "`ask_question` with the **complete, self-contained revised markdown plan** inside "
+                    "the `question` text (prose outside `ask_question` is not visible while waiting) "
+                    "before dispatching any `WorkUnit`s."
                 )
             prompt = (
                 f"User follow-up in this session:\n{msg}{ledger_context}{plan_followup_block}\n\n"
@@ -2479,8 +2481,11 @@ class SessionRunnerService:
                     "`just_pkg_check_updates`, `search_memory`, or `researcher` via `invoke_subagent`).\n"
                     "2. Elaborate a concrete, actionable implementation plan (scope, target repos/packages, "
                     "proposed `WorkUnit`s, pipeline templates, and risks).\n"
-                    "3. Call `ask_question` to present the plan summary and ask for explicit approval "
-                    "(include options like `\"Approve plan and start implementation\"` and `\"Revise plan\"`).\n"
+                    "3. Call `ask_question` to present the plan and ask for explicit approval "
+                    "(include options like `\"Approve plan and start implementation\"` and `\"Revise plan\"`). "
+                    "IMPORTANT: Put the **complete, self-contained markdown implementation plan** directly inside "
+                    "the `question` argument of `ask_question` followed by your approval question — any prose "
+                    "written outside `ask_question` is NOT visible to the user while `ask_question` is waiting.\n"
                     "4. Do NOT call `dispatch_work_unit` or `dispatch_work_units` until the user approves the plan. "
                     "Once approved, dispatch the planned `WorkUnit`s immediately."
                 )

@@ -387,11 +387,14 @@ async def _load_session_detail_context(
     is_running = task.id in sched["running_task_ids"]
     is_queued = task.id in sched["queued_task_ids"]
     has_completed_wu = any(str(w["status"]).upper() == "COMPLETED" for w in wu_items)
+    awaiting_plan_hitl = (
+        task.status == TaskStatus.WAITING_FOR_INPUT and bool(task.plan_mode)
+    )
     completion_report = (
         None
         if (
-            is_running
-            or is_queued
+            is_queued
+            or (is_running and not awaiting_plan_hitl)
             or task.status in {TaskStatus.QUEUED, TaskStatus.RUNNING}
             or (task.status == TaskStatus.WAITING_FOR_INPUT and not task.plan_mode)
         )
@@ -399,18 +402,22 @@ async def _load_session_detail_context(
     )
     if (
         completion_report is None
-        and not is_running
         and not is_queued
-        and task.status == TaskStatus.WAITING_FOR_INPUT
-        and task.plan_mode
+        and awaiting_plan_hitl
     ):
         latest_assistant = next(
             (m.content for m in reversed(messages) if m.sender != "user" and m.content.strip()),
             "",
         )
+        question_text = "\n\n".join(
+            str(q.get("question", "")).strip()
+            for q in questions
+            if str(q.get("question", "")).strip()
+        )
         plan_summary = (
             latest_assistant.split("### WorkUnit Status Ledger", 1)[0].strip()
             or (task.review_summary or "").split("### WorkUnit Status Ledger", 1)[0].strip()
+            or question_text
             or task.pending_question
             or "Plan is ready for your review."
         )

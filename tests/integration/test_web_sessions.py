@@ -781,6 +781,70 @@ async def test_web_collapsible_sidebar_plan_mode_and_ask_mode(tmp_path: Path) ->
         assert "Plan approval required" in wait_html
         assert "Waiting for your plan approval or requested changes" in wait_html
 
+        # 7b. Plan-mode WAITING_FOR_INPUT while turn is still suspended in-flight (is_running=True)
+        # still surfaces the full question-embedded plan in both chat and Review & report.
+        long_plan = (
+            "## Implementation Plan\n"
+            + ("- Step detail " * 45)
+            + "\nFINAL_PLAN_MARKER_VISIBLE"
+        )
+        assert len(long_plan) > 500
+        plan_hitl_task = Task(
+            id="session_plan_hitl_inflight",
+            title="Plan suspended in ask_question",
+            prompt="Add screenshot support",
+            status=TaskStatus.WAITING_FOR_INPUT,
+            mode="multi",
+            plan_mode=True,
+            pending_question=long_plan[:500],
+            review_summary="",
+        )
+        await container.storage.upsert_task(plan_hitl_task)
+        await container.storage.append_event(
+            TaskEvent(
+                id="evt_plan_hitl_inflight",
+                task_id=plan_hitl_task.id,
+                source="session_runner",
+                event_type="TASK_WAITING_FOR_INPUT",
+                content=long_plan[:500],
+                metadata={
+                    "questions": [
+                        {
+                            "question": long_plan,
+                            "options": [
+                                {"id": "approve", "text": "Approve plan and start implementation"},
+                                {"id": "revise", "text": "Revise plan"},
+                            ],
+                            "is_multi_select": False,
+                        }
+                    ]
+                },
+            )
+        )
+        dummy_running = asyncio.create_task(asyncio.sleep(10))
+        container.scheduler._running_tasks[plan_hitl_task.id] = dummy_running
+        try:
+            hitl_html = await (await client.get(f"/sessions/{plan_hitl_task.id}")).text()
+            assert "FINAL_PLAN_MARKER_VISIBLE" in hitl_html
+            assert "Waiting for your plan approval or requested changes" in hitl_html
+            assert "No completion report available yet." not in hitl_html
+
+            hitl_diff_r = await client.get(
+                f"/api/sessions/{plan_hitl_task.id}/diff",
+                headers={"HX-Request": "true"},
+            )
+            assert hitl_diff_r.status == 200
+            hitl_diff_html = await hitl_diff_r.text()
+            assert "FINAL_PLAN_MARKER_VISIBLE" in hitl_diff_html
+            assert "No completion report available yet." not in hitl_diff_html
+        finally:
+            container.scheduler._running_tasks.pop(plan_hitl_task.id, None)
+            dummy_running.cancel()
+            try:
+                await dummy_running
+            except asyncio.CancelledError:
+                pass
+
         plan_blocked_task = Task(
             id="session_plan_blocked_report",
             title="Plan blocked session",
