@@ -457,11 +457,14 @@ async def _load_session_detail_context(
         1 for d in diffs if d.get("has_changes") or d.get("commits") or d.get("status_lines")
     )
     last_msg_id = messages[-1].id if messages else ""
+    queued_followups_count = container.scheduler.queued_followups_count(task.id)
     chat_fingerprint = (
         f"{len(messages)}:{last_msg_id}:{task.status.value}:{len(questions)}:{len(all_attachments)}"
         if all_attachments
         else f"{len(messages)}:{last_msg_id}:{task.status.value}:{len(questions)}"
     )
+    if queued_followups_count:
+        chat_fingerprint = f"{chat_fingerprint}:q{queued_followups_count}"
 
     is_running = task.id in sched["running_task_ids"]
     is_queued = task.id in sched["queued_task_ids"]
@@ -710,6 +713,7 @@ async def _load_session_detail_context(
         "diffs": diffs,
         "is_running": is_running,
         "is_queued": is_queued,
+        "queued_followups_count": queued_followups_count,
     }
 
 
@@ -1018,6 +1022,7 @@ def register_session_routes(
                 client_fp = _query_param(request, "fp", "")
                 if client_fp and client_fp == ctx.get("chat_fingerprint"):
                     return Response(204)
+                ctx["chat_log_partial"] = True
             return render_template(jinja_env, request, _DETAIL_PARTIALS[partial], ctx)
         return render_template(jinja_env, request, "sessions/detail.html", ctx)
 
@@ -1076,6 +1081,7 @@ def register_session_routes(
                     "total_tokens": ctx["usage"].total_tokens,
                 },
                 "pending_questions": ctx["questions"],
+                "queued_followups_count": ctx["queued_followups_count"],
                 "scheduler": container.scheduler.get_status(),
             }
         )
@@ -1132,8 +1138,16 @@ def register_session_routes(
 
         if is_htmx(request):
             ctx = await _load_session_detail_context(container, task.id)
-            return render_template(jinja_env, request, "partials/session_chat.html", ctx)
-        return json_response({"session": _task_to_dict(task)}, status=202)
+            resp = render_template(jinja_env, request, "partials/session_chat.html", ctx)
+            resp.add_header(b"HX-Trigger", b"wm:refresh-panels")
+            return resp
+        return json_response(
+            {
+                "session": _task_to_dict(task),
+                "queued_followups_count": container.scheduler.queued_followups_count(task.id),
+            },
+            status=202,
+        )
 
     @app.router.get("/api/sessions/{task_id}/attachments/{attachment_id}")
     async def api_get_attachment(
@@ -1210,7 +1224,9 @@ def register_session_routes(
 
         if is_htmx(request):
             ctx = await _load_session_detail_context(container, task.id)
-            return render_template(jinja_env, request, "partials/session_chat.html", ctx)
+            resp = render_template(jinja_env, request, "partials/session_chat.html", ctx)
+            resp.add_header(b"HX-Trigger", b"wm:refresh-panels")
+            return resp
         return json_response({"session": _task_to_dict(task), "answered": True})
 
     @app.router.post("/api/sessions/{task_id}/pause")

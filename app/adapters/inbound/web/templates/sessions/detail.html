@@ -12,7 +12,7 @@
 
   {% include "partials/session_header.html" %}
 
-  <div class="wm-session-body" x-bind:class="{ 'is-chat-collapsed': !chatOpen }">
+  <div class="wm-session-body" x-ref="sessionBody" x-bind:class="{ 'is-chat-collapsed': !chatOpen, 'is-resizing': resizing }">
     <aside class="wm-pane" aria-label="Work units">
       <div class="wm-pane-head">
         <h2>Work units <span id="wu-count" class="wm-count">{{ work_units | length }}</span></h2>
@@ -30,6 +30,12 @@
     </section>
 
     <aside class="wm-pane wm-pane-chat" aria-label="Conversation" x-bind:class="{ 'is-collapsed': !chatOpen }">
+      <div class="wm-pane-resizer" role="separator" aria-orientation="vertical"
+           aria-label="Resize conversation pane" title="Drag to resize · Double-click to reset"
+           x-show="chatOpen"
+           x-bind:class="{ 'is-resizing': resizing }"
+           x-on:pointerdown="startChatResize($event)"
+           x-on:dblclick="resetChatWidth()"></div>
       <button type="button" class="wm-chat-rail" x-show="!chatOpen" x-cloak
               x-on:click="toggleChat()" aria-label="Expand conversation" title="Expand conversation">
         {{ ui.icon("chevron-left", 14) }}

@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import os
+from collections import defaultdict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -47,6 +48,8 @@ _PERSISTED_EVENT_TYPES = frozenset(
         "WORK_UNIT_FAILED",
         "WORK_UNIT_RESOLVED",
         "TASK_WAITING_FOR_INPUT",
+        "TASK_INPUT_RECEIVED",
+        "TASK_MESSAGE_QUEUED",
         "TASK_FAILED",
         "TASK_COMPLETED",
         "TASK_READY_FOR_REVIEW",
@@ -84,6 +87,7 @@ class ScheduledJob:
     work_unit_id: str | None = None
     from_start: bool = False
     attachments: tuple[Attachment, ...] = ()
+    message_persisted: bool = False
 
 
 @dataclass(slots=True)
@@ -115,6 +119,9 @@ class SessionScheduler:
     _queued_ids: list[str] = field(default_factory=list, init=False, repr=False)
     _queued_jobs: dict[str, ScheduledJob] = field(
         default_factory=dict, init=False, repr=False
+    )
+    _pending_followups: dict[str, deque[ScheduledJob]] = field(
+        default_factory=lambda: defaultdict(deque), init=False, repr=False
     )
     _running_tasks: dict[str, asyncio.Task[Any]] = field(
         default_factory=dict, init=False, repr=False
@@ -406,6 +413,10 @@ class SessionScheduler:
         )
         return task
 
+    def queued_followups_count(self, task_id: str) -> int:
+        pending = self._pending_followups.get(task_id)
+        return len(pending) if pending else 0
+
     async def send_message(
         self,
         task_id: str,
@@ -421,12 +432,70 @@ class SessionScheduler:
         task = await self.session_runner.resolve_session(task_id)
         if task.status == TaskStatus.WAITING_FOR_INPUT:
             return await self.answer_interaction(task.id, [clean or "See attached screenshot."])
-        if task.id in self._running_tasks or task.id in self._queued_jobs:
-            raise RuntimeError(
-                f"Session '{task.id}' is currently {task.status.value}; pause or wait before sending another turn."
-            )
         if task.status == TaskStatus.CANCELLED:
             raise RuntimeError(f"Session '{task.id}' is CANCELLED; resume it before sending messages.")
+
+        saved_opts = self._task_options.get(task.id, {})
+        use_wt = saved_opts.get("use_worktree")
+        if use_wt is None and task.worktree_path:
+            use_wt = (
+                os.path.abspath(task.worktree_path)
+                != os.path.abspath(self.config.workspace.workspace_root)
+            )
+
+        msg_id = new_id("msg")
+        saved_attachments: list[Attachment] = []
+        if attachments:
+            saved_attachments = persist_uploads_to_disk(
+                self.config.workspace.app_data_dir,
+                task.id,
+                attachments,
+                message_id=msg_id,
+            )
+            await self.storage.save_attachments(saved_attachments)
+
+        job = ScheduledJob(
+            task_id=task.id,
+            prompt=clean,
+            domain=task.domain,
+            target=task.target,
+            pipeline_template=task.pipeline_template,
+            complexity=saved_opts.get("complexity"),
+            skills=tuple(saved_opts.get("skills", ())),
+            fast_path=bool(fast_path) if fast_path is not None else bool(saved_opts.get("fast_path", False)),
+            mode=task.mode,
+            review_gate=task.review_gate,
+            model_override=model_override or saved_opts.get("model_override"),
+            use_worktree=use_wt,
+            attachments=tuple(saved_attachments),
+            message_persisted=True,
+        )
+
+        if task.id in self._running_tasks or task.id in self._queued_jobs:
+            await self.storage.append_task_message(
+                TaskMessage(
+                    id=msg_id,
+                    task_id=task.id,
+                    sender="user",
+                    content=clean,
+                    attachments=list(saved_attachments),
+                )
+            )
+            self._pending_followups[task.id].append(job)
+            queued_n = len(self._pending_followups[task.id])
+            preview = clean[:120] if clean else f"{len(saved_attachments)} attachment(s)"
+            await self.storage.append_event(
+                TaskEvent(
+                    id=new_id("evt"),
+                    task_id=task.id,
+                    source="scheduler",
+                    event_type="TASK_MESSAGE_QUEUED",
+                    content=f"Queued follow-up message ({queued_n} pending): {preview}",
+                    metadata={"queued_count": queued_n, "message_id": msg_id},
+                )
+            )
+            self._emit_scheduler_update(task.id)
+            return task
 
         self._pause_requested.discard(task.id)
         self._cancel_requested.discard(task.id)
@@ -441,16 +510,6 @@ class SessionScheduler:
         task.completion_report = None
         task.updated_at = utcnow_iso()
         await self.storage.upsert_task(task)
-        msg_id = new_id("msg")
-        saved_attachments: list[Attachment] = []
-        if attachments:
-            saved_attachments = persist_uploads_to_disk(
-                self.config.workspace.app_data_dir,
-                task.id,
-                attachments,
-                message_id=msg_id,
-            )
-            await self.storage.save_attachments(saved_attachments)
         await self.storage.append_task_message(
             TaskMessage(
                 id=msg_id,
@@ -471,31 +530,7 @@ class SessionScheduler:
                 metadata={"follow_up": True},
             )
         )
-
-        saved_opts = self._task_options.get(task.id, {})
-        use_wt = saved_opts.get("use_worktree")
-        if use_wt is None and task.worktree_path:
-            use_wt = (
-                os.path.abspath(task.worktree_path)
-                != os.path.abspath(self.config.workspace.workspace_root)
-            )
-        await self._enqueue_job(
-            ScheduledJob(
-                task_id=task.id,
-                prompt=clean,
-                domain=task.domain,
-                target=task.target,
-                pipeline_template=task.pipeline_template,
-                complexity=saved_opts.get("complexity"),
-                skills=tuple(saved_opts.get("skills", ())),
-                fast_path=bool(fast_path) if fast_path is not None else bool(saved_opts.get("fast_path", False)),
-                mode=task.mode,
-                review_gate=task.review_gate,
-                model_override=model_override or saved_opts.get("model_override"),
-                use_worktree=use_wt,
-                attachments=tuple(saved_attachments),
-            )
-        )
+        await self._enqueue_job(job)
         return task
 
     async def answer_interaction(self, task_id: str, answers: list[str]) -> Task:
@@ -507,6 +542,11 @@ class SessionScheduler:
 
         pending = self._pending_interactions.get(task.id)
         if pending is not None and not pending.future.done():
+            self._pending_interactions.pop(task.id, None)
+            task.status = TaskStatus.RUNNING
+            task.pending_question = None
+            task.updated_at = utcnow_iso()
+            await self.storage.upsert_task(task)
             await self.storage.append_task_message(
                 TaskMessage(
                     id=new_id("msg"),
@@ -526,13 +566,22 @@ class SessionScheduler:
                 )
             )
             pending.future.set_result(cleaned_answers)
+            self._emit_scheduler_update(task.id)
             return task
 
         if task.status != TaskStatus.WAITING_FOR_INPUT:
             raise RuntimeError(f"Session '{task.id}' is not waiting for input (status={task.status.value}).")
 
-        # Post-restart recovery path: persist answer and enqueue continuation turn
+        # Plan-approval / post-restart recovery path: persist answer message and enqueue continuation turn
         question_ctx = task.pending_question or "Pending question"
+        await self.storage.append_task_message(
+            TaskMessage(
+                id=new_id("msg"),
+                task_id=task.id,
+                sender="user",
+                content=f"[Answer] {answer_text}",
+            )
+        )
         task.pending_question = None
         task.status = TaskStatus.QUEUED
         task.error_message = None
@@ -563,6 +612,7 @@ class SessionScheduler:
                 review_gate=task.review_gate,
                 model_override=saved_opts.get("model_override"),
                 use_worktree=saved_opts.get("use_worktree"),
+                message_persisted=True,
             )
         )
         return task
@@ -679,6 +729,7 @@ class SessionScheduler:
         task = await self.session_runner.resolve_session(task_id)
         self._cancel_requested.add(task.id)
         self._pause_requested.discard(task.id)
+        self._pending_followups.pop(task.id, None)
 
         if task.id in self._queued_jobs:
             self._queued_jobs.pop(task.id, None)
@@ -829,8 +880,45 @@ class SessionScheduler:
                     await runner_task
             finally:
                 self._running_tasks.pop(job.task_id, None)
+                with contextlib.suppress(Exception):
+                    await self._maybe_drain_pending_followup(job.task_id)
                 self._emit_scheduler_update(job.task_id)
                 self._queue.task_done()
+
+    async def _maybe_drain_pending_followup(self, task_id: str) -> None:
+        if (
+            self._stopping
+            or task_id in self._cancel_requested
+            or task_id in self._pause_requested
+            or task_id in self._queued_jobs
+            or task_id in self._running_tasks
+        ):
+            return
+        pending_q = self._pending_followups.get(task_id)
+        if not pending_q:
+            return
+        task_row = await self.storage.get_task(task_id)
+        if task_row is None or task_row.status in {
+            TaskStatus.CANCELLED,
+            TaskStatus.PAUSED,
+            TaskStatus.PAUSED_BUDGET,
+            TaskStatus.WAITING_FOR_INPUT,
+        }:
+            return
+        next_job = pending_q.popleft()
+        if not pending_q:
+            self._pending_followups.pop(task_id, None)
+        if task_row.status == TaskStatus.READY_FOR_REVIEW:
+            with contextlib.suppress(Exception):
+                await self.session_runner.request_changes(
+                    task_row.id, next_job.prompt or "See attached screenshot."
+                )
+        task_row.status = TaskStatus.QUEUED
+        task_row.error_message = None
+        task_row.completion_report = None
+        task_row.updated_at = utcnow_iso()
+        await self.storage.upsert_task(task_row)
+        await self._enqueue_job(next_job)
 
     async def _execute_job(self, job: ScheduledJob) -> None:
         event_cb = self._make_event_callback(job.task_id)
@@ -864,6 +952,7 @@ class SessionScheduler:
                     event_callback=event_cb,
                     interaction_callback=interaction_cb,
                     attachments=job.attachments,
+                    record_user_message=not job.message_persisted,
                 )
         except asyncio.CancelledError:
             task = await self.storage.get_task(job.task_id)

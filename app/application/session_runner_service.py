@@ -507,6 +507,7 @@ class SessionRunnerService:
         event_callback: EventCallback | None = None,
         interaction_callback: InteractionCallback | None = None,
         attachments: Sequence[Attachment] = (),
+        record_user_message: bool = True,
     ) -> SessionRunResult:
         """Execute a new turn within a session Task or resume an existing task."""
         if model_override and model_override not in self._config.models:
@@ -591,7 +592,7 @@ class SessionRunnerService:
             )
             await self._storage.upsert_task(task)
 
-        if effective_prompt.strip():
+        if record_user_message and effective_prompt.strip():
             existing_msgs = await self._storage.list_task_messages(task.id)
             if not (
                 existing_msgs
