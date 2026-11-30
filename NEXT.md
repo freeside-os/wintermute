@@ -4,10 +4,7 @@
 
 # Next Features
 
-- [ ] Need a way to commit and push the changes in the workspace
-
 - [ ] Show whether there's a new upstream version or have predefined sessions (upgrade packages)
-- [ ] Keyboard navigation (?, g-?, ...)
 - [ ] Split executor process from application - allowing restart without interrrupting.
 
 - [ ] Session Inspection - for debugging and improving
