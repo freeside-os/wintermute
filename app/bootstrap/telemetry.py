@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import logging
 import os
 import socket
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
@@ -20,6 +22,46 @@ from app.bootstrap.config import TelemetryConfig
 _logger = logging.getLogger(__name__)
 
 _PACKAGE_VERSION = "0.2.0"
+
+_ctx_session_id: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "wintermute_session_id", default=None
+)
+_ctx_agent: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "wintermute_agent", default=None
+)
+
+
+def get_telemetry_context() -> tuple[str | None, str | None]:
+    """Return the active ``(session_id, agent)`` telemetry context."""
+    return _ctx_session_id.get(), _ctx_agent.get()
+
+
+@contextlib.contextmanager
+def telemetry_context(
+    *, session_id: str | None = None, agent: str | None = None
+) -> Iterator[None]:
+    """Bind ``session_id`` and/or ``agent`` to the active async/thread context."""
+    sid_token = _ctx_session_id.set(session_id) if session_id is not None else None
+    agent_token = _ctx_agent.set(agent) if agent is not None else None
+    try:
+        yield
+    finally:
+        if agent_token is not None:
+            _ctx_agent.reset(agent_token)
+        if sid_token is not None:
+            _ctx_session_id.reset(sid_token)
+
+
+class _TelemetryContextLogFilter(logging.Filter):
+    """Inject active ``wintermute.session_id`` and ``wintermute.agent`` onto LogRecords."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        session_id, agent = get_telemetry_context()
+        if session_id and not hasattr(record, "wintermute.session_id"):
+            setattr(record, "wintermute.session_id", session_id)
+        if agent and not hasattr(record, "wintermute.agent"):
+            setattr(record, "wintermute.agent", agent)
+        return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,16 +290,52 @@ class WintermuteMetrics:
     def _inst(self, key: str) -> Any:
         return self._ensure_instruments()[key]
 
+    @staticmethod
+    def _with_context(
+        attrs: dict[str, Any] | None = None,
+        *,
+        session_id: str | None = None,
+        agent: str | None = None,
+    ) -> dict[str, Any]:
+        out = dict(attrs) if attrs else {}
+        ctx_sid, ctx_agent = get_telemetry_context()
+        sid = session_id or ctx_sid
+        ag = agent or ctx_agent or out.get("role")
+        if sid:
+            out.setdefault("session_id", sid)
+        if ag:
+            out.setdefault("agent", ag)
+        return out
+
     def record_task(
-        self, *, status: str, mode: str, domain: str, duration_ms: float
+        self,
+        *,
+        status: str,
+        mode: str,
+        domain: str,
+        duration_ms: float,
+        session_id: str | None = None,
     ) -> None:
-        attrs = {"status": status, "mode": mode, "domain": domain}
+        attrs = self._with_context(
+            {"status": status, "mode": mode, "domain": domain}, session_id=session_id
+        )
         self._inst("tasks").add(1, attrs)
         self._inst("task_duration").record(max(0.0, duration_ms), attrs)
 
-    def record_work_unit(self, *, status: str, domain: str, pipeline: str) -> None:
+    def record_work_unit(
+        self,
+        *,
+        status: str,
+        domain: str,
+        pipeline: str,
+        session_id: str | None = None,
+    ) -> None:
         self._inst("work_units").add(
-            1, {"status": status, "domain": domain, "pipeline": pipeline}
+            1,
+            self._with_context(
+                {"status": status, "domain": domain, "pipeline": pipeline},
+                session_id=session_id,
+            ),
         )
 
     def record_stage(
@@ -268,14 +346,31 @@ class WintermuteMetrics:
         domain: str,
         outcome: str,
         duration_ms: float,
+        session_id: str | None = None,
+        agent: str | None = None,
     ) -> None:
-        attrs = {"stage": stage, "kind": kind, "domain": domain, "outcome": outcome}
+        attrs = self._with_context(
+            {"stage": stage, "kind": kind, "domain": domain, "outcome": outcome},
+            session_id=session_id,
+            agent=agent,
+        )
         self._inst("stages").add(1, attrs)
         self._inst("stage_duration").record(max(0.0, duration_ms), attrs)
 
-    def record_gate(self, *, stage: str, validator: str, passed: bool) -> None:
+    def record_gate(
+        self,
+        *,
+        stage: str,
+        validator: str,
+        passed: bool,
+        session_id: str | None = None,
+    ) -> None:
         self._inst("gates").add(
-            1, {"stage": stage, "validator": validator, "passed": str(passed).lower()}
+            1,
+            self._with_context(
+                {"stage": stage, "validator": validator, "passed": str(passed).lower()},
+                session_id=session_id,
+            ),
         )
 
     def record_agent_turn(
@@ -285,14 +380,31 @@ class WintermuteMetrics:
         model_id: str,
         stop_reason: str,
         duration_ms: float,
+        session_id: str | None = None,
     ) -> None:
-        attrs = {"role": role, "model": model_id, "stop_reason": stop_reason}
+        attrs = self._with_context(
+            {"role": role, "model": model_id, "stop_reason": stop_reason},
+            session_id=session_id,
+            agent=role,
+        )
         self._inst("agent_turns").add(1, attrs)
         self._inst("agent_turn_duration").record(max(0.0, duration_ms), attrs)
 
-    def record_ttft(self, *, role: str, model_id: str, ttft_ms: float) -> None:
+    def record_ttft(
+        self,
+        *,
+        role: str,
+        model_id: str,
+        ttft_ms: float,
+        session_id: str | None = None,
+    ) -> None:
         self._inst("agent_ttft").record(
-            max(0.0, ttft_ms), {"role": role, "model": model_id}
+            max(0.0, ttft_ms),
+            self._with_context(
+                {"role": role, "model": model_id},
+                session_id=session_id,
+                agent=role,
+            ),
         )
 
     def record_usage_and_cost(
@@ -305,8 +417,13 @@ class WintermuteMetrics:
         candidate_tokens: int,
         thoughts_tokens: int,
         usd_cost: float,
+        session_id: str | None = None,
     ) -> None:
-        base = {"role": role, "gen_ai.request.model": model_id}
+        base = self._with_context(
+            {"role": role, "gen_ai.request.model": model_id},
+            session_id=session_id,
+            agent=role,
+        )
         tok_counter = self._inst("token_usage")
         if prompt_tokens > 0:
             tok_counter.add(prompt_tokens, {**base, "gen_ai.token.type": "input"})
@@ -317,10 +434,25 @@ class WintermuteMetrics:
         if thoughts_tokens > 0:
             tok_counter.add(thoughts_tokens, {**base, "gen_ai.token.type": "thinking"})
         if usd_cost > 0:
-            self._inst("cost_usd").add(usd_cost, {"role": role, "model": model_id})
+            self._inst("cost_usd").add(
+                usd_cost,
+                self._with_context(
+                    {"role": role, "model": model_id},
+                    session_id=session_id,
+                    agent=role,
+                ),
+            )
 
-    def record_budget_pause(self, *, scope: str) -> None:
-        self._inst("budget_pauses").add(1, {"scope": scope})
+    def record_budget_pause(
+        self,
+        *,
+        scope: str,
+        session_id: str | None = None,
+        agent: str | None = None,
+    ) -> None:
+        self._inst("budget_pauses").add(
+            1, self._with_context({"scope": scope}, session_id=session_id, agent=agent)
+        )
 
     def record_tool_call(
         self,
@@ -329,29 +461,54 @@ class WintermuteMetrics:
         role: str,
         status: str,
         duration_ms: float | None = None,
+        session_id: str | None = None,
     ) -> None:
-        attrs = {"tool": tool, "role": role, "status": status}
+        attrs = self._with_context(
+            {"tool": tool, "role": role, "status": status},
+            session_id=session_id,
+            agent=role,
+        )
         self._inst("tool_calls").add(1, attrs)
         if duration_ms is not None:
             self._inst("tool_call_duration").record(max(0.0, duration_ms), attrs)
 
-    def record_policy_denial(self, *, tool: str, policy_name: str, role: str) -> None:
+    def record_policy_denial(
+        self,
+        *,
+        tool: str,
+        policy_name: str,
+        role: str,
+        session_id: str | None = None,
+    ) -> None:
         self._inst("policy_denials").add(
-            1, {"tool": tool, "policy": policy_name, "role": role}
+            1,
+            self._with_context(
+                {"tool": tool, "policy": policy_name, "role": role},
+                session_id=session_id,
+                agent=role,
+            ),
         )
 
-    def record_compaction(self, *, role: str) -> None:
-        self._inst("compactions").add(1, {"role": role})
+    def record_compaction(
+        self, *, role: str, session_id: str | None = None
+    ) -> None:
+        self._inst("compactions").add(
+            1, self._with_context({"role": role}, session_id=session_id, agent=role)
+        )
 
     def record_build_lock_wait(self, *, recipe: str, wait_ms: float) -> None:
-        self._inst("build_lock_wait").record(max(0.0, wait_ms), {"recipe": recipe})
+        self._inst("build_lock_wait").record(
+            max(0.0, wait_ms), self._with_context({"recipe": recipe})
+        )
 
     def record_just_exec(
         self, *, recipe: str, module: str, success: bool, duration_ms: float
     ) -> None:
         self._inst("just_duration").record(
             max(0.0, duration_ms),
-            {"recipe": recipe, "module": module, "success": str(success).lower()},
+            self._with_context(
+                {"recipe": recipe, "module": module, "success": str(success).lower()}
+            ),
         )
 
     def record_kb_query(
@@ -364,12 +521,14 @@ class WintermuteMetrics:
         hit_count: int,
         duration_ms: float,
     ) -> None:
-        attrs = {
-            "operation": operation,
-            "domain": domain,
-            "backend": backend,
-            "embedding_source": embedding_source,
-        }
+        attrs = self._with_context(
+            {
+                "operation": operation,
+                "domain": domain,
+                "backend": backend,
+                "embedding_source": embedding_source,
+            }
+        )
         self._inst("kb_queries").add(1, attrs)
         self._inst("kb_hits").add(max(0, hit_count), attrs)
         self._inst("kb_duration").record(max(0.0, duration_ms), attrs)
@@ -383,19 +542,23 @@ class WintermuteMetrics:
         embedding_source: str,
         duration_ms: float,
     ) -> None:
-        attrs = {
-            "operation": operation,
-            "domain": domain,
-            "capture_type": capture_type,
-            "embedding_source": embedding_source,
-        }
+        attrs = self._with_context(
+            {
+                "operation": operation,
+                "domain": domain,
+                "capture_type": capture_type,
+                "embedding_source": embedding_source,
+            }
+        )
         self._inst("kb_writes").add(1, attrs)
         self._inst("kb_duration").record(max(0.0, duration_ms), attrs)
 
     def record_worktree_op(
         self, *, operation: str, success: bool, duration_ms: float
     ) -> None:
-        attrs = {"operation": operation, "success": str(success).lower()}
+        attrs = self._with_context(
+            {"operation": operation, "success": str(success).lower()}
+        )
         self._inst("worktree_ops").add(1, attrs)
         self._inst("worktree_duration").record(max(0.0, duration_ms), attrs)
 
@@ -531,12 +694,20 @@ def initialize_telemetry(
         return TelemetryRuntime(enabled=False)
 
     from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
-    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor, SimpleLogRecordProcessor
     from opentelemetry.sdk.metrics import MeterProvider
     from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
     from opentelemetry.sdk.resources import Resource
-    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
     from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor
+
+    class _ContextAttributesSpanProcessor(SpanProcessor):
+        def on_start(self, span: Any, parent_context: Any = None) -> None:
+            session_id, agent = get_telemetry_context()
+            if session_id:
+                span.set_attribute("wintermute.session_id", session_id)
+            if agent:
+                span.set_attribute("wintermute.agent", agent)
 
     target = resolve_otlp_target(config)
     timeout_s = max(0.5, config.export_timeout_ms / 1000.0)
@@ -561,6 +732,7 @@ def initialize_telemetry(
     )
 
     tracer_provider = TracerProvider(resource=resource)
+    tracer_provider.add_span_processor(_ContextAttributesSpanProcessor())
     if span_exporter is not None:
         processor = (
             SimpleSpanProcessor(span_exporter)
@@ -579,13 +751,17 @@ def initialize_telemetry(
     log_handler: logging.Handler | None = None
     if config.logging_enabled and log_exporter is not None:
         logger_provider = LoggerProvider(resource=resource)
-        logger_provider.add_log_record_processor(
-            BatchLogRecordProcessor(
+        log_processor = (
+            SimpleLogRecordProcessor(log_exporter)
+            if has_custom_sinks
+            else BatchLogRecordProcessor(
                 log_exporter,
                 export_timeout_millis=max(500, config.export_timeout_ms),
             )
         )
+        logger_provider.add_log_record_processor(log_processor)
         log_handler = LoggingHandler(level=logging.INFO, logger_provider=logger_provider)
+        log_handler.addFilter(_TelemetryContextLogFilter())
         logging.getLogger().addHandler(log_handler)
 
     if register_global:

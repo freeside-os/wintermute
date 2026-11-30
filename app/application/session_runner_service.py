@@ -25,6 +25,7 @@ from app.bootstrap.config import WintermuteConfig
 from app.bootstrap.telemetry import (
     get_tracer,
     record_span_exception,
+    telemetry_context,
     wintermute_metrics,
 )
 from app.domain.cost import TokenUsage
@@ -593,7 +594,7 @@ class SessionRunnerService:
             else ("fast_path" if (route.is_fast_path and not task.plan_mode) else "swarm")
         )
         tracer = get_tracer()
-        with tracer.start_as_current_span("wintermute.session.turn") as span:
+        with telemetry_context(session_id=task.id), tracer.start_as_current_span("wintermute.session.turn") as span:
             span.set_attribute("wintermute.task_id", task.id)
             span.set_attribute("wintermute.mode", mode_label)
             span.set_attribute("wintermute.domain", route.domain)
@@ -863,7 +864,7 @@ class SessionRunnerService:
         )
         mode_label = "work_unit_retry" if reset_all else "work_unit_resume"
         tracer = get_tracer()
-        with tracer.start_as_current_span("wintermute.session.turn") as span:
+        with telemetry_context(session_id=task.id), tracer.start_as_current_span("wintermute.session.turn") as span:
             span.set_attribute("wintermute.task_id", task.id)
             span.set_attribute("wintermute.work_unit_id", work_unit.id)
             span.set_attribute("wintermute.mode", mode_label)
@@ -2233,7 +2234,7 @@ class SessionRunnerService:
         run_id = new_id("run")
         run_started_at = utcnow_iso()
         tracer = get_tracer()
-        with tracer.start_as_current_span("wintermute.stage") as stage_span:
+        with telemetry_context(session_id=task.id, agent=role.value), tracer.start_as_current_span("wintermute.stage") as stage_span:
             stage_span.set_attribute("wintermute.task_id", task.id)
             if work_unit is not None:
                 stage_span.set_attribute("wintermute.work_unit_id", work_unit.id)

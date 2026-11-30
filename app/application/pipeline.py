@@ -25,6 +25,7 @@ from app.bootstrap.config import WintermuteConfig
 from app.bootstrap.telemetry import (
     get_tracer,
     record_span_exception,
+    telemetry_context,
     wintermute_metrics,
 )
 from app.domain.models import (
@@ -367,7 +368,7 @@ class WorkUnitPipelineEngine:
         interaction_callback: InteractionCallback | None = None,
     ) -> PipelineRunResult:
         tracer = get_tracer()
-        with tracer.start_as_current_span("wintermute.work_unit") as span:
+        with telemetry_context(session_id=task.id), tracer.start_as_current_span("wintermute.work_unit") as span:
             span.set_attribute("wintermute.task_id", task.id)
             span.set_attribute("wintermute.work_unit_id", work_unit.id)
             span.set_attribute("wintermute.domain", work_unit.domain)
@@ -645,7 +646,7 @@ class WorkUnitPipelineEngine:
 
                 run_id = new_id("run")
                 run_started_at = utcnow_iso()
-                with tracer.start_as_current_span("wintermute.stage") as stage_span:
+                with telemetry_context(session_id=task.id, agent=role.value), tracer.start_as_current_span("wintermute.stage") as stage_span:
                     stage_span.set_attribute("wintermute.task_id", task.id)
                     stage_span.set_attribute("wintermute.work_unit_id", work_unit.id)
                     stage_span.set_attribute("wintermute.stage", stage.name)

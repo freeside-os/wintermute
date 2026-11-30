@@ -294,3 +294,63 @@ async def test_stream_chat_response_emits_tool_and_ttft_metrics(
     assert "wintermute.tool.calls" in metric_names
     assert "wintermute.tool.call.duration" in metric_names
     assert "wintermute.agent.ttft" in metric_names
+
+
+def test_telemetry_context_propagates_session_id_and_agent_to_signals(
+    otel_test_env: tuple[TelemetryRuntime, InMemorySpanExporter, InMemoryMetricReader],
+) -> None:
+    import logging
+    from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+    from opentelemetry.sdk._logs.export import InMemoryLogExporter, SimpleLogRecordProcessor
+    from app.bootstrap.telemetry import (
+        _TelemetryContextLogFilter,
+        get_tracer,
+        telemetry_context,
+        wintermute_metrics,
+    )
+
+    _, span_exporter, metric_reader = otel_test_env
+    log_exporter = InMemoryLogExporter()
+    log_provider = LoggerProvider()
+    log_provider.add_log_record_processor(SimpleLogRecordProcessor(log_exporter))
+    handler = LoggingHandler(level=logging.INFO, logger_provider=log_provider)
+    handler.addFilter(_TelemetryContextLogFilter())
+    test_logger = logging.getLogger("wintermute.test.ctx")
+    test_logger.addHandler(handler)
+    test_logger.setLevel(logging.INFO)
+    try:
+        with telemetry_context(session_id="session_abc123", agent="senior_coder"):
+            with get_tracer().start_as_current_span("wintermute.ctx.test"):
+                test_logger.warning("inside session and agent context")
+                wintermute_metrics.record_build_lock_wait(recipe="pkg::build", wait_ms=12.5)
+
+        spans = [s for s in span_exporter.get_finished_spans() if s.name == "wintermute.ctx.test"]
+        assert len(spans) == 1
+        assert spans[0].attributes["wintermute.session_id"] == "session_abc123"
+        assert spans[0].attributes["wintermute.agent"] == "senior_coder"
+
+        logs = log_exporter.get_finished_logs()
+        matched_logs = [
+            rec for rec in logs
+            if rec.log_record.body == "inside session and agent context"
+        ]
+        assert len(matched_logs) == 1
+        assert matched_logs[0].log_record.attributes["wintermute.session_id"] == "session_abc123"
+        assert matched_logs[0].log_record.attributes["wintermute.agent"] == "senior_coder"
+
+        data = metric_reader.get_metrics_data()
+        assert data is not None
+        found_attrs: list[dict[str, Any]] = []
+        for rm in data.resource_metrics:
+            for sm in rm.scope_metrics:
+                for m in sm.metrics:
+                    if m.name == "wintermute.build_lock.wait":
+                        for dp in m.data.data_points:
+                            found_attrs.append(dict(dp.attributes))
+        assert any(
+            a.get("session_id") == "session_abc123" and a.get("agent") == "senior_coder"
+            for a in found_attrs
+        )
+    finally:
+        test_logger.removeHandler(handler)
+        log_provider.shutdown()

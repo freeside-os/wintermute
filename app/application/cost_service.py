@@ -93,6 +93,7 @@ class CostController:
             candidate_tokens=usage.candidate_tokens,
             thoughts_tokens=usage.thoughts_tokens,
             usd_cost=usd_cost,
+            session_id=task.id,
         )
 
         verdict = await self.check_budget(task)
@@ -100,7 +101,9 @@ class CostController:
             scope = (
                 "task" if verdict.task_usd_spent >= verdict.task_usd_limit else "daily"
             )
-            wintermute_metrics.record_budget_pause(scope=scope)
+            wintermute_metrics.record_budget_pause(
+                scope=scope, session_id=task.id, agent=role.value
+            )
             task.status = TaskStatus.PAUSED_BUDGET
             task.updated_at = utcnow_iso()
             await self.storage.upsert_task(task)

@@ -30,6 +30,7 @@ from app.bootstrap.config import AgentRoleConfig, ModelProfile, WintermuteConfig
 from app.bootstrap.telemetry import (
     get_tracer,
     record_span_exception,
+    telemetry_context,
     wintermute_metrics,
 )
 from app.domain.cost import TokenUsage
@@ -1279,7 +1280,7 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
         role_cfg = self.config.agents[role.value]
         model_profile = self.config.models[model_override or role_cfg.model]
         tracer = get_tracer()
-        with tracer.start_as_current_span("wintermute.harness.turn") as span:
+        with telemetry_context(session_id=task.id, agent=role.value), tracer.start_as_current_span("wintermute.harness.turn") as span:
             span.set_attribute("wintermute.task_id", task.id)
             if work_unit is not None:
                 span.set_attribute("wintermute.work_unit_id", work_unit.id)
