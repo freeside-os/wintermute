@@ -16,6 +16,7 @@ from app.domain.package_watch import (
     PackageManifestInfo,
     UpstreamCheckResult,
     is_prerelease,
+    is_valid_version,
     normalize_version,
     parse_version_key,
 )
@@ -121,7 +122,10 @@ class UpstreamCheckerAdapter:
         if status == 200 and isinstance(payload, dict):
             tag = str(payload.get("tag_name") or payload.get("name") or "").strip()
             norm = normalize_version(tag, package_name=package_name)
-            if norm and (include_prereleases or (not payload.get("prerelease") and not is_prerelease(norm))):
+            if (
+                is_valid_version(norm)
+                and (include_prereleases or (not payload.get("prerelease") and not is_prerelease(norm)))
+            ):
                 return UpstreamCheckResult(
                     latest_version=norm,
                     provider="github",

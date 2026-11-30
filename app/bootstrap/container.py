@@ -14,6 +14,11 @@ from app.adapters.outbound.just_synthesizer import (
 from app.adapters.outbound.network_client import NetworkEgressClient
 from app.adapters.outbound.pricing_catalog import FeedFetcher, PricingCatalogAdapter
 from app.adapters.outbound.sqlite_storage import SQLiteStorageAdapter
+from app.adapters.outbound.trivy_cve_scanner import (
+    SbomGenerator,
+    TrivyCveScannerAdapter,
+    TrivyRunner,
+)
 from app.adapters.outbound.upstream_checker import HttpGetter, UpstreamCheckerAdapter
 from app.adapters.outbound.worktree_manager import WorktreeManagerAdapter
 from app.application.cost_service import CostController
@@ -47,6 +52,7 @@ class AppContainer:
     scheduler: SessionScheduler
     workspace_service: WorkspaceService
     upstream_checker: UpstreamCheckerAdapter | None = None
+    cve_scanner: TrivyCveScannerAdapter | None = None
     package_watch: PackageWatchService | None = None
     network_client: NetworkEgressClient | None = None
     telemetry: TelemetryRuntime | None = None
@@ -80,6 +86,8 @@ def build_container(
     dump_provider: DumpProvider | None = None,
     feed_fetcher: FeedFetcher | None = None,
     upstream_http_getter: HttpGetter | None = None,
+    sbom_generator: SbomGenerator | None = None,
+    trivy_runner: TrivyRunner | None = None,
 ) -> AppContainer:
     """Build and wire an AppContainer from config and optional test doubles."""
     resolved_config = config or load_config(
@@ -165,12 +173,18 @@ def build_container(
         config=resolved_config,
         http_getter=upstream_http_getter,
     )
+    cve_scanner = TrivyCveScannerAdapter(
+        config=resolved_config,
+        sbom_generator=sbom_generator,
+        trivy_runner=trivy_runner,
+    )
     package_watch = PackageWatchService(
         config=resolved_config,
         storage=storage,
         upstream_checker=upstream_checker,
         scheduler=scheduler,
         event_bus=event_bus,
+        cve_scanner=cve_scanner,
     )
     return AppContainer(
         config=resolved_config,
@@ -188,6 +202,7 @@ def build_container(
         scheduler=scheduler,
         workspace_service=workspace_service,
         upstream_checker=upstream_checker,
+        cve_scanner=cve_scanner,
         package_watch=package_watch,
         network_client=network_client,
     )

@@ -38,7 +38,10 @@ from app.domain.models import (
     utcnow_iso,
 )
 from app.domain.package_watch import (
+    CveScanRun,
+    CveStatus,
     PackageCheckStatus,
+    PackageCveRecord,
     PackageUpdateRecord,
     PackageWatchRun,
 )
@@ -313,6 +316,34 @@ class SQLiteStorageAdapter(StoragePort):
                     session_id TEXT,
                     checked_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS cve_scan_runs (
+                    id TEXT PRIMARY KEY,
+                    trigger TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    total_packages INTEGER NOT NULL DEFAULT 0,
+                    cve_count INTEGER NOT NULL DEFAULT 0,
+                    critical_count INTEGER NOT NULL DEFAULT 0,
+                    high_count INTEGER NOT NULL DEFAULT 0,
+                    summary TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS package_cves (
+                    package_name TEXT NOT NULL,
+                    cve_id TEXT NOT NULL,
+                    severity TEXT NOT NULL DEFAULT 'UNKNOWN',
+                    installed_version TEXT NOT NULL DEFAULT '',
+                    fixed_version TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '',
+                    url TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL,
+                    session_id TEXT,
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    PRIMARY KEY (package_name, cve_id)
                 );
 
                 CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts USING fts5(
@@ -1893,5 +1924,238 @@ class SQLiteStorageAdapter(StoragePort):
                 (rec.session_id, str(rec.status), rec.updated_at, package_name),
             )
             return rec
+
+        return await self._run_write(_op)
+
+    @staticmethod
+    def _row_to_cve_scan_run(row: aiosqlite.Row) -> CveScanRun:
+        return CveScanRun(
+            id=row["id"],
+            trigger=row["trigger"],
+            status=row["status"],
+            started_at=row["started_at"],
+            finished_at=row["finished_at"],
+            total_packages=int(row["total_packages"]),
+            cve_count=int(row["cve_count"]),
+            critical_count=int(row["critical_count"]),
+            high_count=int(row["high_count"]),
+            summary=row["summary"],
+        )
+
+    @staticmethod
+    def _row_to_package_cve(row: aiosqlite.Row) -> PackageCveRecord:
+        try:
+            status = CveStatus(row["status"])
+        except ValueError:
+            status = CveStatus.OPEN
+        return PackageCveRecord(
+            package_name=row["package_name"],
+            cve_id=row["cve_id"],
+            severity=row["severity"],
+            installed_version=row["installed_version"],
+            fixed_version=row["fixed_version"],
+            title=row["title"],
+            url=row["url"],
+            status=status,
+            session_id=row["session_id"],
+            first_seen_at=row["first_seen_at"],
+            last_seen_at=row["last_seen_at"],
+        )
+
+    async def upsert_cve_scan_run(self, run: CveScanRun) -> None:
+        async def _op(conn: aiosqlite.Connection) -> None:
+            await conn.execute(
+                """
+                INSERT INTO cve_scan_runs (
+                    id, trigger, status, started_at, finished_at,
+                    total_packages, cve_count, critical_count, high_count, summary
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    trigger = excluded.trigger,
+                    status = excluded.status,
+                    started_at = excluded.started_at,
+                    finished_at = excluded.finished_at,
+                    total_packages = excluded.total_packages,
+                    cve_count = excluded.cve_count,
+                    critical_count = excluded.critical_count,
+                    high_count = excluded.high_count,
+                    summary = excluded.summary
+                """,
+                (
+                    run.id,
+                    run.trigger,
+                    run.status,
+                    run.started_at,
+                    run.finished_at,
+                    run.total_packages,
+                    run.cve_count,
+                    run.critical_count,
+                    run.high_count,
+                    run.summary,
+                ),
+            )
+
+        await self._run_write(_op)
+
+    async def list_cve_scan_runs(self, limit: int = 20) -> list[CveScanRun]:
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM cve_scan_runs ORDER BY started_at DESC LIMIT ?",
+                (max(1, limit),),
+            )
+            return [self._row_to_cve_scan_run(r) for r in await cur.fetchall()]
+
+    async def get_latest_cve_scan_run(self) -> CveScanRun | None:
+        runs = await self.list_cve_scan_runs(limit=1)
+        return runs[0] if runs else None
+
+    async def upsert_package_cve(self, record: PackageCveRecord) -> None:
+        async def _op(conn: aiosqlite.Connection) -> None:
+            await conn.execute(
+                """
+                INSERT INTO package_cves (
+                    package_name, cve_id, severity, installed_version, fixed_version,
+                    title, url, status, session_id, first_seen_at, last_seen_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(package_name, cve_id) DO UPDATE SET
+                    severity = excluded.severity,
+                    installed_version = excluded.installed_version,
+                    fixed_version = excluded.fixed_version,
+                    title = excluded.title,
+                    url = excluded.url,
+                    status = excluded.status,
+                    session_id = excluded.session_id,
+                    last_seen_at = excluded.last_seen_at
+                """,
+                (
+                    record.package_name,
+                    record.cve_id,
+                    record.severity,
+                    record.installed_version,
+                    record.fixed_version,
+                    record.title,
+                    record.url,
+                    str(record.status),
+                    record.session_id,
+                    record.first_seen_at,
+                    record.last_seen_at,
+                ),
+            )
+
+        await self._run_write(_op)
+
+    async def get_package_cve(
+        self, package_name: str, cve_id: str
+    ) -> PackageCveRecord | None:
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM package_cves WHERE package_name = ? AND cve_id = ?",
+                (package_name, cve_id),
+            )
+            row = await cur.fetchone()
+            return self._row_to_package_cve(row) if row is not None else None
+
+    async def list_package_cves(
+        self,
+        *,
+        package_name: str | None = None,
+        severity: str | None = None,
+        status: str | None = None,
+    ) -> list[PackageCveRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if package_name:
+            clauses.append("package_name = ?")
+            params.append(package_name.strip())
+        if severity:
+            clauses.append("UPPER(severity) = ?")
+            params.append(severity.strip().upper())
+        if status:
+            clauses.append("status = ?")
+            params.append(status.strip().lower())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT * FROM package_cves {where}
+            ORDER BY
+                CASE UPPER(severity)
+                    WHEN 'CRITICAL' THEN 0
+                    WHEN 'HIGH' THEN 1
+                    WHEN 'MEDIUM' THEN 2
+                    WHEN 'LOW' THEN 3
+                    ELSE 4
+                END,
+                package_name ASC,
+                cve_id ASC
+        """
+        async with self._connect() as conn:
+            cur = await conn.execute(sql, tuple(params))
+            return [self._row_to_package_cve(r) for r in await cur.fetchall()]
+
+    async def set_package_cve_ignored(
+        self, package_name: str, cve_id: str, *, ignored: bool
+    ) -> PackageCveRecord | None:
+        async def _op(conn: aiosqlite.Connection) -> PackageCveRecord | None:
+            cur = await conn.execute(
+                "SELECT * FROM package_cves WHERE package_name = ? AND cve_id = ?",
+                (package_name, cve_id),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                return None
+            rec = self._row_to_package_cve(row)
+            if ignored:
+                rec.status = CveStatus.IGNORED
+            else:
+                rec.status = CveStatus.SESSION_LAUNCHED if rec.session_id else CveStatus.OPEN
+            rec.last_seen_at = utcnow_iso()
+            await conn.execute(
+                "UPDATE package_cves SET status = ?, last_seen_at = ? WHERE package_name = ? AND cve_id = ?",
+                (str(rec.status), rec.last_seen_at, package_name, cve_id),
+            )
+            return rec
+
+        return await self._run_write(_op)
+
+    async def link_package_cve_session(
+        self, package_name: str, cve_id: str, session_id: str
+    ) -> PackageCveRecord | None:
+        async def _op(conn: aiosqlite.Connection) -> PackageCveRecord | None:
+            cur = await conn.execute(
+                "SELECT * FROM package_cves WHERE package_name = ? AND cve_id = ?",
+                (package_name, cve_id),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                return None
+            rec = self._row_to_package_cve(row)
+            rec.session_id = session_id
+            rec.status = CveStatus.SESSION_LAUNCHED
+            rec.last_seen_at = utcnow_iso()
+            await conn.execute(
+                "UPDATE package_cves SET session_id = ?, status = ?, last_seen_at = ? WHERE package_name = ? AND cve_id = ?",
+                (rec.session_id, str(rec.status), rec.last_seen_at, package_name, cve_id),
+            )
+            return rec
+
+        return await self._run_write(_op)
+
+    async def resolve_missing_package_cves(
+        self, active_pairs: set[tuple[str, str]], *, now: str
+    ) -> int:
+        async def _op(conn: aiosqlite.Connection) -> int:
+            cur = await conn.execute(
+                "SELECT package_name, cve_id FROM package_cves WHERE status IN ('open', 'session_launched')"
+            )
+            rows = await cur.fetchall()
+            resolved_count = 0
+            for r in rows:
+                pair = (r["package_name"], r["cve_id"])
+                if pair not in active_pairs:
+                    await conn.execute(
+                        "UPDATE package_cves SET status = ?, session_id = NULL, last_seen_at = ? WHERE package_name = ? AND cve_id = ?",
+                        (str(CveStatus.RESOLVED), now, pair[0], pair[1]),
+                    )
+                    resolved_count += 1
+            return resolved_count
 
         return await self._run_write(_op)

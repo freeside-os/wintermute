@@ -12,10 +12,8 @@
           <th>Group</th>
           <th>Manifest</th>
           <th>Built</th>
-          <th>Build</th>
           <th>Modified</th>
           <th>Upstream</th>
-          <th>Watch</th>
           <th>Checked</th>
           <th class="wm-num"><span class="visually-hidden">Actions</span></th>
         </tr>
@@ -34,13 +32,18 @@
           <td class="wm-mono">{{ p.current_version or "—" }}</td>
           <td class="wm-mono wm-small">
             {% if p.built %}
-            <span title="{{ p.built_filename }}">{{ p.built_version }}{% if p.built_release %}-{{ p.built_release }}{% endif %}</span>
+            <span class="wm-status wm-tone-{{ p.build_status | tone }}" title="{{ p.build_status | replace('_', ' ') }} · {{ p.built_filename }}">
+              <span class="wm-dot"></span>
+              <span>{{ p.built_version }}{% if p.built_release %}-{{ p.built_release }}{% endif %}</span>
+            </span>
             <span class="wm-faint">({{ p.built_size_bytes | bytes_fmt }})</span>
             {% else %}
-            <span class="wm-faint">—</span>
+            <span class="wm-status wm-tone-muted" title="not built">
+              <span class="wm-dot"></span>
+              <span>not built</span>
+            </span>
             {% endif %}
           </td>
-          <td>{{ ui.status(p.build_status) }}</td>
           <td class="wm-mono wm-small wm-muted wm-nowrap">
             {% if p.modified_at %}
             <span title="{{ p.modified_at | ts }}">{{ p.modified_at | ago }}</span>
@@ -50,18 +53,21 @@
           </td>
           <td class="wm-mono">
             {% if p.latest_version %}
+            <span class="wm-status wm-tone-{{ p.status | tone }}" title="{{ p.status | replace('_', ' ') }}">
+              <span class="wm-dot"></span>
               {% if p.source_url %}
-              <a href="{{ p.source_url }}" target="_blank" rel="noopener noreferrer">{{ p.latest_version }}</a>
+              <a href="{{ p.source_url }}" target="_blank" rel="noopener noreferrer" style="color: inherit;">{{ p.latest_version }}</a>
               {% else %}
-              {{ p.latest_version }}
+              <span>{{ p.latest_version }}</span>
               {% endif %}
-              {% if p.provider %}<span class="wm-faint wm-small">({{ p.provider }})</span>{% endif %}
+            </span>
+            {% if p.provider %}<span class="wm-faint wm-small">({{ p.provider }})</span>{% endif %}
             {% else %}
-            <span class="wm-faint">—</span>
+            <span class="wm-status wm-tone-{{ p.status | tone }}" title="{{ p.status | replace('_', ' ') }}">
+              <span class="wm-dot"></span>
+              <span>{{ p.status | replace("_", " ") }}</span>
+            </span>
             {% endif %}
-          </td>
-          <td>
-            {{ ui.status(p.status) }}
             {% if p.session_id %}
             <a class="wm-chip wm-mono" href="/sessions/{{ p.session_id }}" title="View upgrade session" style="margin-left: 0.25rem;">{{ p.session_id }}</a>
             {% endif %}

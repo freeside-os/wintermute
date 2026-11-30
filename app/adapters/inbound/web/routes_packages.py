@@ -67,6 +67,13 @@ def register_packages_routes(
                 "partials/packages_runs.html",
                 {"data": data},
             )
+        if partial == "cves":
+            return render_template(
+                jinja_env,
+                request,
+                "partials/packages_cves.html",
+                {"data": data},
+            )
 
         return render_template(
             jinja_env,
@@ -298,3 +305,118 @@ def register_packages_routes(
             },
             status=201,
         )
+
+    @app.router.get("/api/packages/cves")
+    async def api_packages_cves(request: Request) -> Response:
+        svc = _svc()
+        pkg = _query_param(request, "package") or None
+        sev = _query_param(request, "severity") or None
+        st = _query_param(request, "status") or None
+        cves = await container.storage.list_package_cves(
+            package_name=pkg,
+            severity=sev,
+            status=st,
+        )
+        if is_htmx(request) or _as_bool(_query_param(request, "partial")):
+            data = await svc.get_dashboard_data()
+            return render_template(
+                jinja_env,
+                request,
+                "partials/packages_cves.html",
+                {"data": data},
+            )
+        return json_response(
+            {
+                "cves": [c.to_dict() for c in cves],
+                "is_cve_running": svc.is_cve_running,
+            }
+        )
+
+    @app.router.post("/api/packages/cves/scan")
+    async def api_packages_cves_scan(request: Request) -> Response:
+        svc = _svc()
+        sync = _as_bool(_query_param(request, "sync"))
+        if sync:
+            run = await svc.run_cve_scan(trigger="manual")
+            return json_response({"started": True, "run": run.to_dict()})
+
+        started = svc.start_cve_scan_in_background(trigger="manual")
+        if is_htmx(request):
+            data = await svc.get_dashboard_data()
+            resp = render_template(
+                jinja_env,
+                request,
+                "partials/packages_cves.html",
+                {"data": data},
+            )
+            resp.add_header(b"HX-Trigger", b"wm:packages-refresh")
+            return resp
+        return json_response(
+            {
+                "started": started,
+                "is_cve_running": svc.is_cve_running,
+                "active_cve_run_id": svc.active_cve_run_id,
+            },
+            status=202 if started else 200,
+        )
+
+    @app.router.post("/api/packages/{package_name}/cves/{cve_id}/patch")
+    async def api_package_cve_patch(
+        request: Request, package_name: str, cve_id: str
+    ) -> Response:
+        svc = _svc()
+        try:
+            safe_pkg = _validate_package_name(package_name)
+            safe_cve = _validate_package_name(cve_id, label="cve_id")
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=400)
+
+        body = await _parse_body(request)
+        mode = str(body.get("mode") or "multi").strip().lower() or "multi"
+        task = await svc.trigger_patch_cve_session(safe_pkg, safe_cve, mode=mode)
+        if is_htmx(request):
+            data = await svc.get_dashboard_data()
+            resp = render_template(
+                jinja_env,
+                request,
+                "partials/packages_cves.html",
+                {"data": data},
+            )
+            resp.add_header(b"HX-Trigger", b"wm:sessions-refresh, wm:packages-refresh")
+            return resp
+        return json_response(
+            {
+                "task_id": task.id,
+                "status": str(task.status),
+                "session_url": f"/sessions/{task.id}",
+            },
+            status=201,
+        )
+
+    @app.router.post("/api/packages/{package_name}/cves/{cve_id}/ignore")
+    async def api_package_cve_ignore(
+        request: Request, package_name: str, cve_id: str
+    ) -> Response:
+        svc = _svc()
+        try:
+            safe_pkg = _validate_package_name(package_name)
+            safe_cve = _validate_package_name(cve_id, label="cve_id")
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=400)
+
+        try:
+            updated = await svc.toggle_cve_ignore(safe_pkg, safe_cve)
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=404)
+
+        if is_htmx(request):
+            data = await svc.get_dashboard_data()
+            resp = render_template(
+                jinja_env,
+                request,
+                "partials/packages_cves.html",
+                {"data": data},
+            )
+            resp.add_header(b"HX-Trigger", b"wm:packages-refresh")
+            return resp
+        return json_response({"cve": updated.to_dict()})

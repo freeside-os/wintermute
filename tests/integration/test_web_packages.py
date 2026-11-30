@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -78,10 +79,44 @@ async def test_web_packages_page_check_ignore_and_upgrade(tmp_path: Path) -> Non
             return 200, {"tag_name": "v1.3.1", "html_url": "https://github.com/madler/zlib/releases/tag/v1.3.1"}
         return 404, None
 
+    async def fake_sbom(_ws: Path, _out: Path) -> dict[str, Any]:
+        return {
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.5",
+            "components": [{"name": "curl", "version": "8.23.0"}],
+        }
+
+    async def fake_trivy(_cmd: list[str]) -> tuple[int, str, str]:
+        return (
+            0,
+            json.dumps(
+                {
+                    "Results": [
+                        {
+                            "Target": "sbom",
+                            "Vulnerabilities": [
+                                {
+                                    "VulnerabilityID": "CVE-2026-4242",
+                                    "PkgName": "curl",
+                                    "Severity": "HIGH",
+                                    "InstalledVersion": "8.23.0",
+                                    "FixedVersion": "8.24.0",
+                                    "Title": "Test curl vulnerability",
+                                }
+                            ],
+                        }
+                    ]
+                }
+            ),
+            "",
+        )
+
     container = build_container(
         workspace_root=tmp_path,
         config_path=tmp_path / "wintermute.toml",
         upstream_http_getter=fake_http,
+        sbom_generator=fake_sbom,
+        trivy_runner=fake_trivy,
     )
     app = create_app(
         container=container,
@@ -185,5 +220,30 @@ async def test_web_packages_page_check_ignore_and_upgrade(tmp_path: Path) -> Non
         plat_json = await plat_api.json()
         assert plat_json["package_watch"]["interval_hours"] == 24.0
         assert plat_json["package_watch"]["ignored_packages"] == ["base-files"]
+
+        # 8. Trivy CVE scan, listing, ignore, and patch_cve trigger
+        cve_scan = await client.post("/api/packages/cves/scan?sync=1", headers=headers)
+        assert cve_scan.status == 200
+        cve_scan_json = await cve_scan.json()
+        assert cve_scan_json["run"]["cve_count"] == 1
+
+        cves_r = await client.get("/api/packages/cves")
+        assert cves_r.status == 200
+        cves_json = await cves_r.json()
+        assert len(cves_json["cves"]) == 1
+        assert cves_json["cves"][0]["cve_id"] == "CVE-2026-4242"
+
+        cve_ign = await client.post("/api/packages/curl/cves/CVE-2026-4242/ignore", headers=headers)
+        assert cve_ign.status == 200
+        assert (await cve_ign.json())["cve"]["status"] == "ignored"
+
+        cve_unign = await client.post("/api/packages/curl/cves/CVE-2026-4242/ignore", headers=headers)
+        assert cve_unign.status == 200
+        assert (await cve_unign.json())["cve"]["status"] == "open"
+
+        cve_patch = await client.post("/api/packages/curl/cves/CVE-2026-4242/patch", headers=headers)
+        assert cve_patch.status == 201
+        cve_patch_json = await cve_patch.json()
+        assert cve_patch_json["task_id"].startswith("session_")
     finally:
         await app.stop()

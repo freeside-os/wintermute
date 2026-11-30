@@ -135,26 +135,10 @@
       </div>
       <div class="table-wrapper">
         <table>
-          <thead><tr><th>Setting</th><th>Value</th></tr></thead>
+          <thead><tr><th>Section / Setting</th><th>Value</th></tr></thead>
           <tbody>
             <tr><td class="wm-mono">enabled</td><td>{{ "true" if package_watch.enabled else "false" }}</td></tr>
             <tr><td class="wm-mono">interval_hours</td><td class="wm-mono">{{ package_watch.interval_hours }}h</td></tr>
-            <tr><td class="wm-mono">max_concurrency</td><td class="wm-mono">{{ package_watch.max_concurrency }}</td></tr>
-            <tr><td class="wm-mono">request_timeout_seconds</td><td class="wm-mono">{{ package_watch.request_timeout_seconds }}s</td></tr>
-            <tr><td class="wm-mono">include_prereleases</td><td>{{ "true" if package_watch.include_prereleases else "false" }}</td></tr>
-            <tr><td class="wm-mono">auto_trigger_upgrades</td><td>{{ "true" if package_watch.auto_trigger_upgrades else "false" }}</td></tr>
-            <tr><td class="wm-mono">anitya_base_url</td><td class="wm-mono">{{ package_watch.anitya_base_url }}</td></tr>
-            <tr>
-              <td class="wm-mono">github_token_env</td>
-              <td>
-                <span class="wm-mono">{{ package_watch.github_token_env }}</span>
-                {% if package_watch.github_token_configured %}
-                <span class="wm-chip wm-tone-ok">configured</span>
-                {% else %}
-                <span class="wm-chip">not set</span>
-                {% endif %}
-              </td>
-            </tr>
             <tr>
               <td class="wm-mono">ignored_packages</td>
               <td>
@@ -167,6 +151,27 @@
                 {% endif %}
               </td>
             </tr>
+            <tr><td class="wm-mono">upgrade.enabled</td><td>{{ "true" if package_watch.upgrade.enabled else "false" }}</td></tr>
+            <tr><td class="wm-mono">upgrade.max_concurrency</td><td class="wm-mono">{{ package_watch.upgrade.max_concurrency }}</td></tr>
+            <tr><td class="wm-mono">upgrade.request_timeout_seconds</td><td class="wm-mono">{{ package_watch.upgrade.request_timeout_seconds }}s</td></tr>
+            <tr><td class="wm-mono">upgrade.include_prereleases</td><td>{{ "true" if package_watch.upgrade.include_prereleases else "false" }}</td></tr>
+            <tr><td class="wm-mono">upgrade.auto_trigger</td><td>{{ "true" if package_watch.upgrade.auto_trigger else "false" }}</td></tr>
+            <tr><td class="wm-mono">upgrade.anitya_base_url</td><td class="wm-mono">{{ package_watch.upgrade.anitya_base_url }}</td></tr>
+            <tr>
+              <td class="wm-mono">upgrade.github_token_env</td>
+              <td>
+                <span class="wm-mono">{{ package_watch.upgrade.github_token_env }}</span>
+                {% if package_watch.upgrade.github_token_configured %}
+                <span class="wm-chip wm-tone-ok">configured</span>
+                {% else %}
+                <span class="wm-chip">not set</span>
+                {% endif %}
+              </td>
+            </tr>
+            <tr><td class="wm-mono">cve.enabled</td><td>{{ "true" if package_watch.cve.enabled else "false" }}</td></tr>
+            <tr><td class="wm-mono">cve.min_severity</td><td class="wm-mono">{{ package_watch.cve.min_severity }}</td></tr>
+            <tr><td class="wm-mono">cve.trivy_bin</td><td class="wm-mono">{{ package_watch.cve.trivy_bin }}</td></tr>
+            <tr><td class="wm-mono">cve.auto_trigger_critical</td><td>{{ "true" if package_watch.cve.auto_trigger_critical else "false" }}</td></tr>
           </tbody>
         </table>
       </div>

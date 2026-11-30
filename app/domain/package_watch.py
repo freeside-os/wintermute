@@ -14,7 +14,29 @@ _PRERELEASE_RE = re.compile(
     re.IGNORECASE,
 )
 _SEGMENT_RE = re.compile(r"(\d+|[A-Za-z]+)")
-_PREFIX_RE = re.compile(r"^(?:release-|rel-|version-|ver-|v(?=\d))", re.IGNORECASE)
+_PREFIX_RE = re.compile(r"^(?:release[-_]?|rel[-_]?|version[-_]?|ver[-_]?|[rv]_?(?=\d))", re.IGNORECASE)
+_VALID_VERSION_RE = re.compile(r"^\d+(?:[._+-][0-9A-Za-z]+)*$")
+_NON_VERSION_LABELS = frozenset(
+    {
+        "master",
+        "main",
+        "latest",
+        "head",
+        "trunk",
+        "edge",
+        "nightly",
+        "canary",
+        "rolling",
+        "stable",
+        "current",
+        "default",
+        "tip",
+        "dev",
+        "snapshot",
+        "git",
+        "svn",
+    }
+)
 
 
 class PackageCheckStatus(StrEnum):
@@ -26,6 +48,15 @@ class PackageCheckStatus(StrEnum):
     IGNORED = "ignored"
     ERROR = "error"
     UNKNOWN = "unknown"
+
+
+class CveStatus(StrEnum):
+    """Lifecycle status of a detected package CVE."""
+
+    OPEN = "open"
+    SESSION_LAUNCHED = "session_launched"
+    IGNORED = "ignored"
+    RESOLVED = "resolved"
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +145,68 @@ class PackageWatchRun:
         }
 
 
+@dataclass(slots=True)
+class PackageCveRecord:
+    """Persisted CVE finding for a Freeside package."""
+
+    package_name: str
+    cve_id: str
+    severity: str = "UNKNOWN"
+    installed_version: str = ""
+    fixed_version: str = ""
+    title: str = ""
+    url: str = ""
+    status: CveStatus = CveStatus.OPEN
+    session_id: str | None = None
+    first_seen_at: str = field(default_factory=utcnow_iso)
+    last_seen_at: str = field(default_factory=utcnow_iso)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "package_name": self.package_name,
+            "cve_id": self.cve_id,
+            "severity": self.severity,
+            "installed_version": self.installed_version,
+            "fixed_version": self.fixed_version,
+            "title": self.title,
+            "url": self.url,
+            "status": str(self.status),
+            "session_id": self.session_id,
+            "first_seen_at": self.first_seen_at,
+            "last_seen_at": self.last_seen_at,
+        }
+
+
+@dataclass(slots=True)
+class CveScanRun:
+    """Audit record for a Trivy SBOM CVE scan."""
+
+    id: str
+    trigger: str = "manual"
+    status: str = "running"
+    started_at: str = field(default_factory=utcnow_iso)
+    finished_at: str | None = None
+    total_packages: int = 0
+    cve_count: int = 0
+    critical_count: int = 0
+    high_count: int = 0
+    summary: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "trigger": self.trigger,
+            "status": self.status,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "total_packages": self.total_packages,
+            "cve_count": self.cve_count,
+            "critical_count": self.critical_count,
+            "high_count": self.high_count,
+            "summary": self.summary,
+        }
+
+
 def normalize_version(raw: str, package_name: str = "") -> str:
     """Strip common tag/archive prefixes and normalize numeric separators."""
     cleaned = (raw or "").strip()
@@ -125,14 +218,24 @@ def normalize_version(raw: str, package_name: str = "") -> str:
             prefix = f"{pkg_lower}{sep}"
             if cleaned.lower().startswith(prefix):
                 rest = cleaned[len(prefix) :]
-                if rest and (rest[0].isdigit() or rest[0].lower() == "v"):
+                if rest and (rest[0].isdigit() or rest[0].lower() in {"v", "r"}):
                     cleaned = rest
                     break
     cleaned = _PREFIX_RE.sub("", cleaned).strip()
-    # Normalize underscore-delimited numeric tags like 1_2_3 -> 1.2.3
+    # Normalize underscore-delimited numeric tags like 1_2_3 or 2_11_0 -> 1.2.3 / 2.11.0
     if "_" in cleaned and re.fullmatch(r"\d+(?:_\d+)+", cleaned):
         cleaned = cleaned.replace("_", ".")
     return cleaned
+
+
+def is_valid_version(raw: str, package_name: str = "") -> bool:
+    """Return True only if `raw` normalizes to a real version starting with a digit."""
+    norm = normalize_version(raw, package_name=package_name)
+    if not norm:
+        return False
+    if norm.lower() in _NON_VERSION_LABELS:
+        return False
+    return bool(_VALID_VERSION_RE.match(norm))
 
 
 def is_prerelease(version: str) -> bool:
@@ -163,9 +266,10 @@ def parse_version_key(version: str, package_name: str = "") -> tuple[tuple[int, 
 
     Format: `(numeric_parts, is_final_flag, prerelease_parts)` where `is_final_flag`
     is `1` for stable releases and `0` for pre-releases so `1.0.0 > 1.0.0-rc1`.
+    Non-version strings (e.g. `master`, `latest`, `libbitset_2003_06_08`) return `((), 0, ())`.
     """
     norm = normalize_version(version, package_name=package_name)
-    if not norm:
+    if not is_valid_version(norm):
         return ((), 0, ())
 
     # Split numeric prefix from optional pre-release suffix
@@ -183,9 +287,9 @@ def parse_version_key(version: str, package_name: str = "") -> tuple[tuple[int, 
     for tok in _SEGMENT_RE.findall(core):
         if tok.isdigit():
             nums.append(int(tok))
-        else:
-            # Trailing non-numeric patch letter like 3.0.1a -> encode ordinal
-            nums.append(sum(ord(ch) for ch in tok.lower()))
+        elif len(tok) == 1 and nums:
+            # Trailing single patch letter like 3.0.1a
+            nums.append(ord(tok.lower()) - ord("a") + 1)
 
     pre_parts: list[tuple[int, int | str]] = []
     if suffix:
@@ -210,7 +314,7 @@ def is_newer_version(
     """Return True if `candidate` is strictly newer than `current`."""
     curr_norm = normalize_version(current, package_name=package_name)
     cand_norm = normalize_version(candidate, package_name=package_name)
-    if not curr_norm or not cand_norm:
+    if not is_valid_version(curr_norm) or not is_valid_version(cand_norm):
         return False
     if not include_prereleases and is_prerelease(cand_norm) and not is_prerelease(curr_norm):
         return False

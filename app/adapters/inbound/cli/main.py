@@ -1950,5 +1950,77 @@ def packages_upgrade_cmd(
     asyncio.run(_run())
 
 
+@packages_group.command("cve-check")
+@click.option("--json", "as_json", is_flag=True, help="Emit JSON output.")
+@click.pass_context
+def packages_cve_check_cmd(ctx: click.Context, as_json: bool) -> None:
+    """Generate CycloneDX SBOM via `fstools pkg sbom` and scan with `trivy`."""
+
+    async def _run() -> None:
+        container = await _ensure_container(ctx)
+        assert container.package_watch is not None
+        run = await container.package_watch.run_cve_scan(trigger="cli")
+        cves = await container.storage.list_package_cves()
+        if as_json:
+            click.echo(
+                json.dumps(
+                    {"run": run.to_dict(), "cves": [c.to_dict() for c in cves]},
+                    indent=2,
+                )
+            )
+            return
+
+        from rich.table import Table
+
+        console = _console()
+        console.print(f"[bold]{run.summary}[/bold]")
+        active = [c for c in cves if c.status != "resolved"]
+        if active:
+            table = Table(title="Package CVEs")
+            table.add_column("CVE")
+            table.add_column("Package")
+            table.add_column("Severity")
+            table.add_column("Installed")
+            table.add_column("Fixed")
+            table.add_column("Status")
+            for c in active:
+                table.add_row(
+                    c.cve_id,
+                    c.package_name,
+                    c.severity,
+                    c.installed_version or "-",
+                    c.fixed_version or "-",
+                    str(c.status),
+                )
+            console.print(table)
+
+    asyncio.run(_run())
+
+
+@packages_group.command("patch-cve")
+@click.argument("package_name")
+@click.argument("cve_id")
+@click.pass_context
+def packages_patch_cve_cmd(
+    ctx: click.Context,
+    package_name: str,
+    cve_id: str,
+) -> None:
+    """Trigger a `patch_cve` session for a package CVE."""
+
+    async def _run() -> None:
+        container = await _ensure_container(ctx)
+        assert container.package_watch is not None
+        task = await container.package_watch.trigger_patch_cve_session(
+            package_name, cve_id
+        )
+        _console().print(
+            f"[green]Queued patch session {task.id} for {cve_id} in {package_name} "
+            f"(title: {task.title}).[/green]"
+        )
+
+    asyncio.run(_run())
+
+
 
 

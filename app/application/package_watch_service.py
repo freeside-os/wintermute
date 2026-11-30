@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from app.adapters.outbound.sqlite_storage import SQLiteStorageAdapter
+from app.adapters.outbound.trivy_cve_scanner import TrivyCveScannerAdapter
 from app.adapters.outbound.upstream_checker import UpstreamCheckerAdapter
 from app.application.event_bus import EventBus
 from app.application.scheduler import SessionScheduler
@@ -25,11 +26,16 @@ from app.application.workspace_service import (
 from app.bootstrap.config import WintermuteConfig
 from app.domain.models import Task, TaskStatus, new_id, utcnow_iso
 from app.domain.package_watch import (
+    CveScanRun,
+    CveStatus,
     PackageCheckStatus,
+    PackageCveRecord,
     PackageManifestInfo,
     PackageUpdateRecord,
     PackageWatchRun,
     is_newer_version,
+    is_valid_version,
+    normalize_version,
 )
 
 logger = logging.getLogger(__name__)
@@ -115,10 +121,14 @@ class PackageWatchService:
     upstream_checker: UpstreamCheckerAdapter
     scheduler: SessionScheduler
     event_bus: EventBus
+    cve_scanner: TrivyCveScannerAdapter | None = None
     _run_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
+    _cve_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     _active_run_id: str | None = field(default=None, init=False, repr=False)
+    _active_cve_run_id: str | None = field(default=None, init=False, repr=False)
     _periodic_task: asyncio.Task[Any] | None = field(default=None, init=False, repr=False)
     _bg_check_task: asyncio.Task[Any] | None = field(default=None, init=False, repr=False)
+    _bg_cve_task: asyncio.Task[Any] | None = field(default=None, init=False, repr=False)
 
     @property
     def is_running(self) -> bool:
@@ -127,8 +137,18 @@ class PackageWatchService:
         )
 
     @property
+    def is_cve_running(self) -> bool:
+        return self._cve_lock.locked() or (
+            self._bg_cve_task is not None and not self._bg_cve_task.done()
+        )
+
+    @property
     def active_run_id(self) -> str | None:
         return self._active_run_id
+
+    @property
+    def active_cve_run_id(self) -> str | None:
+        return self._active_cve_run_id
 
     def scan_manifests(self) -> list[PackageManifestInfo]:
         return _scan_manifests_sync(self.config.workspace.workspace_root)
@@ -363,11 +383,16 @@ class PackageWatchService:
             if manifest is not None
             else (stored.current_version if stored is not None else "unknown")
         )
-        resolved_target = (
+        raw_target = (
             (target_version or "").strip()
             or (stored.latest_version if stored is not None else "")
-            or "latest"
+            or ""
         )
+        resolved_target = normalize_version(raw_target, package_name=package_name)
+        if not is_valid_version(resolved_target):
+            raise ValueError(
+                f"Cannot trigger upgrade for {package_name}: no valid target version (got {raw_target!r})."
+            )
         source_url = (
             stored.source_url
             if stored is not None and stored.source_url
@@ -538,6 +563,13 @@ class PackageWatchService:
         stored_map = {r.package_name: r for r in stored_list}
         recent_runs = await self.storage.list_package_watch_runs(limit=10)
         latest_run = recent_runs[0] if recent_runs else None
+        all_cves = await self.storage.list_package_cves()
+        open_cves = [c for c in all_cves if c.status in {CveStatus.OPEN, CveStatus.SESSION_LAUNCHED}]
+        cves_by_pkg: dict[str, int] = {}
+        for c in open_cves:
+            cves_by_pkg[c.package_name] = cves_by_pkg.get(c.package_name, 0) + 1
+        recent_cve_runs = await self.storage.list_cve_scan_runs(limit=5)
+        latest_cve_run = recent_cve_runs[0] if recent_cve_runs else None
 
         groups_set: set[str] = set()
         merged: list[dict[str, Any]] = []
@@ -600,6 +632,7 @@ class PackageWatchService:
                     "session_id": rec.session_id,
                     "checked_at": rec.checked_at,
                     "updated_at": rec.updated_at,
+                    "cve_count": cves_by_pkg.get(m.name, 0),
                     **build_fields,
                 }
             else:
@@ -622,6 +655,7 @@ class PackageWatchService:
                     "session_id": None,
                     "checked_at": "",
                     "updated_at": "",
+                    "cve_count": cves_by_pkg.get(m.name, 0),
                     **build_fields,
                 }
 
@@ -670,12 +704,196 @@ class PackageWatchService:
             "recent_runs": [r.to_dict() for r in recent_runs],
             "is_running": self.is_running,
             "active_run_id": self.active_run_id,
+            "cves": [c.to_dict() for c in all_cves if c.status != CveStatus.RESOLVED],
+            "cve_summary": {
+                "open": sum(1 for c in open_cves if c.status == CveStatus.OPEN),
+                "session_launched": sum(1 for c in open_cves if c.status == CveStatus.SESSION_LAUNCHED),
+                "critical": sum(1 for c in open_cves if c.severity.upper() == "CRITICAL"),
+                "high": sum(1 for c in open_cves if c.severity.upper() == "HIGH"),
+                "total_active": len(open_cves),
+            },
+            "latest_cve_run": latest_cve_run.to_dict() if latest_cve_run else None,
+            "is_cve_running": self.is_cve_running,
             "config": {
                 "enabled": self.config.package_watch.enabled,
                 "interval_hours": self.config.package_watch.interval_hours,
                 "auto_trigger_upgrades": self.config.package_watch.auto_trigger_upgrades,
+                "cve_enabled": self.config.package_watch.cve_enabled,
+                "cve_interval_hours": self.config.package_watch.cve_interval_hours,
+                "cve_min_severity": self.config.package_watch.cve_min_severity,
             },
         }
+
+    async def run_cve_scan(self, *, trigger: str = "manual") -> CveScanRun:
+        """Run `fstools pkg sbom` + `trivy sbom` and persist CVE findings."""
+        if self.cve_scanner is None:
+            raise RuntimeError("TrivyCveScannerAdapter is not configured.")
+        async with self._cve_lock:
+            now = utcnow_iso()
+            run = CveScanRun(
+                id=new_id("cvescan"),
+                trigger=trigger,
+                status="running",
+                started_at=now,
+            )
+            self._active_cve_run_id = run.id
+            await self.storage.upsert_cve_scan_run(run)
+            self.event_bus.publish("system", "PACKAGE_CVE_SCAN_STARTED", run.to_dict())
+
+            try:
+                total_components, findings = await self.cve_scanner.scan()
+                active_pairs: set[tuple[str, str]] = set()
+                to_auto_patch: list[PackageCveRecord] = []
+
+                for f in findings:
+                    active_pairs.add((f.package_name, f.cve_id))
+                    existing = await self.storage.get_package_cve(f.package_name, f.cve_id)
+                    if existing is not None:
+                        f.first_seen_at = existing.first_seen_at
+                        if existing.status == CveStatus.IGNORED:
+                            f.status = CveStatus.IGNORED
+                            f.session_id = None
+                        elif await self._is_session_active(existing.session_id):
+                            f.status = CveStatus.SESSION_LAUNCHED
+                            f.session_id = existing.session_id
+                        else:
+                            f.status = CveStatus.OPEN
+                            f.session_id = None
+                    f.last_seen_at = utcnow_iso()
+                    await self.storage.upsert_package_cve(f)
+                    if (
+                        f.status == CveStatus.OPEN
+                        and f.severity.upper() == "CRITICAL"
+                        and f.fixed_version
+                        and self.config.package_watch.auto_trigger_critical_cves
+                    ):
+                        to_auto_patch.append(f)
+
+                resolved_count = await self.storage.resolve_missing_package_cves(
+                    active_pairs, now=utcnow_iso()
+                )
+
+                for f in to_auto_patch:
+                    try:
+                        await self.trigger_patch_cve_session(f.package_name, f.cve_id)
+                    except Exception as exc:
+                        logger.warning(
+                            "Auto-patch failed for %s (%s): %s", f.package_name, f.cve_id, exc
+                        )
+
+                run.status = "completed"
+                run.finished_at = utcnow_iso()
+                run.total_packages = total_components
+                run.cve_count = len(findings)
+                run.critical_count = sum(1 for f in findings if f.severity.upper() == "CRITICAL")
+                run.high_count = sum(1 for f in findings if f.severity.upper() == "HIGH")
+                run.summary = (
+                    f"Scanned {total_components} component(s): {run.cve_count} CVE(s) "
+                    f"({run.critical_count} critical, {run.high_count} high), {resolved_count} resolved."
+                )
+                await self.storage.upsert_cve_scan_run(run)
+                self.event_bus.publish("system", "PACKAGE_CVE_SCAN_COMPLETED", run.to_dict())
+                return run
+            except Exception as exc:
+                run.status = "failed"
+                run.finished_at = utcnow_iso()
+                run.summary = f"CVE scan failed: {exc}"
+                await self.storage.upsert_cve_scan_run(run)
+                raise
+            finally:
+                self._active_cve_run_id = None
+
+    def start_cve_scan_in_background(self, *, trigger: str = "manual") -> bool:
+        """Schedule a non-blocking Trivy CVE scan if one is not already running."""
+        if self.is_cve_running or self.cve_scanner is None:
+            return False
+
+        async def _runner() -> None:
+            try:
+                await self.run_cve_scan(trigger=trigger)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Background CVE scan failed: %s", exc)
+
+        self._bg_cve_task = asyncio.create_task(
+            _runner(),
+            name="wintermute-package-cve-scan",
+        )
+        return True
+
+    async def trigger_patch_cve_session(
+        self,
+        package_name: str,
+        cve_id: str,
+        *,
+        mode: str = "multi",
+    ) -> Task:
+        """Create and enqueue a `patch_cve` session for a package CVE."""
+        cve = await self.storage.get_package_cve(package_name, cve_id)
+        notes = "none"
+        if cve is not None:
+            parts = []
+            if cve.fixed_version:
+                parts.append(f"Fixed in {cve.fixed_version}")
+            if cve.url:
+                parts.append(cve.url)
+            if cve.title:
+                parts.append(cve.title)
+            if parts:
+                notes = " | ".join(parts)
+
+        tpl = self.config.session_templates.get("patch_cve")
+        values = {
+            "cve_id": cve_id,
+            "package_name": package_name,
+            "notes": notes,
+        }
+        if tpl is not None:
+            prompt = tpl.render_prompt(values)
+            title = tpl.render_optional(tpl.title, values) or f"Patch {cve_id} in {package_name}"
+            domain = tpl.domain or "packages"
+            resolved_mode = mode or tpl.mode
+            use_worktree = tpl.use_worktree
+            skills = tpl.skills
+        else:
+            prompt = f"Investigate and patch {cve_id} in package {package_name} (notes: {notes})"
+            title = f"Patch {cve_id} in {package_name}"
+            domain = "packages"
+            resolved_mode = mode
+            use_worktree = True
+            skills = ()
+
+        task = await self.scheduler.create_and_enqueue_session(
+            prompt,
+            title=title,
+            domain=domain,
+            target=package_name,
+            mode=resolved_mode,
+            use_worktree=use_worktree,
+            skills=skills,
+        )
+        if cve is not None:
+            await self.storage.link_package_cve_session(package_name, cve_id, task.id)
+        self.event_bus.publish(
+            "system",
+            "PACKAGE_CVE_PATCH_TRIGGERED",
+            {"package_name": package_name, "cve_id": cve_id, "session_id": task.id},
+        )
+        return task
+
+    async def toggle_cve_ignore(self, package_name: str, cve_id: str) -> PackageCveRecord:
+        """Toggle ignore state for a persisted CVE finding."""
+        cve = await self.storage.get_package_cve(package_name, cve_id)
+        if cve is None:
+            raise ValueError(f"Unknown CVE finding: {cve_id} on {package_name}")
+        updated = await self.storage.set_package_cve_ignored(
+            package_name,
+            cve_id,
+            ignored=cve.status != CveStatus.IGNORED,
+        )
+        assert updated is not None
+        return updated
 
     def _seconds_until_next_run(self, latest_run: PackageWatchRun | None) -> float:
         interval_secs = max(60.0, self.config.package_watch.interval_hours * 3600.0)
@@ -702,13 +920,36 @@ class PackageWatchService:
             await asyncio.sleep(5.0)
             while True:
                 try:
-                    latest = await self.storage.get_latest_package_watch_run()
-                    wait_secs = self._seconds_until_next_run(latest)
-                    if wait_secs > 0:
-                        await asyncio.sleep(min(wait_secs, 3600.0))
-                        continue
-                    await self.run_check(trigger="periodic")
-                    await asyncio.sleep(60.0)
+                    wait_upstream = 3600.0
+                    if self.config.package_watch.upgrade.enabled:
+                        latest = await self.storage.get_latest_package_watch_run()
+                        wait_upstream = self._seconds_until_next_run(latest)
+                        if wait_upstream <= 0:
+                            await self.run_check(trigger="periodic")
+
+                    wait_cve = 3600.0
+                    if self.config.package_watch.cve_enabled and self.cve_scanner is not None:
+                        latest_cve = await self.storage.get_latest_cve_scan_run()
+                        cve_interval = max(60.0, self.config.package_watch.cve_interval_hours * 3600.0)
+                        if latest_cve is None or not latest_cve.started_at:
+                            wait_cve = 0.0
+                        else:
+                            try:
+                                dt = datetime.fromisoformat(latest_cve.started_at.replace("Z", "+00:00"))
+                                if dt.tzinfo is None:
+                                    dt = dt.replace(tzinfo=UTC)
+                                wait_cve = max(0.0, cve_interval - (datetime.now(UTC) - dt).total_seconds())
+                            except ValueError:
+                                wait_cve = 0.0
+                        if wait_cve <= 0:
+                            await self.run_cve_scan(trigger="periodic")
+
+                    sleep_for = min(
+                        max(60.0, wait_upstream if wait_upstream > 0 else 60.0),
+                        max(60.0, wait_cve if wait_cve > 0 else 60.0),
+                        3600.0,
+                    )
+                    await asyncio.sleep(sleep_for)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -722,7 +963,7 @@ class PackageWatchService:
 
     async def stop_periodic_loop(self) -> None:
         """Cancel the periodic watch loop and any in-flight background check."""
-        for task_attr in ("_periodic_task", "_bg_check_task"):
+        for task_attr in ("_periodic_task", "_bg_check_task", "_bg_cve_task"):
             task = getattr(self, task_attr)
             if task is not None and not task.done():
                 task.cancel()

@@ -1,0 +1,81 @@
+{% import "partials/_ui.html" as ui %}
+<div id="packages-cves"
+     {% if data.is_cve_running %}hx-get="/api/packages/cves?partial=1" hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
+  {% if data.is_cve_running %}
+  <p class="wm-sub wm-tone-run" style="margin-bottom: 0.5rem;">Trivy SBOM CVE scan in progress…</p>
+  {% endif %}
+  {% set cves = data.cves %}
+  {% if not cves %}
+  <div class="wm-empty">
+    {{ ui.icon("check", 18) }}
+    <span>
+      {% if data.latest_cve_run %}
+      No active CVEs found (last scan: {{ data.latest_cve_run.summary }}).
+      {% else %}
+      No CVE scan run yet. Click <strong>Scan CVEs now</strong> to run <code>fstools pkg sbom</code> + <code>trivy</code>.
+      {% endif %}
+    </span>
+  </div>
+  {% else %}
+  <div class="table-wrapper" tabindex="0" role="region" aria-label="Detected package CVEs">
+    <table>
+      <thead>
+        <tr>
+          <th>CVE</th>
+          <th>Package</th>
+          <th>Severity</th>
+          <th>Installed</th>
+          <th>Fixed in</th>
+          <th>Status</th>
+          <th>Summary</th>
+          <th class="wm-num"><span class="visually-hidden">Actions</span></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for c in cves %}
+        <tr>
+          <td class="wm-mono wm-nowrap">
+            {% if c.url %}
+            <a href="{{ c.url }}" target="_blank" rel="noopener noreferrer">{{ c.cve_id }}</a>
+            {% else %}
+            {{ c.cve_id }}
+            {% endif %}
+          </td>
+          <td class="wm-mono" style="font-weight: 600;">{{ c.package_name }}</td>
+          <td>{{ ui.status(c.severity) }}</td>
+          <td class="wm-mono">{{ c.installed_version or "—" }}</td>
+          <td class="wm-mono">{{ c.fixed_version or "—" }}</td>
+          <td>
+            {{ ui.status(c.status) }}
+            {% if c.session_id %}
+            <a class="wm-chip wm-mono" href="/sessions/{{ c.session_id }}" style="margin-left: 0.25rem;">{{ c.session_id }}</a>
+            {% endif %}
+          </td>
+          <td class="wm-small wm-muted">{{ c.title | compact(80) if c.title else "—" }}</td>
+          <td class="wm-num wm-nowrap">
+            {% if c.status == "open" %}
+            <button type="button"
+                    class="wm-btn-primary wm-btn-sm"
+                    hx-post="/api/packages/{{ c.package_name }}/cves/{{ c.cve_id }}/patch"
+                    hx-target="#packages-cves"
+                    hx-swap="outerHTML">
+              {{ ui.icon("play", 12) }} Patch CVE
+            </button>
+            {% elif c.status == "session_launched" and c.session_id %}
+            <a class="wm-btn-ghost wm-btn-sm" href="/sessions/{{ c.session_id }}">View session</a>
+            {% endif %}
+            <button type="button"
+                    class="wm-btn-ghost wm-btn-sm"
+                    hx-post="/api/packages/{{ c.package_name }}/cves/{{ c.cve_id }}/ignore"
+                    hx-target="#packages-cves"
+                    hx-swap="outerHTML">
+              {% if c.status == "ignored" %}Unignore{% else %}Ignore{% endif %}
+            </button>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>

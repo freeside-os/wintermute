@@ -350,18 +350,37 @@ def _load_platform_context(
     package_watch = {
         "enabled": pw.enabled,
         "interval_hours": pw.interval_hours,
-        "max_concurrency": pw.max_concurrency,
-        "request_timeout_seconds": pw.request_timeout_seconds,
-        "include_prereleases": pw.include_prereleases,
-        "anitya_base_url": pw.anitya_base_url,
-        "github_token_env": pw.github_token_env,
-        "github_token_configured": bool(
-            pw.github_token_env and os.environ.get(pw.github_token_env, "").strip()
-        ),
-        "auto_trigger_upgrades": pw.auto_trigger_upgrades,
         "ignored_packages": list(pw.ignored_packages),
         "is_running": bool(
             container.package_watch is not None and container.package_watch.is_running
+        ),
+        "is_cve_running": bool(
+            container.package_watch is not None and container.package_watch.is_cve_running
+        ),
+        "upgrade": {
+            "enabled": pw.upgrade.enabled,
+            "max_concurrency": pw.upgrade.max_concurrency,
+            "request_timeout_seconds": pw.upgrade.request_timeout_seconds,
+            "include_prereleases": pw.upgrade.include_prereleases,
+            "anitya_base_url": pw.upgrade.anitya_base_url,
+            "github_token_env": pw.upgrade.github_token_env,
+            "github_token_configured": bool(
+                pw.upgrade.github_token_env
+                and os.environ.get(pw.upgrade.github_token_env, "").strip()
+            ),
+            "auto_trigger": pw.upgrade.auto_trigger,
+        },
+        "cve": {
+            "enabled": pw.cve.enabled,
+            "min_severity": pw.cve.min_severity,
+            "trivy_bin": pw.cve.trivy_bin,
+            "auto_trigger_critical": pw.cve.auto_trigger_critical,
+        },
+        "anitya_base_url": pw.upgrade.anitya_base_url,
+        "github_token_env": pw.upgrade.github_token_env,
+        "github_token_configured": bool(
+            pw.upgrade.github_token_env
+            and os.environ.get(pw.upgrade.github_token_env, "").strip()
         ),
     }
 

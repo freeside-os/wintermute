@@ -421,21 +421,80 @@ class NetworkConfig:
 
 
 @dataclass(frozen=True, slots=True)
-class PackageWatchConfig:
+class PackageUpgradeWatchConfig:
     enabled: bool = True
-    interval_hours: float = 24.0
     max_concurrency: int = 6
     request_timeout_seconds: float = 12.0
     include_prereleases: bool = False
     anitya_base_url: str = "https://release-monitoring.org"
     github_token_env: str = "GITHUB_TOKEN"
-    auto_trigger_upgrades: bool = False
+    auto_trigger: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class PackageCveWatchConfig:
+    enabled: bool = True
+    min_severity: str = "high"
+    trivy_bin: str = "trivy"
+    auto_trigger_critical: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class PackageWatchConfig:
+    enabled: bool = True
+    interval_hours: float = 24.0
     ignored_packages: tuple[str, ...] = (
         "base-files",
         "base-initramfs",
         "fstools",
         "fspack.py",
     )
+    upgrade: PackageUpgradeWatchConfig = field(default_factory=PackageUpgradeWatchConfig)
+    cve: PackageCveWatchConfig = field(default_factory=PackageCveWatchConfig)
+
+    @property
+    def max_concurrency(self) -> int:
+        return self.upgrade.max_concurrency
+
+    @property
+    def request_timeout_seconds(self) -> float:
+        return self.upgrade.request_timeout_seconds
+
+    @property
+    def include_prereleases(self) -> bool:
+        return self.upgrade.include_prereleases
+
+    @property
+    def anitya_base_url(self) -> str:
+        return self.upgrade.anitya_base_url
+
+    @property
+    def github_token_env(self) -> str:
+        return self.upgrade.github_token_env
+
+    @property
+    def auto_trigger_upgrades(self) -> bool:
+        return self.upgrade.auto_trigger
+
+    @property
+    def cve_enabled(self) -> bool:
+        return self.cve.enabled
+
+    @property
+    def cve_interval_hours(self) -> float:
+        return self.interval_hours
+
+    @property
+    def cve_min_severity(self) -> str:
+        return self.cve.min_severity
+
+    @property
+    def trivy_bin(self) -> str:
+        return self.cve.trivy_bin
+
+    @property
+    def auto_trigger_critical_cves(self) -> bool:
+        return self.cve.auto_trigger_critical
 
 
 @dataclass(slots=True)
@@ -950,6 +1009,9 @@ def load_config(
     )
 
     pw_raw = data.get("package_watch", {})
+    pw_upgrade_raw = pw_raw.get("upgrade", {}) if isinstance(pw_raw, dict) else {}
+    pw_cve_raw = pw_raw.get("cve", {}) if isinstance(pw_raw, dict) else {}
+
     pw_enabled_env = os.environ.get("WINTERMUTE_PACKAGE_WATCH_ENABLED")
     if pw_enabled_env is not None:
         pw_enabled = pw_enabled_env.strip().lower() in {"1", "true", "yes"}
@@ -959,27 +1021,63 @@ def load_config(
     pw_interval_hours = (
         float(pw_interval_env)
         if pw_interval_env is not None
-        else float(pw_raw.get("interval_hours", 24.0))
+        else float(pw_raw.get("interval_hours", pw_upgrade_raw.get("interval_hours", 24.0)))
     )
     pw_ignored_raw = pw_raw.get(
         "ignored_packages",
         ("base-files", "base-initramfs", "fstools", "fspack.py"),
     )
+    upgrade_cfg = PackageUpgradeWatchConfig(
+        enabled=bool(pw_upgrade_raw.get("enabled", True)),
+        max_concurrency=max(
+            1, int(pw_upgrade_raw.get("max_concurrency", pw_raw.get("max_concurrency", 6)))
+        ),
+        request_timeout_seconds=max(
+            1.0,
+            float(
+                pw_upgrade_raw.get(
+                    "request_timeout_seconds", pw_raw.get("request_timeout_seconds", 12.0)
+                )
+            ),
+        ),
+        include_prereleases=bool(
+            pw_upgrade_raw.get("include_prereleases", pw_raw.get("include_prereleases", False))
+        ),
+        anitya_base_url=str(
+            pw_upgrade_raw.get(
+                "anitya_base_url", pw_raw.get("anitya_base_url", "https://release-monitoring.org")
+            )
+        ).rstrip("/"),
+        github_token_env=str(
+            pw_upgrade_raw.get("github_token_env", pw_raw.get("github_token_env", "GITHUB_TOKEN"))
+        ).strip()
+        or "GITHUB_TOKEN",
+        auto_trigger=bool(
+            pw_upgrade_raw.get("auto_trigger", pw_raw.get("auto_trigger_upgrades", False))
+        ),
+    )
+    cve_cfg = PackageCveWatchConfig(
+        enabled=bool(pw_cve_raw.get("enabled", pw_raw.get("cve_enabled", True))),
+        min_severity=str(
+            pw_cve_raw.get("min_severity", pw_raw.get("cve_min_severity", "high"))
+        )
+        .strip()
+        .lower()
+        or "high",
+        trivy_bin=str(pw_cve_raw.get("trivy_bin", pw_raw.get("trivy_bin", "trivy"))).strip()
+        or "trivy",
+        auto_trigger_critical=bool(
+            pw_cve_raw.get(
+                "auto_trigger_critical", pw_raw.get("auto_trigger_critical_cves", False)
+            )
+        ),
+    )
     package_watch = PackageWatchConfig(
         enabled=pw_enabled,
         interval_hours=max(0.1, pw_interval_hours),
-        max_concurrency=max(1, int(pw_raw.get("max_concurrency", 6))),
-        request_timeout_seconds=max(1.0, float(pw_raw.get("request_timeout_seconds", 12.0))),
-        include_prereleases=bool(pw_raw.get("include_prereleases", False)),
-        anitya_base_url=str(
-            pw_raw.get("anitya_base_url", "https://release-monitoring.org")
-        ).rstrip("/"),
-        github_token_env=str(pw_raw.get("github_token_env", "GITHUB_TOKEN")).strip()
-        or "GITHUB_TOKEN",
-        auto_trigger_upgrades=bool(pw_raw.get("auto_trigger_upgrades", False)),
-        ignored_packages=tuple(
-            str(x).strip() for x in pw_ignored_raw if str(x).strip()
-        ),
+        ignored_packages=tuple(str(x).strip() for x in pw_ignored_raw if str(x).strip()),
+        upgrade=upgrade_cfg,
+        cve=cve_cfg,
     )
 
     skills = _load_skills(workspace.skills_dirs)

@@ -27,8 +27,8 @@ max_concurrent_subagents_per_task = 3
 "live::run" = 1
 
 [cost]
-max_task_usd = 50.00
-max_daily_usd = 100.00
+max_task_usd = 20.00
+max_daily_usd = 50.00
 pause_on_budget_exceeded = true
 pricing_feeds = [
     "https://models.dev/api.json",
@@ -70,13 +70,22 @@ denied_domains = []
 [package_watch]
 enabled = true
 interval_hours = 24
+ignored_packages = ["base-files", "base-initramfs", "fstools", "fspack.py"]
+
+[package_watch.upgrade]
+enabled = true
 max_concurrency = 6
 request_timeout_seconds = 12.0
 include_prereleases = false
 anitya_base_url = "https://release-monitoring.org"
 github_token_env = "GITHUB_TOKEN"
-auto_trigger_upgrades = false
-ignored_packages = ["base-files", "base-initramfs", "fstools", "fspack.py"]
+auto_trigger = false
+
+[package_watch.cve]
+enabled = true
+min_severity = "high"
+trivy_bin = "trivy"
+auto_trigger_critical = false
 
 [retry]
 api_max_retries = 6

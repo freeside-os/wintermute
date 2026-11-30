@@ -17,6 +17,13 @@
         {{ ui.icon("refresh", 13) }} Refresh local
       </button>
       <button type="button"
+              class="wm-btn-ghost wm-btn-sm"
+              hx-post="/api/packages/cves/scan"
+              hx-target="#packages-cves"
+              hx-swap="outerHTML">
+        {{ ui.icon("alert", 13) }} Scan CVEs now
+      </button>
+      <button type="button"
               class="wm-btn-primary wm-btn-sm"
               hx-post="/api/packages/check"
               hx-target="#packages-runs"
@@ -37,6 +44,7 @@
     <span>Up to date <strong class="wm-tone-ok">{{ s.up_to_date }}</strong></span>
     <span>Ignored <strong>{{ s.ignored }}</strong></span>
     <span>Errors <strong class="{% if s.error %}wm-tone-err{% endif %}">{{ s.error }}</strong></span>
+    <span>Active CVEs <strong class="{% if data.cve_summary.total_active %}wm-tone-err{% else %}wm-tone-ok{% endif %}">{{ data.cve_summary.total_active }}</strong></span>
     <span>Watch interval <strong>{{ data.config.interval_hours | int if data.config.interval_hours == (data.config.interval_hours | int) else data.config.interval_hours }}h</strong></span>
   </div>
 
@@ -89,6 +97,20 @@
   {% include "partials/packages_table.html" %}
 
   <div id="workspace-job-detail" style="margin-top: 1.25rem;"></div>
+
+  <section style="margin-top: 2rem;">
+    <div class="wm-section-head" style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.75rem;">
+      <h2 style="margin: 0; font-size: 1rem;">CVEs (Trivy SBOM)</h2>
+      <button type="button"
+              class="wm-btn-ghost wm-btn-sm"
+              hx-get="/api/packages/cves?partial=1"
+              hx-target="#packages-cves"
+              hx-swap="outerHTML">
+        {{ ui.icon("refresh", 12) }} Refresh CVEs
+      </button>
+    </div>
+    {% include "partials/packages_cves.html" %}
+  </section>
 
   <section style="margin-top: 2rem;">
     <div class="wm-section-head" style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.75rem;">

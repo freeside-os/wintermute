@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
@@ -11,10 +12,12 @@ import pytest
 from app.bootstrap.config import load_config
 from app.bootstrap.container import build_container
 from app.domain.package_watch import (
+    CveStatus,
     PackageCheckStatus,
     PackageManifestInfo,
     is_newer_version,
     is_prerelease,
+    is_valid_version,
     normalize_version,
 )
 
@@ -22,11 +25,23 @@ from app.domain.package_watch import (
 def test_version_normalization_and_comparison() -> None:
     assert normalize_version("v8.24.0") == "8.24.0"
     assert normalize_version("curl-8_24_0", package_name="curl") == "8.24.0"
+    assert normalize_version("R_2_11_0", package_name="libexpat") == "2.11.0"
     assert normalize_version("release-2.57.0") == "2.57.0"
     assert is_prerelease("1.0.0-rc1") is True
     assert is_prerelease("1.0.0") is False
 
+    assert is_valid_version("8.24.0") is True
+    assert is_valid_version("R_2_11_0") is True
+    assert is_valid_version("master") is False
+    assert is_valid_version("latest") is False
+    assert is_valid_version("libbitset_2003_06_08") is False
+    assert is_valid_version("") is False
+
     assert is_newer_version("8.9.0", "8.23.0") is True
+    assert is_newer_version("2.11.0", "R_2_11_0") is False
+    assert is_newer_version("2.8.9", "master") is False
+    assert is_newer_version("2.8.9", "latest") is False
+    assert is_newer_version("3.8.2", "libbitset_2003_06_08") is False
     assert is_newer_version("8.23.0", "8.23.0") is False
     assert is_newer_version("8.23.0", "8.9.0") is False
     assert is_newer_version("1.0.0", "1.0.0-rc1") is False
@@ -54,20 +69,33 @@ stages = [
 [package_watch]
 enabled = false
 interval_hours = 12
+ignored_packages = ["base-files", "custom-pkg"]
+
+[package_watch.upgrade]
+enabled = false
 max_concurrency = 4
 include_prereleases = true
-auto_trigger_upgrades = true
-ignored_packages = ["base-files", "custom-pkg"]
+auto_trigger = true
+
+[package_watch.cve]
+enabled = true
+min_severity = "critical"
+auto_trigger_critical = true
 """,
         encoding="utf-8",
     )
     cfg = load_config(workspace_root=tmp_path, default_toml_path=toml_path)
     assert cfg.package_watch.enabled is False
     assert cfg.package_watch.interval_hours == 12.0
-    assert cfg.package_watch.max_concurrency == 4
-    assert cfg.package_watch.include_prereleases is True
-    assert cfg.package_watch.auto_trigger_upgrades is True
+    assert cfg.package_watch.cve_interval_hours == 12.0
     assert cfg.package_watch.ignored_packages == ("base-files", "custom-pkg")
+    assert cfg.package_watch.upgrade.enabled is False
+    assert cfg.package_watch.upgrade.max_concurrency == 4
+    assert cfg.package_watch.upgrade.include_prereleases is True
+    assert cfg.package_watch.upgrade.auto_trigger is True
+    assert cfg.package_watch.cve.enabled is True
+    assert cfg.package_watch.cve.min_severity == "critical"
+    assert cfg.package_watch.cve.auto_trigger_critical is True
 
 
 def _write_manifest(
@@ -258,6 +286,12 @@ mode = "multi"
     assert resurfaced.status == PackageCheckStatus.UPDATE_AVAILABLE
     assert resurfaced.ignored_version is None
 
+    # Trigger upgrade without a valid version must fail
+    with pytest.raises(ValueError, match="no valid target version"):
+        await pw.trigger_upgrade_session("zlib", target_version="master")
+    with pytest.raises(ValueError, match="no valid target version"):
+        await pw.trigger_upgrade_session("base-files", target_version="")
+
     # Trigger upgrade session
     task = await pw.trigger_upgrade_session("curl")
     assert "Upgrade package curl from 8.23.0 to 8.25.0" in task.prompt
@@ -278,4 +312,119 @@ mode = "multi"
     await pw.start_periodic_loop()
     await asyncio.sleep(0.05)
     await pw.stop_periodic_loop()
+    container.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_trivy_cve_scan_ignore_patch_and_resolve(tmp_path: Path) -> None:
+    (tmp_path / "wintermute.toml").write_text(
+        """
+[workspace]
+sub_repos = ["packages"]
+
+[pipeline]
+default_template = "standard_change"
+
+[pipeline.templates.standard_change]
+description = "Standard change"
+stages = [
+    { name = "implement", kind = "agent", role = "coder" },
+]
+
+[package_watch]
+enabled = true
+cve_enabled = true
+cve_min_severity = "high"
+ignored_packages = ["base-files"]
+
+[sessions.templates.patch_cve]
+title = "Patch {cve_id} in {package_name}"
+prompt = "Investigate and patch {cve_id} in package {package_name} (notes: {notes})"
+domain = "packages"
+mode = "multi"
+""",
+        encoding="utf-8",
+    )
+
+    async def fake_sbom(_ws: Path, _out: Path) -> dict[str, Any]:
+        return {
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.5",
+            "components": [
+                {
+                    "name": "curl",
+                    "version": "8.23.0",
+                    "properties": [{"name": "freeside:ignore_cves", "value": "CVE-2024-IGNORED"}],
+                },
+                {"name": "openssl", "version": "3.4.0"},
+            ],
+        }
+
+    trivy_findings: list[dict[str, Any]] = [
+        {
+            "VulnerabilityID": "CVE-2026-9999",
+            "PkgName": "curl",
+            "Severity": "CRITICAL",
+            "InstalledVersion": "8.23.0",
+            "FixedVersion": "8.24.0",
+            "Title": "Heap overflow in curl",
+            "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-9999",
+        },
+        {
+            "VulnerabilityID": "CVE-2024-IGNORED",
+            "PkgName": "curl",
+            "Severity": "HIGH",
+            "InstalledVersion": "8.23.0",
+            "FixedVersion": "8.23.1",
+            "Title": "Ignored via manifest",
+        },
+    ]
+
+    async def fake_trivy(_cmd: list[str]) -> tuple[int, str, str]:
+        return 0, json.dumps({"Results": [{"Target": "sbom", "Vulnerabilities": trivy_findings}]}), ""
+
+    container = build_container(
+        workspace_root=tmp_path,
+        config_path=tmp_path / "wintermute.toml",
+        sbom_generator=fake_sbom,
+        trivy_runner=fake_trivy,
+    )
+    await container.initialize(sync_pricing=False)
+    pw = container.package_watch
+    assert pw is not None
+
+    run1 = await pw.run_cve_scan(trigger="manual")
+    assert run1.status == "completed"
+    assert run1.total_packages == 2
+    assert run1.cve_count == 1
+    assert run1.critical_count == 1
+
+    cve = await container.storage.get_package_cve("curl", "CVE-2026-9999")
+    assert cve is not None
+    assert cve.status == CveStatus.OPEN
+    assert cve.fixed_version == "8.24.0"
+
+    # Trigger patch_cve session
+    task = await pw.trigger_patch_cve_session("curl", "CVE-2026-9999")
+    assert "CVE-2026-9999" in task.prompt
+    assert "Fixed in 8.24.0" in task.prompt
+    linked = await container.storage.get_package_cve("curl", "CVE-2026-9999")
+    assert linked is not None
+    assert linked.status == CveStatus.SESSION_LAUNCHED
+    assert linked.session_id == task.id
+
+    # Toggle ignore
+    ignored = await pw.toggle_cve_ignore("curl", "CVE-2026-9999")
+    assert ignored.status == CveStatus.IGNORED
+    unignored = await pw.toggle_cve_ignore("curl", "CVE-2026-9999")
+    assert unignored.status == CveStatus.SESSION_LAUNCHED
+
+    # Next scan with empty findings resolves the CVE
+    trivy_findings.clear()
+    run2 = await pw.run_cve_scan(trigger="periodic")
+    assert run2.cve_count == 0
+    resolved = await container.storage.get_package_cve("curl", "CVE-2026-9999")
+    assert resolved is not None
+    assert resolved.status == CveStatus.RESOLVED
+    assert resolved.session_id is None
     container.shutdown()
