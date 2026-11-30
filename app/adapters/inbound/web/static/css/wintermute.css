@@ -10,24 +10,30 @@
 :root:root {
   color-scheme: dark light;
 
-  --wm-bg: light-dark(#f7f6f3, #0c0c0d);
-  --wm-surface: light-dark(#ffffff, #121214);
-  --wm-surface-2: light-dark(#f1f0ec, #18181b);
-  --wm-raised: light-dark(#ffffff, #1c1c20);
-  --wm-border: light-dark(#e4e2dc, #232327);
-  --wm-border-strong: light-dark(#d0cdc5, #34343a);
-  --wm-text: light-dark(#1b1a18, #ecebe8);
+  --wm-bg: light-dark(#f7f6f3, #111113);
+  --wm-sidebar: light-dark(#f1f0ec, #161619);
+  --wm-surface: light-dark(#ffffff, #18181b);
+  --wm-surface-2: light-dark(#f1f0ec, #202024);
+  --wm-raised: light-dark(#ffffff, #202024);
+  --wm-border: light-dark(#e4e2dc, #2b2b30);
+  --wm-border-strong: light-dark(#d0cdc5, #3a3a42);
+  --wm-text: light-dark(#1b1a18, #ebeae6);
+  --wm-heading: light-dark(#111113, #f7f6f3);
   --wm-muted: light-dark(#5f5d58, #a09f9a);
   --wm-faint: light-dark(#8e8b84, #6b6a66);
 
-  --wm-accent: light-dark(#5b46d6, #a594ff);
-  --wm-ok: light-dark(#23824a, #7fcf9a);
+  --wm-accent: light-dark(#b832a8, #e86ed4);
+  --wm-accent-bright: light-dark(#d43bc0, #f062d8);
+  --wm-accent-neon: light-dark(#b832a8, #e84fd1);
+  --wm-accent-deep: light-dark(#9e248f, #b832a8);
+  --wm-violet: light-dark(#5b46d6, #a594ff);
+  --wm-ok: light-dark(#1e7a44, #4ade80);
   --wm-run: light-dark(#1d64c2, #79b8ff);
-  --wm-warn: light-dark(#a86400, #e8b55a);
-  --wm-err: light-dark(#c53434, #f2777a);
+  --wm-warn: light-dark(#a86400, #facc15);
+  --wm-err: light-dark(#c53434, #f87171);
 
   --wm-code-bg: #0e0e10;
-  --wm-code-fg: #dedcd6;
+  --wm-code-fg: #ebeae6;
 
   --wm-radius: 4px;
   --wm-radius-sm: 3px;
@@ -52,19 +58,19 @@
   --pico-background-color: var(--wm-bg);
   --pico-card-background-color: var(--wm-surface);
   --pico-color: var(--wm-text);
-  --pico-h1-color: var(--wm-text);
-  --pico-h2-color: var(--wm-text);
-  --pico-h3-color: var(--wm-text);
+  --pico-h1-color: var(--wm-heading);
+  --pico-h2-color: var(--wm-heading);
+  --pico-h3-color: var(--wm-heading);
   --pico-muted-color: var(--wm-muted);
   --pico-muted-border-color: var(--wm-border);
-  --pico-primary: var(--wm-text);
-  --pico-primary-hover: var(--wm-text);
-  --pico-primary-background: var(--wm-text);
-  --pico-primary-border: var(--wm-text);
-  --pico-primary-hover-background: var(--wm-muted);
-  --pico-primary-inverse: var(--wm-bg);
+  --pico-primary: var(--wm-accent);
+  --pico-primary-hover: var(--wm-accent-bright);
+  --pico-primary-background: var(--wm-accent-deep);
+  --pico-primary-border: var(--wm-accent);
+  --pico-primary-hover-background: var(--wm-accent-neon);
+  --pico-primary-inverse: #f7f6f3;
   --pico-primary-focus: color-mix(in srgb, var(--wm-accent) 40%, transparent);
-  --pico-form-element-background-color: light-dark(#ffffff, #0f0f11);
+  --pico-form-element-background-color: light-dark(#ffffff, #0e0e10);
   --pico-form-element-border-color: var(--wm-border-strong);
   --pico-form-element-active-border-color: var(--wm-accent);
   --pico-form-element-focus-color: color-mix(in srgb, var(--wm-accent) 28%, transparent);
@@ -106,7 +112,7 @@ body.wm-bare {
 h1,
 h2,
 h3 {
-  color: var(--wm-text);
+  color: var(--wm-heading);
   font-family: var(--wm-sans);
 }
 
@@ -144,7 +150,8 @@ a {
 }
 
 a:hover {
-  text-decoration-color: var(--wm-accent);
+  color: var(--wm-accent-bright);
+  text-decoration-color: var(--wm-accent-bright);
 }
 
 code,
@@ -158,7 +165,7 @@ code {
   font-size: 0.86em;
   padding: 0.05rem 0.3rem;
   border-radius: var(--wm-radius-sm);
-  background: var(--wm-surface-2);
+  background: light-dark(var(--wm-surface-2), var(--wm-code-bg));
   border: 1px solid var(--wm-border);
 }
 
@@ -697,8 +704,18 @@ select.wm-select-chip {
   flex-direction: column;
   gap: 1rem;
   padding: 1rem 0.75rem;
-  background: var(--wm-bg);
+  background: var(--wm-sidebar);
   border-inline-end: 1px solid var(--wm-border);
+}
+
+.wm-sidebar::before {
+  content: "";
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline: 0;
+  block-size: 2px;
+  background: linear-gradient(90deg, var(--wm-accent-neon) 0%, var(--wm-violet) 60%, transparent 100%);
+  pointer-events: none;
 }
 
 .wm-sidebar-top {
@@ -832,14 +849,15 @@ kbd {
 }
 
 .wm-sidebar nav ul.wm-side-nav a:hover {
-  color: var(--wm-text);
-  background: var(--wm-surface-2);
+  color: var(--wm-heading);
+  background: color-mix(in srgb, var(--wm-surface-2) 70%, transparent);
 }
 
 .wm-sidebar nav ul.wm-side-nav a[aria-current="page"] {
-  color: var(--wm-text);
+  color: var(--wm-heading);
   border-inline-start-color: var(--wm-accent);
-  background: linear-gradient(90deg, color-mix(in srgb, var(--wm-accent) 9%, transparent), transparent);
+  background: var(--wm-surface-2);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--wm-accent) 25%, transparent);
 }
 
 .wm-sidebar nav ul.wm-side-nav a[aria-current="page"] .wm-icon {
@@ -1213,6 +1231,7 @@ kbd {
 }
 
 .wm-page-head {
+  position: relative;
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
@@ -1221,6 +1240,16 @@ kbd {
   margin-block-end: 1.25rem;
   padding-block-end: 1rem;
   border-block-end: 1px solid var(--wm-border);
+}
+
+.wm-page-head::after {
+  content: "";
+  position: absolute;
+  inset-block-end: -1px;
+  inset-inline-start: 0;
+  inline-size: 72px;
+  block-size: 1px;
+  background: linear-gradient(90deg, var(--wm-accent), var(--wm-violet));
 }
 
 .wm-page-head p {
@@ -2492,7 +2521,7 @@ pre.wm-pre {
 }
 
 .wm-dl-no+.wm-dl-no {
-  border-inline-end: 1px solid #26262a !important;
+  border-inline-end: 1px solid #2b2b30 !important;
   min-inline-size: 3.5ch;
 }
 
@@ -2555,8 +2584,8 @@ pre.wm-pre {
 
 .wm-dc-row td {
   padding: 0.45rem 0.7rem !important;
-  background: #141418 !important;
-  border-block: 1px solid #26262a !important;
+  background: #161619 !important;
+  border-block: 1px solid #2b2b30 !important;
   white-space: normal;
   font-family: var(--wm-sans);
 }
@@ -2568,9 +2597,9 @@ pre.wm-pre {
   gap: 0.35rem;
   padding: 0.5rem 0.65rem;
   border-radius: var(--wm-radius-sm);
-  border: 1px solid #2e2e36;
+  border: 1px solid #2b2b30;
   border-inline-start: 2px solid var(--wm-accent);
-  background: #1a1a20;
+  background: #202024;
 }
 
 .wm-dc-card-head {
@@ -2598,7 +2627,7 @@ pre.wm-pre {
   padding: 0.55rem 0.65rem;
   border-radius: var(--wm-radius-sm);
   border: 1px solid color-mix(in srgb, var(--wm-accent) 50%, transparent);
-  background: #18181d;
+  background: #18181b;
 }
 
 .wm-dc-row .wm-dc-card,
@@ -3089,9 +3118,14 @@ pre.wm-pre {
   text-decoration-color: color-mix(in srgb, var(--wm-accent) 40%, transparent);
 }
 
+.wm-md a:hover {
+  color: var(--wm-accent-bright);
+  text-decoration-color: var(--wm-accent-bright);
+}
+
 .wm-md strong {
   font-weight: 600;
-  color: var(--wm-text);
+  color: var(--wm-heading);
 }
 
 .wm-md blockquote {
