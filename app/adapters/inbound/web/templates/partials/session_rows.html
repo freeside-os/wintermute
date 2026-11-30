@@ -47,13 +47,21 @@
   <td class="wm-num wm-mono">{{ s.total_usd | usd2 }}</td>
   <td class="wm-num wm-muted">{{ ui.ago(s.updated_at) }}</td>
   <td class="wm-num wm-nowrap">
-    {% if resumable %}
-    <button type="button" class="wm-btn-sm"
-            hx-post="/api/sessions/{{ s.id }}/resume?from=list" hx-swap="none">{{ ui.icon("play", 13) }} Resume</button>
-    {% elif not terminal %}
-    <button type="button" class="wm-btn-ghost wm-btn-sm"
-            hx-post="/api/sessions/{{ s.id }}/pause?from=list" hx-swap="none">{{ ui.icon("pause", 13) }} Pause</button>
-    {% endif %}
+    <div style="display: inline-flex; align-items: center; gap: 0.35rem;">
+      {% if resumable %}
+      <button type="button" class="wm-btn-sm"
+              hx-post="/api/sessions/{{ s.id }}/resume?from=list" hx-swap="none">{{ ui.icon("play", 13) }} Resume</button>
+      {% elif not terminal %}
+      <button type="button" class="wm-btn-ghost wm-btn-sm"
+              hx-post="/api/sessions/{{ s.id }}/pause?from=list" hx-swap="none">{{ ui.icon("pause", 13) }} Pause</button>
+      {% endif %}
+      <button type="button" class="wm-btn-ghost wm-btn-icon wm-btn-sm"
+              aria-label="Delete session" title="Delete session"
+              data-session-id="{{ s.id }}" data-session-title="{{ s.title }}"
+              onclick="window.dispatchEvent(new CustomEvent('wm:delete-session', { detail: { id: this.dataset.sessionId, title: this.dataset.sessionTitle } }))">
+        {{ ui.icon("trash", 13) }}
+      </button>
+    </div>
   </td>
 </tr>
 {% endfor %}

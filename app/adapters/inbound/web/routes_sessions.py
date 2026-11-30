@@ -1086,6 +1086,8 @@ def register_session_routes(
             return json_response({"error": str(exc)}, status=404)
 
         if is_htmx(request):
+            if _query_param(request, "from") == "list":
+                return Response(204, headers=[(b"HX-Trigger", b"wm:sessions-refresh")])
             resp = Response(204)
             resp.add_header(b"HX-Redirect", b"/sessions")
             return resp

@@ -218,4 +218,42 @@
     </form>
   </article>
 </dialog>
+
+<dialog id="delete-session-dialog" aria-labelledby="delete-session-title"
+  x-data="{ sessionId: '', sessionTitle: '', cleanupWorktree: true }"
+  @wm:delete-session.window="
+    sessionId = $event.detail.id;
+    sessionTitle = $event.detail.title;
+    cleanupWorktree = true;
+    const url = '/api/sessions/' + encodeURIComponent(sessionId) + '/delete?from=list';
+    const form = $el.querySelector('form');
+    form.setAttribute('action', url);
+    form.setAttribute('hx-post', url);
+    if (window.htmx) htmx.process(form);
+    $el.showModal();
+  ">
+  <article>
+    <header>
+      <h2 id="delete-session-title">Delete session?</h2>
+      <button type="button" command="close" commandfor="delete-session-dialog" class="wm-btn-ghost wm-btn-icon wm-btn-sm"
+        aria-label="Close dialog">{{ ui.icon("x", 14) }}</button>
+    </header>
+    <p class="wm-small" style="margin-block-start: 0;">
+      Permanently deletes <strong x-text="sessionTitle"></strong>
+      (<span class="wm-mono" x-text="sessionId"></span>) — its messages, work units, and events.
+    </p>
+    <form method="POST" action="" hx-post="" hx-swap="none"
+          x-on:htmx:after-request="if ($event.detail.successful) $el.closest('dialog').close()">
+      <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+      <label for="list-del-cleanup-wt">
+        <input id="list-del-cleanup-wt" name="cleanup_worktree" type="checkbox" value="true" x-model="cleanupWorktree">
+        Also remove the git worktree &amp; build directory
+      </label>
+      <footer>
+        <button type="button" class="wm-btn-ghost" command="close" commandfor="delete-session-dialog" autofocus>Keep session</button>
+        <button type="submit" class="wm-btn-danger">Delete session</button>
+      </footer>
+    </form>
+  </article>
+</dialog>
 {% endblock %}
