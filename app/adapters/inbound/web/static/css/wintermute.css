@@ -1690,7 +1690,8 @@ dialog>article {
 }
 
 dialog>article>header,
-dialog>article>footer {
+dialog>article>footer,
+dialog>article form>footer {
   padding: 0.8rem 1.25rem;
   margin-inline: -1.25rem;
   background: transparent;

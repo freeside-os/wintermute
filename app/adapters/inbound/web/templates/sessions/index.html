@@ -79,7 +79,7 @@
     selectedName: "",
     argValues: {},
     domainVal: "",
-    modeVal: "multi",
+    askModeVal: false,
     pipelineVal: "",
     worktreeVal: true,
     fastPathVal: false,
@@ -95,11 +95,11 @@
         this.argValues[a.name] = a.default || "";
       }
       this.domainVal = tpl.domain || "";
-      this.modeVal = tpl.mode || "multi";
+      this.askModeVal = tpl.mode === "ask";
       this.pipelineVal = tpl.pipeline_template || "";
-      this.worktreeVal = this.modeVal === "ask" ? false : (tpl.use_worktree !== false);
+      this.worktreeVal = this.askModeVal ? false : (tpl.use_worktree !== false);
       this.fastPathVal = !!tpl.fast_path;
-      this.planModeVal = !!tpl.plan_mode;
+      this.planModeVal = this.askModeVal ? false : !!tpl.plan_mode;
     },
     renderedPrompt() {
       const tpl = this.currentTemplate;
@@ -158,28 +158,24 @@
           placeholder="Describe the feature, package upgrade, CVE fix, or audit…"></textarea>
       </div>
 
-      <div class="wm-form-grid" style="margin-block-start: 0.75rem;">
-        <div>
-          <label for="ns-domain">Domain</label>
-          <select id="ns-domain" name="domain" x-model="domainVal">
-            <option value="">Auto-detect</option>
-            {% for d in domains %}<option value="{{ d }}">{{ d }}</option>{% endfor %}
-          </select>
-        </div>
-        <div>
-          <label for="ns-mode">Mode</label>
-          <select id="ns-mode" name="mode" x-model="modeVal" x-on:change="if (modeVal === 'ask') { worktreeVal = false; planModeVal = false; fastPathVal = false; }">
-            <option value="multi" selected>multi — parallel work units</option>
-            <option value="single">single — sequential</option>
-            <option value="ask">ask — Q&amp;A / explore codebase</option>
-          </select>
-        </div>
+      <div style="margin-block-start: 0.75rem;">
+        <label for="ns-domain">Domain</label>
+        <select id="ns-domain" name="domain" x-model="domainVal">
+          <option value="">Auto-detect</option>
+          {% for d in domains %}<option value="{{ d }}">{{ d }}</option>{% endfor %}
+        </select>
       </div>
 
-      <div style="margin-block-start: 0.55rem;">
+      <div style="margin-block-start: 0.65rem; display: flex; flex-direction: column; gap: 0.4rem;">
         <label for="ns-plan-mode" style="display: inline-flex; align-items: center; gap: 0.45rem; font-size: 0.85rem; margin: 0;">
-          <input id="ns-plan-mode" name="plan_mode" type="checkbox" value="true" x-model="planModeVal" :disabled="modeVal === 'ask'">
+          <input id="ns-plan-mode" name="plan_mode" type="checkbox" value="true" x-model="planModeVal"
+            x-on:change="if (planModeVal) { askModeVal = false; }">
           Plan mode (elaborate &amp; approve plan before dispatching workers)
+        </label>
+        <label for="ns-ask-mode" style="display: inline-flex; align-items: center; gap: 0.45rem; font-size: 0.85rem; margin: 0;">
+          <input id="ns-ask-mode" name="mode" type="checkbox" value="ask" x-model="askModeVal"
+            x-on:change="if (askModeVal) { planModeVal = false; worktreeVal = false; fastPathVal = false; }">
+          Ask / Q&amp;A (read-only codebase exploration, no edits)
         </label>
       </div>
 
