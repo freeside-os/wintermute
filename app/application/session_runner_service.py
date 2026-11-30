@@ -1444,6 +1444,20 @@ class SessionRunnerService:
                     event_callback("PULL_REQUEST_CREATED", entry)
 
             report_holder["pull_requests"] = created_prs
+            if new_messages:
+                promote_fn = getattr(self._worktree, "promote_built_packages", None)
+                if promote_fn is not None:
+                    try:
+                        promo = await promote_fn(task.id)
+                        promoted = promo.get("promoted") or []
+                        if promoted:
+                            new_messages.append(
+                                f"Promoted built package(s) to host build/packages/: {', '.join(promoted)}"
+                            )
+                            if event_callback is not None:
+                                event_callback("PACKAGES_PROMOTED", promo)
+                    except Exception as exc:
+                        errors.append(f"promote_built_packages: {exc}")
             if errors and not new_messages:
                 return "Pull request creation failed:\n- " + "\n- ".join(errors)
             summary_lines = list(new_messages)

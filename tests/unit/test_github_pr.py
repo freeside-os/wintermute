@@ -268,3 +268,73 @@ async def test_list_open_github_pull_requests_parses_response() -> None:
     assert prs[0]["head"] == "wintermute/session_abc"
     assert prs[0]["base"] == "main"
     assert prs[0]["author"] == "wintermute-bot"
+
+
+@pytest.mark.asyncio
+async def test_create_pull_request_promotes_built_packages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.domain.models import Task, TaskStatus
+
+    for repo_dir in (tmp_path, tmp_path / "docs"):
+        repo_dir.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
+    docs_repo = tmp_path / "docs"
+    subprocess.run(
+        ["git", "-C", str(docs_repo), "remote", "add", "origin", "git@github.com:freeside-os/docs.git"],
+        check=True,
+        capture_output=True,
+    )
+    cfg = load_config(workspace_root=tmp_path)
+    container = build_container(config=cfg)
+    await container.initialize(sync_pricing=False)
+
+    task = Task(
+        id="session_pr_promo",
+        title="Test PR promotion",
+        prompt="Test PR promotion",
+        status=TaskStatus.RUNNING,
+        mode="multi",
+        domain="docs",
+        branch_name="wintermute/session_pr_promo",
+        worktree_path=str(tmp_path),
+    )
+
+    async def _fake_verify(_task_id: str, *, auto_push: bool = True):
+        return (
+            {
+                "ok": True,
+                "blockers": [],
+                "repos": [{"repo": "docs", "branch": "wintermute/session_pr_promo", "commits": ["abc123"]}],
+            },
+            [],
+        )
+
+    async def _fake_create_pr(**_kwargs: Any) -> dict[str, Any]:
+        return {
+            "url": "https://github.com/freeside-os/docs/pull/101",
+            "number": 101,
+            "title": "Test PR",
+            "existing": False,
+        }
+
+    promoted_calls: list[str] = []
+
+    async def _fake_promote(task_id: str, *, prune_superseded: bool = True) -> dict[str, Any]:
+        promoted_calls.append(task_id)
+        return {"promoted": ["curl-8.24.0-1.tar.gz"], "pruned": [], "errors": []}
+
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp-test-token")
+    monkeypatch.setattr(container.session_runner, "_verify_and_push_worktree", _fake_verify)
+    monkeypatch.setattr(container.worktree_manager, "promote_built_packages", _fake_promote)
+    monkeypatch.setattr(
+        "app.adapters.outbound.github_pr.create_github_pull_request",
+        _fake_create_pr,
+    )
+
+    holder: dict[str, Any] = {}
+    cb = container.session_runner._make_create_pr_callback(task, report_holder=holder)
+    out = await cb(title="Test PR", body="Body")
+    assert "Created PR for docs (#101)" in out
+    assert "Promoted built package(s) to host build/packages/: curl-8.24.0-1.tar.gz" in out
+    assert promoted_calls == ["session_pr_promo"]

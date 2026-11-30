@@ -274,6 +274,10 @@ class WorktreePort(Protocol):
         self, task_id: str, *, delete_branch: bool = True
     ) -> None: ...
 
+    async def promote_built_packages(
+        self, task_id: str, *, prune_superseded: bool = True
+    ) -> dict[str, Any]: ...
+
 
 @runtime_checkable
 class JustToolProviderPort(Protocol):
