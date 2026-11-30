@@ -16,6 +16,13 @@
   <script defer src="/static/vendor/alpine.min.js"></script>
 </head>
 <body class="{% block body_class %}{% endblock %}">
+  <script>
+    try {
+      if (localStorage.getItem("wm.sidebarCollapsed") === "1") {
+        document.body.classList.add("wm-sidebar-collapsed");
+      }
+    } catch (_e) {}
+  </script>
   {% set nav = [
     ("/workspace", "Workspace", "folder", current_path.startswith("/workspace")),
     ("/sessions", "Sessions", "sessions", current_path.startswith("/sessions")),
@@ -28,24 +35,30 @@
   ] %}
   {% block shell %}
   <aside class="wm-sidebar" aria-label="Mission Control">
-    <a class="wm-brand" href="/" {% if current_path == "/" %}aria-current="page"{% endif %}>
-      <span class="wm-brand-mark" aria-hidden="true"></span>
-      <span>Wintermute</span>
-    </a>
+    <div class="wm-sidebar-top">
+      <a class="wm-brand" href="/" title="Wintermute" {% if current_path == "/" %}aria-current="page"{% endif %}>
+        <span class="wm-brand-mark" aria-hidden="true"></span>
+        <span class="wm-brand-text">Wintermute</span>
+      </a>
+      <button type="button" class="wm-sidebar-toggle" data-sidebar-toggle title="Collapse / expand sidebar" aria-label="Toggle sidebar" aria-expanded="true">
+        {{ ui.icon("chevron-left", 14, "wm-sb-collapse-icon") }}
+        {{ ui.icon("chevron-right", 14, "wm-sb-expand-icon") }}
+      </button>
+    </div>
 
     <button type="button" class="wm-palette-trigger" data-palette-open title="Command palette (Ctrl+K)">
-      {{ ui.icon("search", 14) }}<span>Jump to…</span><kbd>Ctrl K</kbd>
+      {{ ui.icon("search", 14) }}<span class="wm-palette-label">Jump to…</span><kbd>Ctrl K</kbd>
     </button>
 
     <nav aria-label="Main navigation">
       <ul class="wm-side-nav">
         {% for href, label, icon_name, active in nav %}
-        <li><a href="{{ href }}" {% if active %}aria-current="page"{% endif %}>{{ ui.icon(icon_name) }}<span>{{ label }}</span></a></li>
+        <li><a href="{{ href }}" title="{{ label }}" {% if active %}aria-current="page"{% endif %}>{{ ui.icon(icon_name) }}<span class="wm-nav-label">{{ label }}</span></a></li>
         {% endfor %}
       </ul>
       <ul class="wm-side-nav wm-side-nav-secondary">
         {% for href, label, icon_name, active in secondary_nav %}
-        <li><a href="{{ href }}" {% if active %}aria-current="page"{% endif %}>{{ ui.icon(icon_name) }}<span>{{ label }}</span></a></li>
+        <li><a href="{{ href }}" title="{{ label }}" {% if active %}aria-current="page"{% endif %}>{{ ui.icon(icon_name) }}<span class="wm-nav-label">{{ label }}</span></a></li>
         {% endfor %}
       </ul>
     </nav>

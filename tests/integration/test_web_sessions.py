@@ -166,7 +166,7 @@ async def test_web_session_lifecycle_hitl_diff_and_approve(tmp_path: Path) -> No
                 break
             await asyncio.sleep(0.02)
 
-        # 3. Create a fast-path worktree session that produces READY_FOR_REVIEW diff
+        # 3. Create a fast-path worktree session that completes with a worktree diff
         fp_resp = await client.post(
             "/api/sessions",
             content=JSONContent(
@@ -176,7 +176,6 @@ async def test_web_session_lifecycle_hitl_diff_and_approve(tmp_path: Path) -> No
                     "pipeline_template": "standard_change",
                     "fast_path": True,
                     "use_worktree": True,
-                    "review_gate": True,
                 }
             ),
             headers=csrf_hdr,
@@ -187,10 +186,10 @@ async def test_web_session_lifecycle_hitl_diff_and_approve(tmp_path: Path) -> No
         for _ in range(60):
             d_r = await client.get(f"/api/sessions/{fp_id}")
             d_j = await d_r.json()
-            if d_j["session"]["status"] == "READY_FOR_REVIEW":
+            if d_j["session"]["status"] == "COMPLETED":
                 break
             await asyncio.sleep(0.02)
-        assert d_j["session"]["status"] == "READY_FOR_REVIEW"
+        assert d_j["session"]["status"] == "COMPLETED"
         assert len(d_j["work_units"]) == 1
         wu_id = d_j["work_units"][0]["id"]
         assert d_j["cost"]["total_usd"] > 0.0
@@ -215,18 +214,9 @@ async def test_web_session_lifecycle_hitl_diff_and_approve(tmp_path: Path) -> No
             assert marker in frag_html
             assert "<html" not in frag_html
 
-        # Global sidebar status: READY_FOR_REVIEW session lands in the "Needs you" inbox
-        shell = await client.get("/ui/shell", headers=hx)
-        assert shell.status == 200
-        shell_html = await shell.text()
-        assert f"/sessions/{fp_id}" in shell_html
-        assert "ready for review" in shell_html
-
         # Quick-filter groups on the sessions list
-        attn = await client.get("/sessions?partial=rows&group=attention", headers=hx)
-        assert fp_id in await attn.text()
         done = await client.get("/sessions?partial=rows&group=done", headers=hx)
-        assert fp_id not in await done.text()
+        assert fp_id in await done.text()
 
         # Rename session
         ren_r = await client.patch(
@@ -244,7 +234,7 @@ async def test_web_session_lifecycle_hitl_diff_and_approve(tmp_path: Path) -> No
         assert diffs and diffs[0]["repo"] == "docs"
         assert diffs[0]["has_changes"] is True
 
-        # Request Changes -> runs follow-up and returns to READY_FOR_REVIEW
+        # Request Changes -> runs follow-up and returns to COMPLETED
         rc_r = await client.post(
             f"/api/sessions/{fp_id}/request-changes",
             content=JSONContent({"feedback": "Also polish heading"}),
@@ -253,19 +243,9 @@ async def test_web_session_lifecycle_hitl_diff_and_approve(tmp_path: Path) -> No
         assert rc_r.status == 202
         for _ in range(60):
             d_r2 = await client.get(f"/api/sessions/{fp_id}")
-            if (await d_r2.json())["session"]["status"] == "READY_FOR_REVIEW":
+            if (await d_r2.json())["session"]["status"] == "COMPLETED":
                 break
             await asyncio.sleep(0.02)
-
-        # Approve & Land
-        app_r = await client.post(
-            f"/api/sessions/{fp_id}/approve",
-            content=JSONContent({"strategy": "ff", "cleanup_worktree": True}),
-            headers=csrf_hdr,
-        )
-        assert app_r.status == 200
-        assert (await app_r.json())["session"]["status"] == "COMPLETED"
-        assert (tmp_path / "docs" / "README.md").read_text(encoding="utf-8") == "# Docs Updated\n"
 
         # Retry WorkUnit + inspect logs
         logs_r = await client.get(f"/api/work-units/{wu_id}/logs")
@@ -650,5 +630,120 @@ async def test_web_event_wu_labels_distinct_logs_and_clear_report_on_resume(tmp_
         html_after = await detail_after.text()
         assert "Old blocked report" not in html_after
         assert "No completion report available yet." in html_after
+    finally:
+        await app.stop()
+
+
+@pytest.mark.asyncio
+async def test_web_collapsible_sidebar_plan_mode_and_ask_mode(tmp_path: Path) -> None:
+    container, _state = _make_web_container(tmp_path)
+    app = create_app(container)
+    await app.start()
+    try:
+        client = TestClient(app)
+
+        # 1. Sidebar toggle and new-session dialog options render on /sessions
+        sessions_r = await client.get("/sessions")
+        assert sessions_r.status == 200
+        sessions_html = await sessions_r.text()
+        assert "data-sidebar-toggle" in sessions_html
+        assert 'name="plan_mode"' in sessions_html
+        assert 'value="ask"' in sessions_html
+
+        # 2. Collapsed notification badge highlights attention items in /ui/shell
+        from app.domain.models import Task, TaskStatus
+
+        waiting_task = Task(
+            id="session_attn_1",
+            title="Needs Approval",
+            prompt="check something",
+            status=TaskStatus.WAITING_FOR_INPUT,
+            mode="multi",
+            plan_mode=True,
+        )
+        await container.storage.upsert_task(waiting_task)
+        shell_r = await client.get("/ui/shell")
+        assert shell_r.status == 200
+        shell_html = await shell_r.text()
+        assert "wm-collapsed-status" in shell_html
+        assert "wm-collapsed-badge is-alert" in shell_html
+        assert "data-sidebar-expand" in shell_html
+
+        # 3. Creating a session with plan_mode=True persists and renders plan chip
+        hdrs = await _get_csrf_headers(client)
+        create_plan_r = await client.post(
+            "/api/sessions",
+            content=JSONContent(
+                {
+                    "prompt": "Refactor straylightd config loader",
+                    "mode": "multi",
+                    "plan_mode": True,
+                }
+            ),
+            headers=hdrs,
+        )
+        assert create_plan_r.status == 201
+        plan_sess = (await create_plan_r.json())["session"]
+        assert plan_sess["plan_mode"] is True
+        plan_detail_html = await (await client.get(f"/sessions/{plan_sess['id']}")).text()
+        assert '<span class="wm-chip">plan</span>' in plan_detail_html
+
+        # 4. Creating a session with mode="ask" persists ask mode and disables plan_mode
+        create_ask_r = await client.post(
+            "/api/sessions",
+            content=JSONContent(
+                {
+                    "prompt": "How does straylightd handle overlayfs?",
+                    "mode": "ask",
+                }
+            ),
+            headers=hdrs,
+        )
+        assert create_ask_r.status == 201
+        ask_sess = (await create_ask_r.json())["session"]
+        assert ask_sess["mode"] == "ask"
+        assert ask_sess["plan_mode"] is False
+
+        # 5. Session detail includes data-session-id and wu-count for live SSE refresh,
+        #    and PR popover links render on both /sessions and /sessions/{id}
+        pr_task = Task(
+            id="session_with_prs",
+            title="Multi-repo PRs",
+            prompt="update repos",
+            status=TaskStatus.COMPLETED,
+            mode="multi",
+            completion_report={
+                "summary": "Opened PRs",
+                "total_usd": 0.0,
+                "total_tokens": 0,
+                "pull_requests": [
+                    {
+                        "repo": "packages",
+                        "number": 12,
+                        "url": "https://github.com/freeside-os/packages/pull/12",
+                        "title": "packages: bump zlib",
+                    },
+                    {
+                        "repo": "docs",
+                        "number": 4,
+                        "url": "https://github.com/freeside-os/docs/pull/4",
+                        "title": "docs: update guide",
+                    },
+                ],
+            },
+        )
+        await container.storage.upsert_task(pr_task)
+
+        list_html = await (await client.get("/sessions")).text()
+        assert "wm-pr-popover" in list_html
+        assert "https://github.com/freeside-os/packages/pull/12" in list_html
+        assert "https://github.com/freeside-os/docs/pull/4" in list_html
+
+        pr_detail_html = await (await client.get(f"/sessions/{pr_task.id}")).text()
+        assert f'data-session-id="{pr_task.id}"' in pr_detail_html
+        assert 'id="wu-count"' in pr_detail_html
+        assert "wm-pr-popover" in pr_detail_html
+        assert "https://github.com/freeside-os/packages/pull/12" in pr_detail_html
+        assert "https://github.com/freeside-os/docs/pull/4" in pr_detail_html
     finally:
         await app.stop()

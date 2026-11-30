@@ -1719,42 +1719,6 @@ def sessions_delete_cmd(
     asyncio.run(_run())
 
 
-@sessions_group.command("approve")
-@click.argument("session_id")
-@click.option(
-    "--strategy",
-    type=click.Choice(["ff", "no-ff"]),
-    default="ff",
-    show_default=True,
-    help="Merge strategy when landing worktree branches.",
-)
-@click.option(
-    "--keep-worktree",
-    is_flag=True,
-    default=False,
-    help="Retain the session worktree after merging.",
-)
-@click.pass_context
-def sessions_approve_cmd(
-    ctx: click.Context, session_id: str, strategy: str, keep_worktree: bool
-) -> None:
-    """Approve a READY_FOR_REVIEW session and land its worktree branches."""
-
-    async def _run() -> None:
-        container = await _ensure_container(ctx)
-        try:
-            res = await container.single_agent_service.approve_and_land(
-                session_id, strategy=strategy, cleanup_worktree=not keep_worktree
-            )
-        except (KeyError, ValueError, RuntimeError) as exc:
-            raise click.ClickException(str(exc)) from exc
-        _console().print(
-            f"[green]Approved & landed session {res['task'].id} ({strategy}).[/green]"
-        )
-
-    asyncio.run(_run())
-
-
 @cli.command("ui")
 @click.option("--host", default=None, help="Bind host (defaults to server.host in wintermute.toml).")
 @click.option("--port", type=int, default=None, help="Bind port (defaults to server.port in wintermute.toml).")

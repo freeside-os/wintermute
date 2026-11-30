@@ -1,0 +1,171 @@
+"""Unit tests for Plan Mode gating and Project/Codebase Q&A (`ask` mode)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from app.application.ports import StageTurnResult
+from app.application.single_agent_service import _is_read_only_query
+from app.bootstrap.config import load_config
+from app.bootstrap.container import AppContainer, build_container
+from app.domain.cost import TokenUsage
+from app.domain.models import AgentRole, TaskStatus
+
+
+def _fake_dump(_ws: Path) -> dict[str, Any]:
+    return {"recipes": {}, "modules": {"docs": {"recipes": {}}, "git": {"recipes": {}}}}
+
+
+async def _build_container(tmp_path: Path, turn_runner: Any) -> AppContainer:
+    (tmp_path / "docs").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".wintermute").mkdir(parents=True, exist_ok=True)
+    default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
+    cfg = load_config(workspace_root=tmp_path, default_toml_path=default_toml)
+    container = build_container(cfg, turn_runner=turn_runner, dump_provider=_fake_dump)
+    await container.storage.initialize()
+    return container
+
+
+def test_read_only_query_detection_covers_project_questions() -> None:
+    assert _is_read_only_query("how does straylightd mount overlayfs?")
+    assert _is_read_only_query("where is create_pull_request defined?")
+    assert _is_read_only_query("why does pkg::verify check dest_dir?")
+    assert _is_read_only_query("does wintermute support session templates?")
+    assert not _is_read_only_query("fix the overlayfs mount bug in straylightd")
+    assert not _is_read_only_query("upgrade zlib to 1.3.1")
+
+
+@pytest.mark.asyncio
+async def test_plan_mode_blocks_dispatch_until_user_approves(tmp_path: Path) -> None:
+    seen: dict[str, Any] = {"premature_err": "", "revise_err": "", "dispatched_msg": ""}
+
+    async def turn_runner(ctx: dict[str, Any]) -> StageTurnResult:
+        role: AgentRole = ctx["role"]
+        usage = TokenUsage(prompt_tokens=100, candidate_tokens=50, total_tokens=150)
+        if role == AgentRole.ORCHESTRATOR and "PLAN MODE IS ACTIVE" in ctx.get("prompt", ""):
+            tools = {t.__name__: t for t in ctx.get("tools", ())}
+            dispatch = tools["dispatch_work_unit"]
+            icb = ctx["interaction_callback"]
+
+            # 1. Premature dispatch before approval must be blocked
+            seen["premature_err"] = await dispatch(
+                domain="docs", target="", prompt="Update docs"
+            )
+            assert "PLAN MODE" in seen["premature_err"]
+
+            # 2. If user replies "Revise plan", dispatch remains blocked
+            ans1 = await icb([{"question": "Plan: update docs. Approve?", "options": []}])
+            assert ans1 == ["Revise plan: include examples"]
+            seen["revise_err"] = await dispatch(
+                domain="docs", target="", prompt="Update docs"
+            )
+            assert "PLAN MODE" in seen["revise_err"]
+
+            # 3. Once user approves, dispatch succeeds
+            ans2 = await icb([{"question": "Revised plan: update docs + examples. Approve?", "options": []}])
+            assert ans2 == ["Approve plan and start implementation"]
+            seen["dispatched_msg"] = await dispatch(
+                domain="docs", target="", prompt="Update docs with examples"
+            )
+            assert seen["dispatched_msg"].startswith("Dispatched wu_")
+            return StageTurnResult(response_text="Plan approved and dispatched.", usage=usage)
+        if role == AgentRole.REVIEWER:
+            return StageTurnResult(response_text="LGTM", usage=usage, files_modified=False)
+        return StageTurnResult(response_text="Done", usage=usage, files_modified=False)
+
+    container = await _build_container(tmp_path, turn_runner)
+    answers_iter = iter(
+        [
+            ["Revise plan: include examples"],
+            ["Approve plan and start implementation"],
+        ]
+    )
+
+    async def _interact(_questions: list[dict[str, Any]]) -> list[str]:
+        return next(answers_iter)
+
+    res = await container.single_agent_service.execute_prompt(
+        "Update docs with examples",
+        mode="multi",
+        plan_mode=True,
+        use_worktree=False,
+        interaction_callback=_interact,
+    )
+    assert res.task.plan_mode is True
+    assert len(res.work_units) == 1
+    assert res.work_units[0].prompt == "Update docs with examples"
+
+
+@pytest.mark.asyncio
+async def test_ask_mode_runs_researcher_hydrogen_low_without_work_units(tmp_path: Path) -> None:
+    calls: list[dict[str, Any]] = []
+
+    async def turn_runner(ctx: dict[str, Any]) -> StageTurnResult:
+        calls.append(
+            {
+                "role": ctx["role"],
+                "model": ctx.get("model") or ctx.get("model_id"),
+                "thinking_level": ctx.get("thinking_level"),
+                "tool_names": [getattr(t, "__name__", "") for t in ctx.get("tools", ())],
+            }
+        )
+        usage = TokenUsage(prompt_tokens=80, candidate_tokens=40, total_tokens=120)
+        return StageTurnResult(
+            response_text="OverlayFS lower/upper layers are documented in `docs/architecture.md`.",
+            usage=usage,
+        )
+
+    container = await _build_container(tmp_path, turn_runner)
+    res = await container.single_agent_service.execute_prompt(
+        "How does Freeside configure /etc with OverlayFS?",
+        mode="ask",
+        use_worktree=False,
+    )
+    assert res.task.status == TaskStatus.IDLE, f"error={res.task.error_message} summary={res.summary}"
+    assert res.task.mode == "ask"
+    assert res.work_units == []
+    assert len(calls) == 1
+    assert container.config.agents["researcher"].model == "hydrogen"
+    assert container.config.agents["researcher"].thinking_level == "low"
+    assert calls[0]["role"] == AgentRole.RESEARCHER
+    assert "dispatch_work_unit" not in calls[0]["tool_names"]
+    assert "OverlayFS" in res.summary
+
+
+@pytest.mark.asyncio
+async def test_resume_session_sends_continue_prompt_when_prior_messages_exist(
+    tmp_path: Path,
+) -> None:
+    from app.domain.models import Task, TaskMessage
+
+    async def turn_runner(ctx: dict[str, Any]) -> StageTurnResult:
+        return StageTurnResult(
+            response_text="ok",
+            usage=TokenUsage(prompt_tokens=10, candidate_tokens=5, total_tokens=15),
+        )
+
+    container = await _build_container(tmp_path, turn_runner)
+    task = Task(
+        id="session_resume_1",
+        title="Paused session",
+        prompt="Original initial prompt",
+        status=TaskStatus.PAUSED,
+        mode="multi",
+    )
+    await container.storage.upsert_task(task)
+    await container.storage.append_task_message(
+        TaskMessage(
+            id="msg_1",
+            task_id=task.id,
+            sender="user",
+            content="Original initial prompt",
+        )
+    )
+    await container.scheduler.resume_session(task.id)
+    job = container.scheduler._queued_jobs.get(task.id)
+    assert job is not None
+    assert job.prompt != "Original initial prompt"
+    assert "Continue and resume" in job.prompt

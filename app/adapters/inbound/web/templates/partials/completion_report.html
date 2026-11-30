@@ -12,8 +12,16 @@
     {% if rep.branch %}
     <span class="wm-chip wm-mono" data-copy="{{ rep.branch }}" title="Click to copy branch">{{ ui.icon("branch", 12) }} {{ rep.branch }}</span>
     {% endif %}
-    {% if rep.landed %}
-    <span class="wm-chip wm-tone-ok"><span class="wm-dot"></span>Landed &amp; pushed to main</span>
+    {% if rep.pull_requests %}
+      {% for pr in rep.pull_requests %}
+      <a class="wm-chip wm-tone-ok" href="{{ pr.url }}" target="_blank" rel="noopener noreferrer" title="Open Pull Request">
+        {{ ui.icon("branch", 12) }} PR{% if pr.number %} #{{ pr.number }}{% endif %}{% if pr.repo %} ({{ pr.repo }}){% endif %}
+      </a>
+      {% endfor %}
+    {% elif rep.pr_url %}
+    <a class="wm-chip wm-tone-ok" href="{{ rep.pr_url }}" target="_blank" rel="noopener noreferrer" title="Open Pull Request">
+      {{ ui.icon("branch", 12) }} Pull Request
+    </a>
     {% elif rep.git and rep.git.ok and rep.git.has_changes %}
     <span class="wm-chip wm-tone-ok"><span class="wm-dot"></span>Pushed to session branch</span>
     {% elif rep.blockers %}

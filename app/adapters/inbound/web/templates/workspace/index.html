@@ -5,7 +5,7 @@
 <script type="application/json" id="wm-just-recipes">{{ recipes | tojson }}</script>
 
 <div class="wm-page" x-data='{
-       tab: (["repos", "packages", "just"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "repos"),
+       tab: (["repos", "packages", "prs", "just"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "repos"),
        recipes: JSON.parse(document.getElementById("wm-just-recipes").textContent || "[]"),
        moduleFilter: "",
        selectedRecipe: "{{ recipes[0].name if recipes else "" }}",
@@ -47,6 +47,8 @@
         hx-target="#workspace-repos" hx-swap="outerHTML">{{ ui.icon("refresh", 13) }} Refresh git</button>
       <button type="button" class="wm-btn-ghost wm-btn-sm" hx-get="/api/workspace/packages?partial=1"
         hx-target="#workspace-packages" hx-swap="outerHTML">{{ ui.icon("refresh", 13) }} Refresh packages</button>
+      <button type="button" class="wm-btn-ghost wm-btn-sm" hx-get="/api/workspace/prs?partial=1"
+        hx-target="#workspace-prs" hx-swap="outerHTML">{{ ui.icon("refresh", 13) }} Refresh PRs</button>
     </div>
   </div>
 
@@ -73,6 +75,10 @@
     <button type="button" class="wm-tab" role="tab" x-bind:aria-selected="tab === 'packages'"
       x-on:click="tab = 'packages'">
       Packages <span class="wm-count">{{ pkg_data.summary.total }}</span>
+    </button>
+    <button type="button" class="wm-tab" role="tab" x-bind:aria-selected="tab === 'prs'"
+      x-on:click="tab = 'prs'">
+      Open PRs <span id="ws-prs-count" class="wm-count">…</span>
     </button>
     <button type="button" class="wm-tab" role="tab" x-bind:aria-selected="tab === 'just'" x-on:click="tab = 'just'">
       Just runner <span class="wm-count">{{ recipes | length }}</span>
@@ -112,6 +118,12 @@
     </search>
 
     {% include "partials/workspace_packages.html" %}
+  </section>
+
+  <section x-show="tab === 'prs'" x-cloak>
+    <div id="workspace-prs" hx-get="/api/workspace/prs?partial=1" hx-trigger="load, wm:prs-refresh from:body" hx-swap="outerHTML">
+      <p class="wm-faint wm-small" style="padding: 1rem 0;">Loading open pull requests…</p>
+    </div>
   </section>
 
   <section x-show="tab === 'just'" x-cloak>

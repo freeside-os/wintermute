@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import string
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -301,6 +302,116 @@ class TelemetryConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class SessionTemplateArg:
+    """Argument definition for a parameterized session template."""
+
+    name: str
+    label: str
+    placeholder: str = ""
+    default: str | None = None
+    required: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "label": self.label,
+            "placeholder": self.placeholder,
+            "default": self.default,
+            "required": self.required,
+        }
+
+
+def _extract_template_vars(*texts: str | None) -> list[str]:
+    """Extract ordered, unique `{var}` placeholder names from template strings."""
+    seen: set[str] = set()
+    ordered: list[str] = []
+    formatter = string.Formatter()
+    for text in texts:
+        if not text:
+            continue
+        for _, field_name, _, _ in formatter.parse(text):
+            if not field_name:
+                continue
+            root_name = field_name.split(".", 1)[0].split("[", 1)[0].strip()
+            if root_name and root_name not in seen:
+                seen.add(root_name)
+                ordered.append(root_name)
+    return ordered
+
+
+@dataclass(frozen=True, slots=True)
+class SessionTemplate:
+    """Reusable parameterized session prompt & execution defaults."""
+
+    name: str
+    title: str
+    description: str = ""
+    prompt: str = ""
+    domain: str | None = None
+    target: str | None = None
+    pipeline_template: str | None = None
+    mode: str = "multi"
+    skills: tuple[str, ...] = ()
+    use_worktree: bool = True
+    fast_path: bool = False
+    plan_mode: bool = False
+    args: tuple[SessionTemplateArg, ...] = ()
+
+    def resolve_args(self, values: Mapping[str, Any] | None = None) -> dict[str, str]:
+        """Validate and resolve template arguments against defaults."""
+        provided = values or {}
+        resolved: dict[str, str] = {}
+        missing: list[str] = []
+        for arg in self.args:
+            raw = provided.get(arg.name)
+            val = str(raw).strip() if raw is not None else ""
+            if not val and arg.default is not None:
+                val = str(arg.default).strip()
+            if not val and arg.required:
+                missing.append(arg.name)
+            resolved[arg.name] = val
+        # Also pass through any extra provided keys for flexibility
+        for k, v in provided.items():
+            key = str(k).strip()
+            if key and key not in resolved and v is not None:
+                resolved[key] = str(v).strip()
+        if missing:
+            raise ValueError(
+                f"Missing required argument(s) for session template '{self.name}': {', '.join(missing)}"
+            )
+        return resolved
+
+    def render_prompt(self, values: Mapping[str, Any] | None = None) -> str:
+        """Render the prompt template with validated argument values."""
+        resolved = self.resolve_args(values)
+        return self.prompt.format_map(resolved).strip()
+
+    def render_optional(self, text: str | None, values: Mapping[str, Any] | None = None) -> str | None:
+        """Render an optional template field (e.g. `title` or `target`) if present."""
+        if not text:
+            return None
+        resolved = self.resolve_args(values)
+        return text.format_map(resolved).strip() or None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "title": self.title,
+            "description": self.description,
+            "prompt": self.prompt,
+            "domain": self.domain or "",
+            "target": self.target or "",
+            "pipeline_template": self.pipeline_template or "",
+            "mode": self.mode,
+            "skills": list(self.skills),
+            "use_worktree": self.use_worktree,
+            "fast_path": self.fast_path,
+            "plan_mode": self.plan_mode,
+            "args": [a.to_dict() for a in self.args],
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class NetworkConfig:
     enabled: bool = True
     timeout_seconds: float = 15.0
@@ -324,6 +435,7 @@ class WintermuteConfig:
     retry: RetrySettings = field(default_factory=RetrySettings)
     tool_output_max_tokens: int | None = 16_000
     skills: dict[str, SkillDefinition] = field(default_factory=dict)
+    session_templates: dict[str, SessionTemplate] = field(default_factory=dict)
     raw_data: dict[str, Any] = field(default_factory=dict)
     default_toml_path: Path = Path("wintermute/wintermute.toml")
     override_toml_path: Path = Path(".wintermute/config.toml")
@@ -820,6 +932,62 @@ def load_config(
 
     skills = _load_skills(workspace.skills_dirs)
 
+    sessions_raw = data.get("sessions", {})
+    raw_sess_templates = sessions_raw.get("templates", {}) if isinstance(sessions_raw, dict) else {}
+    session_templates: dict[str, SessionTemplate] = {}
+    if isinstance(raw_sess_templates, dict):
+        for tpl_name, tpl_dict in raw_sess_templates.items():
+            if not isinstance(tpl_dict, dict):
+                continue
+            prompt_tpl = str(tpl_dict.get("prompt") or "").strip()
+            if not prompt_tpl:
+                continue
+            title_tpl = str(tpl_dict.get("title") or tpl_name.replace("_", " ").title()).strip()
+            target_tpl = str(tpl_dict.get("target") or "").strip() or None
+            args_meta = tpl_dict.get("args", {})
+            if not isinstance(args_meta, dict):
+                args_meta = {}
+            var_names = _extract_template_vars(prompt_tpl, title_tpl, target_tpl)
+            for extra_var in args_meta:
+                if str(extra_var) not in var_names:
+                    var_names.append(str(extra_var))
+            parsed_args: list[SessionTemplateArg] = []
+            for vname in var_names:
+                meta = args_meta.get(vname, {})
+                if not isinstance(meta, dict):
+                    meta = {}
+                default_val = meta.get("default")
+                parsed_args.append(
+                    SessionTemplateArg(
+                        name=vname,
+                        label=str(meta.get("label") or vname.replace("_", " ").title()),
+                        placeholder=str(meta.get("placeholder") or ""),
+                        default=str(default_val) if default_val is not None else None,
+                        required=bool(meta.get("required", default_val is None)),
+                    )
+                )
+            raw_skills = tpl_dict.get("skills") or ()
+            tpl_skills = (
+                tuple(str(s).strip() for s in raw_skills if str(s).strip())
+                if isinstance(raw_skills, (list, tuple))
+                else ()
+            )
+            session_templates[str(tpl_name)] = SessionTemplate(
+                name=str(tpl_name),
+                title=title_tpl,
+                description=str(tpl_dict.get("description") or "").strip(),
+                prompt=prompt_tpl,
+                domain=str(tpl_dict.get("domain") or "").strip() or None,
+                target=target_tpl,
+                pipeline_template=str(tpl_dict.get("pipeline_template") or "").strip() or None,
+                mode=str(tpl_dict.get("mode") or "multi").strip().lower() or "multi",
+                skills=tpl_skills,
+                use_worktree=bool(tpl_dict.get("use_worktree", True)),
+                fast_path=bool(tpl_dict.get("fast_path", False)),
+                plan_mode=bool(tpl_dict.get("plan_mode", False)),
+                args=tuple(parsed_args),
+            )
+
     return WintermuteConfig(
         workspace=workspace,
         pipeline=pipeline,
@@ -834,6 +1002,7 @@ def load_config(
         retry=retry,
         tool_output_max_tokens=tool_output_max_tokens,
         skills=skills,
+        session_templates=session_templates,
         raw_data=data,
         default_toml_path=default_path,
         override_toml_path=override_path,

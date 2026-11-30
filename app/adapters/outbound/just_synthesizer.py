@@ -585,6 +585,7 @@ class JustToolSynthesizer(JustToolProviderPort):
         commit_verified_callback: Callable[..., Awaitable[str]] | None = None,
         status_callback: Callable[..., Awaitable[str]] | None = None,
         complete_session_callback: Callable[..., Awaitable[str]] | None = None,
+        create_pr_callback: Callable[..., Awaitable[str]] | None = None,
         event_callback: EventCallback | None = None,
     ) -> list[Callable[..., Any]]:
         specs = self.discover_recipes()
@@ -638,6 +639,12 @@ class JustToolSynthesizer(JustToolProviderPort):
                 "complete_session",
                 lambda: self._build_complete_session_tool(
                     complete_session_callback=complete_session_callback
+                ),
+            ),
+            (
+                "create_pull_request",
+                lambda: self._build_create_pr_tool(
+                    create_pr_callback=create_pr_callback
                 ),
             ),
             (
@@ -866,24 +873,47 @@ class JustToolSynthesizer(JustToolProviderPort):
             summary: str,
             highlights: str = "",
             follow_ups: str = "",
-            land_to_main: bool = False,
         ) -> str:
             """Submit the final structured session completion report (shown in the UI completion overlay).
 
-            Pass a concise executive `summary`, optional newline-separated `highlights`, optional
-            newline-separated `follow_ups`, and set `land_to_main=True` when the user explicitly requests
-            merging and pushing worktree changes directly onto `main` (`origin/main`).
+            Pass a concise executive `summary`, optional newline-separated `highlights`, and optional
+            newline-separated `follow_ups`.
             """
             if complete_session_callback is not None:
                 return await complete_session_callback(
                     summary=summary,
                     highlights=highlights,
                     follow_ups=follow_ups,
-                    land_to_main=bool(land_to_main),
                 )
             return f"Completion report recorded: {summary}"
 
         return complete_session
+
+    def _build_create_pr_tool(
+        self, create_pr_callback: Callable[..., Awaitable[str]] | None = None
+    ) -> Callable[..., Awaitable[str]]:
+        async def create_pull_request(
+            title: str,
+            body: str = "",
+            base: str = "main",
+            repo: str = "",
+        ) -> str:
+            """Push the session branch and open a GitHub Pull Request for modified repositories.
+
+            Requires `GITHUB_TOKEN` (or `GITHUB_PAT`) in `.env` or environment. Optionally pass
+            `repo` (e.g. `packages`, `wintermute`) to target a single sub-repository, otherwise opens
+            a PR for every sub-repository with commits on the session branch.
+            """
+            if create_pr_callback is not None:
+                return await create_pr_callback(
+                    title=title,
+                    body=body,
+                    base=base,
+                    repo=repo,
+                )
+            return "Pull request tool unavailable outside an active session."
+
+        return create_pull_request
 
     def _build_http_fetch_tool(
         self,

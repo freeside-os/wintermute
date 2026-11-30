@@ -1,4 +1,28 @@
 {% import "partials/_ui.html" as ui %}
+<div class="wm-collapsed-status" aria-label="Status indicators">
+  <button type="button"
+          class="wm-collapsed-badge {% if attention %}is-alert{% endif %}"
+          data-sidebar-expand
+          title="{% if attention %}{{ attention | length }} notification(s) need attention — click to expand{% else %}Inbox: all clear{% endif %}"
+          aria-label="Inbox notifications ({{ attention | length }})">
+    {{ ui.icon("inbox", 16) }}
+    {% if attention %}
+    <span class="wm-collapsed-count wm-tone-warn">{{ attention | length }}</span>
+    <span class="wm-collapsed-dot wm-pulse" aria-hidden="true"></span>
+    {% endif %}
+  </button>
+  {% if running or just_jobs %}
+  <button type="button"
+          class="wm-collapsed-badge is-running"
+          data-sidebar-expand
+          title="{{ (running | length) + (just_jobs | length) }} active runner(s) — click to expand"
+          aria-label="Active runners ({{ (running | length) + (just_jobs | length) }})">
+    {{ ui.icon("activity", 15) }}
+    <span class="wm-collapsed-count wm-tone-run">{{ (running | length) + (just_jobs | length) }}</span>
+  </button>
+  {% endif %}
+</div>
+
 <section class="wm-inbox" aria-label="Inbox">
   <h2 class="wm-side-label">
     {{ ui.icon("inbox", 13) }} Inbox

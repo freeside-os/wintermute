@@ -156,6 +156,7 @@ class SQLiteStorageAdapter(StoragePort):
                     max_usd REAL,
                     extra_usd_granted REAL NOT NULL DEFAULT 0.0,
                     review_gate INTEGER NOT NULL DEFAULT 0,
+                    plan_mode INTEGER NOT NULL DEFAULT 0,
                     pending_question TEXT,
                     review_summary TEXT,
                     completion_report_json TEXT,
@@ -311,6 +312,10 @@ class SQLiteStorageAdapter(StoragePort):
                 await conn.execute(
                     "ALTER TABLE tasks ADD COLUMN review_gate INTEGER NOT NULL DEFAULT 0"
                 )
+            if "plan_mode" not in t_cols:
+                await conn.execute(
+                    "ALTER TABLE tasks ADD COLUMN plan_mode INTEGER NOT NULL DEFAULT 0"
+                )
             if "completion_report_json" not in t_cols:
                 await conn.execute(
                     "ALTER TABLE tasks ADD COLUMN completion_report_json TEXT"
@@ -356,6 +361,7 @@ class SQLiteStorageAdapter(StoragePort):
             max_usd=row["max_usd"],
             extra_usd_granted=float(row["extra_usd_granted"]),
             review_gate=bool(row["review_gate"]) if "review_gate" in raw_keys else False,
+            plan_mode=bool(row["plan_mode"]) if "plan_mode" in raw_keys else False,
             pending_question=row["pending_question"],
             review_summary=row["review_summary"],
             completion_report=(
@@ -375,9 +381,9 @@ class SQLiteStorageAdapter(StoragePort):
                 INSERT INTO tasks (
                     id, title, prompt, status, mode, domain, target, pipeline_template,
                     conversation_id, worktree_path, branch_name, touched_repos_json,
-                    max_usd, extra_usd_granted, review_gate, pending_question, review_summary,
+                    max_usd, extra_usd_granted, review_gate, plan_mode, pending_question, review_summary,
                     completion_report_json, error_message, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     title=excluded.title,
                     prompt=excluded.prompt,
@@ -393,6 +399,7 @@ class SQLiteStorageAdapter(StoragePort):
                     max_usd=excluded.max_usd,
                     extra_usd_granted=excluded.extra_usd_granted,
                     review_gate=excluded.review_gate,
+                    plan_mode=excluded.plan_mode,
                     pending_question=excluded.pending_question,
                     review_summary=excluded.review_summary,
                     completion_report_json=excluded.completion_report_json,
@@ -415,6 +422,7 @@ class SQLiteStorageAdapter(StoragePort):
                     task.max_usd,
                     task.extra_usd_granted,
                     int(bool(task.review_gate)),
+                    int(bool(task.plan_mode)),
                     task.pending_question,
                     task.review_summary,
                     (

@@ -151,6 +151,7 @@ class Task:
     max_usd: float | None = None
     extra_usd_granted: float = 0.0
     review_gate: bool = False
+    plan_mode: bool = False
     pending_question: str | None = None
     review_summary: str | None = None
     completion_report: dict[str, Any] | None = None

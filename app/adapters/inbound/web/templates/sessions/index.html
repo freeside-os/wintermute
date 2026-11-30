@@ -72,7 +72,46 @@
   </div>
 </div>
 
-<dialog id="new-session-dialog" aria-labelledby="new-session-title">
+<script type="application/json" id="wm-session-templates">{{ session_templates | tojson }}</script>
+<dialog id="new-session-dialog" aria-labelledby="new-session-title"
+  x-data='{
+    templates: JSON.parse(document.getElementById("wm-session-templates").textContent || "[]"),
+    selectedName: "",
+    argValues: {},
+    domainVal: "",
+    modeVal: "multi",
+    pipelineVal: "",
+    worktreeVal: true,
+    fastPathVal: false,
+    planModeVal: false,
+    get currentTemplate() {
+      return this.templates.find(t => t.name === this.selectedName) || null;
+    },
+    onTemplateChange() {
+      const tpl = this.currentTemplate;
+      this.argValues = {};
+      if (!tpl) return;
+      for (const a of tpl.args || []) {
+        this.argValues[a.name] = a.default || "";
+      }
+      this.domainVal = tpl.domain || "";
+      this.modeVal = tpl.mode || "multi";
+      this.pipelineVal = tpl.pipeline_template || "";
+      this.worktreeVal = this.modeVal === "ask" ? false : (tpl.use_worktree !== false);
+      this.fastPathVal = !!tpl.fast_path;
+      this.planModeVal = !!tpl.plan_mode;
+    },
+    renderedPrompt() {
+      const tpl = this.currentTemplate;
+      if (!tpl) return "";
+      let out = tpl.prompt || "";
+      for (const a of tpl.args || []) {
+        const val = (this.argValues[a.name] || a.default || "").trim();
+        out = out.replaceAll("{" + a.name + "}", val || "<" + a.name + ">");
+      }
+      return out;
+    }
+  }'>
   <article>
     <header>
       <h2 id="new-session-title">New session</h2>
@@ -81,25 +120,67 @@
     </header>
     <form method="POST" action="/api/sessions" hx-post="/api/sessions">
       <input type="hidden" name="_csrf" value="{{ csrf_token }}">
-      <label for="ns-prompt">What should Wintermute do?</label>
-      <textarea id="ns-prompt" name="prompt" rows="4" required autofocus data-enter-submit="true"
-        placeholder="Describe the feature, package upgrade, CVE fix, or audit…"></textarea>
+
+      {% if session_templates %}
+      <div style="margin-block-end: 0.75rem;">
+        <label for="ns-session-template">Session template</label>
+        <select id="ns-session-template" name="session_template" x-model="selectedName" x-on:change="onTemplateChange()">
+          <option value="">Custom prompt</option>
+          {% for tpl in session_templates %}
+          <option value="{{ tpl.name }}">{{ tpl.title }}</option>
+          {% endfor %}
+        </select>
+        <p class="wm-small wm-muted" x-show="currentTemplate && currentTemplate.description" x-text="currentTemplate ? currentTemplate.description : ''" style="margin: 0.3rem 0 0;"></p>
+      </div>
+      {% endif %}
+
+      <div x-show="currentTemplate" x-cloak style="margin-block-end: 0.75rem;">
+        <template x-for="arg in (currentTemplate ? currentTemplate.args : [])" :key="arg.name">
+          <div style="margin-block-end: 0.55rem;">
+            <label :for="'ns-arg-' + arg.name" x-text="arg.label"></label>
+            <input :id="'ns-arg-' + arg.name"
+                   :name="'arg_' + arg.name"
+                   type="text"
+                   x-model="argValues[arg.name]"
+                   :placeholder="arg.placeholder || ''"
+                   :required="!!(currentTemplate && arg.required)"
+                   :disabled="!currentTemplate">
+          </div>
+        </template>
+        <p class="wm-small wm-muted" style="margin: 0.35rem 0 0;">
+          Prompt preview: <code class="wm-mono" x-text="renderedPrompt()"></code>
+        </p>
+      </div>
+
+      <div x-show="!currentTemplate">
+        <label for="ns-prompt">What should Wintermute do?</label>
+        <textarea id="ns-prompt" name="prompt" rows="4" :required="!currentTemplate" :disabled="!!currentTemplate" autofocus data-enter-submit="true"
+          placeholder="Describe the feature, package upgrade, CVE fix, or audit…"></textarea>
+      </div>
 
       <div class="wm-form-grid" style="margin-block-start: 0.75rem;">
         <div>
           <label for="ns-domain">Domain</label>
-          <select id="ns-domain" name="domain">
+          <select id="ns-domain" name="domain" x-model="domainVal">
             <option value="">Auto-detect</option>
             {% for d in domains %}<option value="{{ d }}">{{ d }}</option>{% endfor %}
           </select>
         </div>
         <div>
           <label for="ns-mode">Mode</label>
-          <select id="ns-mode" name="mode">
+          <select id="ns-mode" name="mode" x-model="modeVal" x-on:change="if (modeVal === 'ask') { worktreeVal = false; planModeVal = false; fastPathVal = false; }">
             <option value="multi" selected>multi — parallel work units</option>
             <option value="single">single — sequential</option>
+            <option value="ask">ask — Q&amp;A / explore codebase</option>
           </select>
         </div>
+      </div>
+
+      <div style="margin-block-start: 0.55rem;">
+        <label for="ns-plan-mode" style="display: inline-flex; align-items: center; gap: 0.45rem; font-size: 0.85rem; margin: 0;">
+          <input id="ns-plan-mode" name="plan_mode" type="checkbox" value="true" x-model="planModeVal" :disabled="modeVal === 'ask'">
+          Plan mode (elaborate &amp; approve plan before dispatching workers)
+        </label>
       </div>
 
       <details class="wm-disclosure">
@@ -115,7 +196,7 @@
           </div>
           <div>
             <label for="ns-template">Pipeline template</label>
-            <select id="ns-template" name="pipeline_template">
+            <select id="ns-template" name="pipeline_template" x-model="pipelineVal">
               <option value="">Auto-select</option>
               {% for tpl in templates %}<option value="{{ tpl }}">{{ tpl }}</option>{% endfor %}
             </select>
@@ -127,11 +208,9 @@
         </div>
         <fieldset>
           <legend class="visually-hidden">Execution options</legend>
-          <label for="ns-worktree"><input id="ns-worktree" name="use_worktree" type="checkbox" value="true" checked>
+          <label for="ns-worktree"><input id="ns-worktree" name="use_worktree" type="checkbox" value="true" x-model="worktreeVal">
             Isolate in an ephemeral git worktree</label>
-          <label for="ns-review"><input id="ns-review" name="review_gate" type="checkbox" value="true" checked> Pause
-            for review before landing</label>
-          <label for="ns-fast-path"><input id="ns-fast-path" name="fast_path" type="checkbox" value="true"> Fast-path
+          <label for="ns-fast-path"><input id="ns-fast-path" name="fast_path" type="checkbox" value="true" x-model="fastPathVal"> Fast-path
             (skip orchestrator)</label>
         </fieldset>
       </details>

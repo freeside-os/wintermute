@@ -53,6 +53,7 @@ Wintermute follows the **`agentskills.io`** specification (`name` + `description
 
 Wintermute relies on the **Google Antigravity SDK** (`google-antigravity`):
 - **Google AI Studio (default `gemini` provider):** Copy [../.env-example](../.env-example) to `.env` at the Freeside workspace root and set `GEMINI_API_KEY` (or export it in your shell). Wintermute loads `.env`, `.wintermute/.env`, and `wintermute/.env` automatically via `python-dotenv` without overriding variables already set in your shell.
+- **GitHub Pull Requests:** Set `GITHUB_TOKEN` (or `GITHUB_PAT`) in `.env` or your shell environment with Pull Requests write permissions so the orchestrator can open PRs for completed sessions via `create_pull_request`.
 - **Vertex AI (`provider = "vertex"` or `vertex = true`):**
   - *Standard Mode (ADC):* Run `gcloud auth application-default login` and set `project` / `location` on the model profile in [wintermute.toml](wintermute.toml).
   - *Express Mode:* Set `vertex = true` and `api_key_env` on the model profile.

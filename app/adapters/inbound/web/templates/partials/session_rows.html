@@ -20,6 +20,27 @@
   </td>
   <td class="wm-nowrap">
     {{ ui.status(s.status) }}
+    {% if s.pull_requests %}
+    <span class="wm-pr-popover">
+      <a class="wm-pr-trigger wm-tone-ok" href="{{ s.pull_requests[0].url }}" target="_blank" rel="noopener noreferrer"
+         aria-label="Pull requests ({{ s.pull_requests | length }})">
+        {{ ui.icon("pr", 13) }}
+        {% if s.pull_requests | length > 1 %}<span class="wm-pr-num">{{ s.pull_requests | length }}</span>{% endif %}
+      </a>
+      <span class="wm-pr-popover-menu" role="menu">
+        <span class="wm-pr-popover-head">Pull requests ({{ s.pull_requests | length }})</span>
+        {% for pr in s.pull_requests %}
+        <a href="{{ pr.url }}" target="_blank" rel="noopener noreferrer" role="menuitem">
+          {{ ui.icon("pr", 12) }}
+          <span class="wm-pr-link-label">
+            {% if pr.repo %}{{ pr.repo }}{% endif %}{% if pr.number %} #{{ pr.number }}{% endif %}{% if not pr.repo and not pr.number %}{{ pr.url }}{% endif %}
+          </span>
+          {% if pr.title %}<span class="wm-faint wm-truncate">{{ pr.title | compact(36) }}</span>{% endif %}
+        </a>
+        {% endfor %}
+      </span>
+    </span>
+    {% endif %}
     {% if s.active_owner == "running" %}<span class="wm-dot wm-pulse wm-tone-run" title="Executing now" style="margin-inline-start: 0.3rem;"></span>{% endif %}
   </td>
   <td class="wm-num">{{ s.work_unit_count or "–" }}</td>

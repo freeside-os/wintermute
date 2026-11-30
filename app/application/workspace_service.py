@@ -82,6 +82,24 @@ def _scan_built_tarballs_sync(output_dir: Path) -> dict[str, dict[str, Any]]:
     return built
 
 
+def _pkg_modified_iso(pkg_dir: Path, manifest_path: Path) -> str:
+    """Return the latest modification timestamp (UTC ISO-8601) among files in `pkg_dir`."""
+    latest_mtime = 0.0
+    try:
+        for child in pkg_dir.rglob("*"):
+            if child.is_file():
+                with contextlib.suppress(OSError):
+                    latest_mtime = max(latest_mtime, child.stat().st_mtime)
+    except OSError:
+        pass
+    if latest_mtime <= 0:
+        with contextlib.suppress(OSError):
+            latest_mtime = manifest_path.stat().st_mtime
+    if latest_mtime <= 0:
+        return ""
+    return datetime.fromtimestamp(latest_mtime, tz=UTC).isoformat(timespec="seconds")
+
+
 def _scan_packages_sync(workspace_root: Path) -> dict[str, Any]:
     """Read package manifests and match against built package tarballs."""
     src_dir = _resolve_packages_src_dir(workspace_root)
@@ -124,6 +142,7 @@ def _scan_packages_sync(workspace_root: Path) -> dict[str, Any]:
                 build_status = "built"
             else:
                 build_status = "outdated"
+            modified_at = _pkg_modified_iso(pkg_dir, manifest_path)
 
             packages.append(
                 {
@@ -132,6 +151,7 @@ def _scan_packages_sync(workspace_root: Path) -> dict[str, Any]:
                     "group": group,
                     "description": description,
                     "dependencies": dependencies,
+                    "modified_at": modified_at,
                     "built": is_built,
                     "built_version": built_version,
                     "built_release": built_info["release"] if built_info else None,
@@ -390,6 +410,83 @@ class WorkspaceService:
         if not coros:
             return []
         return list(await asyncio.gather(*coros))
+
+    async def get_open_pull_requests(
+        self,
+        *,
+        token: str | None = None,
+        transport: Any = None,
+    ) -> dict[str, Any]:
+        """Fetch open GitHub pull requests across the workspace root and sub-repositories."""
+        from app.adapters.outbound.github_pr import (
+            list_open_github_pull_requests,
+            parse_github_remote,
+            resolve_github_token,
+        )
+
+        resolved_token = token
+        token_configured = bool(resolved_token and resolved_token.strip())
+        if not token_configured:
+            try:
+                resolved_token = resolve_github_token()
+                token_configured = True
+            except RuntimeError:
+                resolved_token = None
+                token_configured = False
+
+        candidates: list[tuple[str, Path]] = []
+        if (self.workspace_root / ".git").exists():
+            candidates.append((self.workspace_root.name or "workspace", self.workspace_root))
+        for repo in self.config.workspace.sub_repos:
+            repo_dir = self.workspace_root / repo
+            if repo_dir.is_dir() and (repo_dir / ".git").exists():
+                candidates.append((repo, repo_dir))
+
+        seen_slugs: set[tuple[str, str]] = set()
+        targets: list[tuple[str, str, str]] = []
+        for name, repo_dir in candidates:
+            rc, out, _ = await _run_git(repo_dir, "remote", "get-url", "origin")
+            if rc != 0 or not out.strip():
+                continue
+            parsed = parse_github_remote(out.strip())
+            if parsed is None or parsed in seen_slugs:
+                continue
+            seen_slugs.add(parsed)
+            targets.append((name, parsed[0], parsed[1]))
+
+        async def _fetch_one(repo_name: str, owner: str, gh_repo: str) -> tuple[list[dict[str, Any]], str | None]:
+            try:
+                items = await list_open_github_pull_requests(
+                    owner=owner,
+                    repo=gh_repo,
+                    token=resolved_token,
+                    transport=transport,
+                )
+                for item in items:
+                    item["repo"] = repo_name
+                    item["github_repo"] = f"{owner}/{gh_repo}"
+                return items, None
+            except Exception as exc:
+                return [], f"{repo_name} ({owner}/{gh_repo}): {exc}"
+
+        all_prs: list[dict[str, Any]] = []
+        errors: list[str] = []
+        if targets:
+            results = await asyncio.gather(
+                *(_fetch_one(name, owner, gh_repo) for name, owner, gh_repo in targets)
+            )
+            for items, err in results:
+                all_prs.extend(items)
+                if err:
+                    errors.append(err)
+
+        all_prs.sort(key=lambda p: p.get("updated_at") or "", reverse=True)
+        return {
+            "pull_requests": all_prs,
+            "errors": errors,
+            "repos_checked": [name for name, _, _ in targets],
+            "token_configured": token_configured,
+        }
 
     async def get_packages(
         self,

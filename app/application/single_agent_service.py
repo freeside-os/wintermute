@@ -129,6 +129,18 @@ _READ_ONLY_QUERY_PREFIXES = (
     "check whether ",
     "what ",
     "which ",
+    "why ",
+    "where ",
+    "who ",
+    "can ",
+    "does ",
+    "do ",
+    "is ",
+    "are ",
+    "tell me ",
+    "describe ",
+    "compare ",
+    "find ",
     "list ",
     "show ",
     "inspect ",
@@ -156,7 +168,10 @@ def _strip_fast_path_prefix(prompt: str) -> tuple[str, bool]:
 def _is_read_only_query(lowered: str) -> bool:
     """Detect clearly read-only inspection queries so they skip file-edit stop gates."""
     stripped = lowered.strip()
-    if not any(stripped.startswith(prefix) for prefix in _READ_ONLY_QUERY_PREFIXES):
+    if not (
+        any(stripped.startswith(prefix) for prefix in _READ_ONLY_QUERY_PREFIXES)
+        or stripped.endswith("?")
+    ):
         return False
     return not bool(_MUTATION_VERBS_RE.search(stripped))
 
@@ -483,6 +498,7 @@ class SingleAgentService:
         fast_path: bool = False,
         mode: str | None = None,
         review_gate: bool | None = None,
+        plan_mode: bool | None = None,
         model_override: str | None = None,
         use_worktree: bool | None = None,
         event_callback: EventCallback | None = None,
@@ -513,10 +529,12 @@ class SingleAgentService:
             is_follow_up = True
             if effective_prompt and effective_prompt != task.prompt:
                 task.prompt = f"{task.prompt}\n\nFollow-up: {effective_prompt}"
-            if mode in {"single", "multi"}:
+            if mode in {"single", "multi", "ask"}:
                 task.mode = mode
             if review_gate is not None:
                 task.review_gate = bool(review_gate)
+            if plan_mode is not None:
+                task.plan_mode = bool(plan_mode) and task.mode != "ask"
             if (
                 not task.conversation_id
                 or len(task.conversation_id) < 32
@@ -528,7 +546,7 @@ class SingleAgentService:
             task.updated_at = utcnow_iso()
             await self._storage.upsert_task(task)
         else:
-            resolved_mode = mode if mode in {"single", "multi"} else "single"
+            resolved_mode = mode if mode in {"single", "multi", "ask"} else "single"
             task = Task(
                 id=new_id("session"),
                 title=effective_prompt.splitlines()[0][:100] or "Wintermute Session",
@@ -540,6 +558,7 @@ class SingleAgentService:
                 pipeline_template=route.pipeline_template,
                 conversation_id=new_conversation_id(),
                 review_gate=bool(review_gate) if review_gate is not None else False,
+                plan_mode=bool(plan_mode) and resolved_mode != "ask",
                 touched_repos=(
                     [route.domain] if route.domain in self._config.workspace.sub_repos else []
                 ),
@@ -562,7 +581,11 @@ class SingleAgentService:
             event_callback=event_callback,
         )
 
-        mode_label = "fast_path" if route.is_fast_path else "swarm"
+        mode_label = (
+            "ask"
+            if task.mode == "ask"
+            else ("fast_path" if (route.is_fast_path and not task.plan_mode) else "swarm")
+        )
         tracer = get_tracer()
         with tracer.start_as_current_span("wintermute.session.turn") as span:
             span.set_attribute("wintermute.task_id", task.id)
@@ -577,7 +600,18 @@ class SingleAgentService:
                 span.set_attribute("wintermute.skills", ",".join(route.skills))
             t0 = time.perf_counter()
             try:
-                if route.is_fast_path:
+                if task.mode == "ask":
+                    work_units, stage_history, completed, summary = await self._execute_ask_path(
+                        task,
+                        route,
+                        event_callback,
+                        turn_prompt=effective_prompt,
+                        is_follow_up=is_follow_up,
+                        model_override=model_override,
+                        use_worktree=use_worktree,
+                        interaction_callback=wrapped_interaction,
+                    )
+                elif route.is_fast_path and not task.plan_mode:
                     work_units, stage_history, completed, summary = await self._execute_fast_path(
                         task,
                         route,
@@ -1144,6 +1178,7 @@ class SingleAgentService:
         default_complexity: str = "simple",
         default_skills: Sequence[str] = (),
         fast_path_ids: set[str] | None = None,
+        plan_state: dict[str, bool] | None = None,
     ) -> Any:
         async def _on_dispatch(
             *,
@@ -1155,6 +1190,11 @@ class SingleAgentService:
             prompt: str = "",
             fast_path: bool = False,
         ) -> str:
+            if plan_state is not None and not plan_state.get("approved", False):
+                return (
+                    "PLAN MODE: You must first present your implementation plan and obtain "
+                    "user approval via `ask_question` before dispatching any WorkUnits."
+                )
             normalized_target = normalize_work_unit_target(domain, target)
             eff_complexity = complexity or default_complexity
             resolved_tpl_name = (
@@ -1237,13 +1277,11 @@ class SingleAgentService:
             summary: str,
             highlights: str = "",
             follow_ups: str = "",
-            land_to_main: bool = False,
         ) -> str:
             clean_summary = (summary or "").strip() or "Session completed."
             report_holder["summary"] = clean_summary
             report_holder["highlights"] = _parse_report_bullets(highlights)
             report_holder["follow_ups"] = _parse_report_bullets(follow_ups)
-            report_holder["land_to_main"] = bool(land_to_main)
             git_check, push_results = await self._verify_and_push_worktree(
                 task.id, auto_push=True
             )
@@ -1271,17 +1309,143 @@ class SingleAgentService:
                     + "\n- ".join(blockers)
                 )
             branch = task.branch_name or f"wintermute/{task.id}"
-            if land_to_main or not task.review_gate:
+            prs = report_holder.get("pull_requests") or []
+            if prs:
+                pr_links = ", ".join(pr["url"] for pr in prs if pr.get("url"))
                 return (
-                    f"Completion report recorded. All changes are committed on `{branch}` "
-                    "and will be automatically merged and pushed to `origin/main` as this turn finalizes."
+                    f"Completion report recorded. Changes are pushed to `origin/{branch}` "
+                    f"with Pull Request(s): {pr_links}"
                 )
             return (
-                f"Completion report recorded. All changes are committed and pushed to `origin/{branch}` "
-                "(awaiting Approve & Land to merge into `main`)."
+                f"Completion report recorded. All changes are committed and pushed to `origin/{branch}`."
             )
 
         return _on_complete
+
+    def _make_create_pr_callback(
+        self,
+        task: Task,
+        *,
+        report_holder: dict[str, Any],
+        event_callback: EventCallback | None = None,
+    ) -> Any:
+        async def _on_create_pr(
+            *,
+            title: str,
+            body: str = "",
+            base: str = "main",
+            repo: str = "",
+        ) -> str:
+            from app.adapters.outbound.github_pr import (
+                create_github_pull_request,
+                parse_github_remote,
+                resolve_github_token,
+            )
+
+            try:
+                token = resolve_github_token()
+            except RuntimeError as exc:
+                return f"Cannot create pull request: {exc}"
+
+            git_check, _ = await self._verify_and_push_worktree(
+                task.id, auto_push=True
+            )
+            if git_check.get("blockers"):
+                return (
+                    "Cannot create pull request until git blockers are resolved:\n- "
+                    + "\n- ".join(git_check["blockers"])
+                )
+
+            target_filter = (repo or "").strip()
+            repos_with_commits = [
+                r
+                for r in git_check.get("repos", [])
+                if r.get("commits")
+                and (not target_filter or r.get("repo") == target_filter)
+            ]
+            if not repos_with_commits:
+                return "No committed changes found on the session branch to open a pull request."
+
+            wt_root = Path(task.worktree_path) if task.worktree_path else self._config.workspace.workspace_root
+            created_prs: list[dict[str, Any]] = list(
+                report_holder.get("pull_requests") or []
+            )
+            seen_urls = {p.get("url") for p in created_prs if p.get("url")}
+            new_messages: list[str] = []
+            errors: list[str] = []
+
+            for r in repos_with_commits:
+                repo_name = str(r.get("repo") or "")
+                branch = str(r.get("branch") or task.branch_name or f"wintermute/{task.id}")
+                repo_dir = wt_root if repo_name in ("", "workspace") else wt_root / repo_name
+                proc = await asyncio.create_subprocess_exec(
+                    "git",
+                    "-C",
+                    str(repo_dir),
+                    "remote",
+                    "get-url",
+                    "origin",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                out_b, err_b = await proc.communicate()
+                if proc.returncode != 0:
+                    errors.append(
+                        f"{repo_name}: failed to read origin remote ({err_b.decode('utf-8', errors='replace').strip()})"
+                    )
+                    continue
+                remote_url = out_b.decode("utf-8", errors="replace").strip()
+                parsed = parse_github_remote(remote_url)
+                if parsed is None:
+                    errors.append(
+                        f"{repo_name}: origin remote '{remote_url}' is not a GitHub URL"
+                    )
+                    continue
+                owner, gh_repo = parsed
+                try:
+                    pr = await create_github_pull_request(
+                        owner=owner,
+                        repo=gh_repo,
+                        title=title,
+                        body=body,
+                        head=branch,
+                        base=(base or "main").strip() or "main",
+                        token=token,
+                    )
+                except Exception as exc:
+                    errors.append(f"{repo_name}: {exc}")
+                    continue
+
+                entry = {
+                    "repo": repo_name,
+                    "owner": owner,
+                    "gh_repo": gh_repo,
+                    "url": pr["url"],
+                    "number": pr["number"],
+                    "title": pr["title"],
+                    "branch": branch,
+                    "base": (base or "main").strip() or "main",
+                    "existing": bool(pr.get("existing")),
+                }
+                if entry["url"] and entry["url"] not in seen_urls:
+                    created_prs.append(entry)
+                    seen_urls.add(entry["url"])
+                status_word = "Existing PR" if entry["existing"] else "Created PR"
+                new_messages.append(
+                    f"{status_word} for {repo_name} (#{entry['number']}): {entry['url']}"
+                )
+                if event_callback is not None:
+                    event_callback("PULL_REQUEST_CREATED", entry)
+
+            report_holder["pull_requests"] = created_prs
+            if errors and not new_messages:
+                return "Pull request creation failed:\n- " + "\n- ".join(errors)
+            summary_lines = list(new_messages)
+            if errors:
+                summary_lines.append("Errors:\n- " + "\n- ".join(errors))
+            return "\n".join(summary_lines)
+
+        return _on_create_pr
 
     async def _verify_and_push_worktree(
         self, task_id: str, *, auto_push: bool = True
@@ -1340,7 +1504,7 @@ class SingleAgentService:
         push_results: Sequence[dict[str, Any]] = (),
         coordinator_report: dict[str, Any] | None = None,
         blockers: Sequence[str] = (),
-        landed: bool = False,
+        pull_requests: Sequence[dict[str, Any]] = (),
     ) -> dict[str, Any]:
         total_usd, usage, _, per_wu_costs, _ = await self.get_task_detailed_cost_breakdown(
             task.id
@@ -1377,6 +1541,12 @@ class SingleAgentService:
                 }
             )
 
+        prs = list(pull_requests)
+        if not prs and coordinator_report and coordinator_report.get("pull_requests"):
+            prs = list(coordinator_report["pull_requests"])
+        elif not prs and task.completion_report and task.completion_report.get("pull_requests"):
+            prs = list(task.completion_report["pull_requests"])
+
         return {
             "generated_at": utcnow_iso(),
             "status": task.status.value,
@@ -1388,7 +1558,8 @@ class SingleAgentService:
             if coordinator_report
             else [],
             "branch": task.branch_name or f"wintermute/{task.id}",
-            "landed": landed,
+            "pull_requests": prs,
+            "pr_url": str(prs[0].get("url") or "") if prs else "",
             "git": git_check,
             "push_results": list(push_results),
             "work_units": wu_rows,
@@ -1658,6 +1829,62 @@ class SingleAgentService:
 
         return _on_commit_verified
 
+    async def _execute_ask_path(
+        self,
+        task: Task,
+        route: RequestRoute,
+        event_callback: EventCallback | None,
+        *,
+        turn_prompt: str | None = None,
+        is_follow_up: bool = False,
+        model_override: str | None = None,
+        use_worktree: bool | None = None,
+        interaction_callback: InteractionCallback | None = None,
+    ) -> tuple[list[WorkUnit], list[str], bool, str]:
+        """Answer project/codebase questions read-only using the Researcher agent (hydrogen/low)."""
+        if event_callback:
+            event_callback(
+                "route",
+                {
+                    "mode": "ask",
+                    "domains": route.sub_domains,
+                    "pipeline_template": "researcher_qa",
+                },
+            )
+        msg = (turn_prompt or task.prompt).strip()
+        repos = ", ".join(self._config.workspace.sub_repos) or "bootstrap, docs, fstools, installer, packages, straylight, wintermute"
+        if is_follow_up:
+            prompt = (
+                f"User follow-up question about the Freeside project/codebase:\n{msg}\n\n"
+                "Answer concisely and accurately using read-only codebase/docs inspection, citing "
+                "exact relative file paths and symbol names. Do not modify files."
+            )
+        else:
+            prompt = (
+                f"User question about the Freeside project/codebase (workspace sub-repos: {repos}):\n{msg}\n\n"
+                "Inspect the relevant source files and documentation (`docs/`, sub-repo code, manifests, "
+                "or memory) read-only using `search_directory`, `find_file`, `view_file`, `list_directory`, "
+                "`search_memory`, or `@read_only` tools. Provide a clear, grounded answer citing exact "
+                "relative file paths and symbol names. Do not modify any files."
+            )
+        answer_text = await self._invoke_orchestrator_turn(
+            task,
+            role=AgentRole.RESEARCHER,
+            stage_name="researcher_qa",
+            domain=route.domain,
+            prompt=prompt,
+            model_override=model_override,
+            conversation_id=task.conversation_id,
+            persist_conversation_id=True,
+            is_follow_up=is_follow_up,
+            use_worktree=False if use_worktree is None else use_worktree,
+            interaction_callback=interaction_callback,
+            event_callback=event_callback,
+        )
+        summary = answer_text.strip() or "No answer generated."
+        await self._finalize_task_status(task, [], summary)
+        return [], ["researcher_qa"], task.status == TaskStatus.COMPLETED, summary
+
     async def _execute_swarm_path(
         self,
         task: Task,
@@ -1706,17 +1933,39 @@ class SingleAgentService:
             report_holder=coordinator_report,
             event_callback=event_callback,
         )
+        on_create_pr = self._make_create_pr_callback(
+            task,
+            report_holder=coordinator_report,
+            event_callback=event_callback,
+        )
 
         # On a fresh turn (no pending paused WorkUnits waiting to resume), let the unified
         # Orchestrator converse, research, plan, and dispatch single or batched WorkUnits.
         if not queued_units or is_follow_up:
             dispatched_this_turn: list[WorkUnit] = []
+            require_plan_approval = bool(task.plan_mode) and not existing and not is_follow_up
+            plan_state: dict[str, bool] | None = (
+                {"approved": False} if require_plan_approval else None
+            )
+            turn_interaction = interaction_callback
+            if plan_state is not None and interaction_callback is not None:
+                async def _plan_aware_interaction(questions: list[dict[str, Any]]) -> list[str]:
+                    answers = await interaction_callback(questions)
+                    if answers and not any(
+                        str(a).strip().lower().startswith("revise") for a in answers
+                    ):
+                        plan_state["approved"] = True
+                    return answers
+
+                turn_interaction = _plan_aware_interaction
+
             on_dispatch = self._make_dispatch_collector(
                 task,
                 dispatched_this_turn,
                 default_complexity=route.complexity,
                 default_skills=route.skills,
                 fast_path_ids=fast_path_ids,
+                plan_state=plan_state,
             )
             halted_reasons: list[dict[str, str]] = []
 
@@ -1732,9 +1981,10 @@ class SingleAgentService:
                 commit_verified_callback=on_commit_verified,
                 status_callback=on_status,
                 complete_session_callback=on_complete_session,
+                create_pr_callback=on_create_pr,
                 model_override=model_override,
                 use_worktree=use_worktree,
-                interaction_callback=interaction_callback,
+                interaction_callback=turn_interaction,
                 event_callback=event_callback,
                 halted_reasons=halted_reasons,
             )
@@ -1801,6 +2051,42 @@ class SingleAgentService:
             combined_summary = f"{base_summary}\n\n{ledger_report}"
         else:
             combined_summary = base_summary
+
+        # Once all WorkUnits complete in a worktree session, give the orchestrator a wrap-up
+        # turn (if it has not already submitted a completion report) to open a PR and finalize.
+        if (
+            all_completed
+            and task.status != TaskStatus.PAUSED_BUDGET
+            and use_worktree is not False
+            and not coordinator_report.get("summary")
+        ):
+            stage_history.append("orchestrator_wrap_up")
+            wrap_prompt = (
+                "All WorkUnits in this session have completed.\n"
+                "Verify the Worktree Git Status, call `create_pull_request(title=..., body=...)` "
+                "if there are committed changes to push the session branch and open a GitHub PR, "
+                "and then call `complete_session(summary=..., highlights=..., follow_ups=...)` "
+                "to record the final completion report."
+            )
+            wrap_text = await self._run_orchestrator_turn(
+                task,
+                route,
+                turn_prompt=wrap_prompt,
+                is_follow_up=True,
+                existing_work_units=all_work_units,
+                resolve_callback=on_resolve,
+                commit_verified_callback=on_commit_verified,
+                status_callback=on_status,
+                complete_session_callback=on_complete_session,
+                create_pr_callback=on_create_pr,
+                model_override=model_override,
+                use_worktree=use_worktree,
+                interaction_callback=interaction_callback,
+                event_callback=event_callback,
+            )
+            if wrap_text and wrap_text.strip() and not coordinator_report.get("summary"):
+                combined_summary = f"{wrap_text.strip()}\n\n{ledger_report}" if all_work_units else wrap_text.strip()
+
         await self._finalize_task_status(
             task,
             outcomes,
@@ -1824,6 +2110,7 @@ class SingleAgentService:
         commit_verified_callback: Any = None,
         status_callback: Any = None,
         complete_session_callback: Any = None,
+        create_pr_callback: Any = None,
         model_override: str | None = None,
         thinking_level_override: str | None = None,
         conversation_id: str | None = None,
@@ -1861,6 +2148,7 @@ class SingleAgentService:
                 commit_verified_callback=commit_verified_callback,
                 status_callback=status_callback,
                 complete_session_callback=complete_session_callback,
+                create_pr_callback=create_pr_callback,
                 event_callback=event_callback,
             )
         )
@@ -2035,6 +2323,7 @@ class SingleAgentService:
         commit_verified_callback: Any = None,
         status_callback: Any = None,
         complete_session_callback: Any = None,
+        create_pr_callback: Any = None,
         model_override: str | None = None,
         use_worktree: bool | None = None,
         interaction_callback: InteractionCallback | None = None,
@@ -2066,18 +2355,31 @@ class SingleAgentService:
                 f"`resolve_work_unit(summary=..., work_unit_id=...)` if confirming an escalated WorkUnit requires no changes, "
                 f"call `commit_verified_work_unit(summary=..., work_unit_id=..., commit_message=...)` if valid uncommitted edits "
                 f"already exist in the worktree and need validation + commit, "
-                f"call `complete_session(summary=..., highlights=..., follow_ups=..., land_to_main=True|False)` when wrapping up "
-                f"the session (set `land_to_main=True` if the user asked to commit/land and push all changes to `main`), "
+                f"call `create_pull_request(title=..., body=..., base=\"main\")` to push the session branch and open a GitHub PR, "
+                f"call `complete_session(summary=..., highlights=..., follow_ups=...)` when wrapping up the session, "
                 f"or call `dispatch_work_units(units_json=...)` / `dispatch_work_unit(..., fast_path=True|False)` when ready to execute work."
             )
         else:
+            plan_block = ""
+            if task.plan_mode and not existing_work_units:
+                plan_block = (
+                    "\n\nPLAN MODE IS ACTIVE:\n"
+                    "1. First inspect the relevant codebase/packages read-only (`@read_only` tools, "
+                    "`just_pkg_check_updates`, `search_memory`, or `researcher` via `invoke_subagent`).\n"
+                    "2. Elaborate a concrete, actionable implementation plan (scope, target repos/packages, "
+                    "proposed `WorkUnit`s, pipeline templates, and risks).\n"
+                    "3. Call `ask_question` to present the plan summary and ask for explicit approval "
+                    "(include options like `\"Approve plan and start implementation\"` and `\"Revise plan\"`).\n"
+                    "4. Do NOT call `dispatch_work_unit` or `dispatch_work_units` until the user approves the plan. "
+                    "Once approved, dispatch the planned `WorkUnit`s immediately."
+                )
             prompt = (
                 f"Session task ask (detected domains: {', '.join(route.sub_domains)}, "
-                f"suggested pipeline: {route.pipeline_template}, complexity: {route.complexity}):\n{msg}{ledger_context}\n\n"
+                f"suggested pipeline: {route.pipeline_template}, complexity: {route.complexity}):\n{msg}{ledger_context}{plan_block}\n\n"
                 f"You are the unified Root Orchestrator for this session:\n"
                 f"- If this is a question, status check, or discussion, inspect concisely (or invoke `researcher` "
                 f"for broad reads) and reply directly without dispatching.\n"
-                f"- If it is a clear single-unit ask ready to execute, call `dispatch_work_unit(..., fast_path=True)`.\n"
+                f"- If it is a clear single-unit ask ready to execute (and not in Plan Mode), call `dispatch_work_unit(..., fast_path=True)`.\n"
                 f"- For package-group upgrade requests, ALWAYS run `just_pkg_check_updates(group=...)` first to discover "
                 f"all outdated packages in 1 call (never read manifests or scrape URLs one-by-one), then dispatch all "
                 f"outdated packages in 1 call via `dispatch_work_units(units_json=..., default_domain=\"packages\", "
@@ -2097,6 +2399,7 @@ class SingleAgentService:
             commit_verified_callback=commit_verified_callback,
             status_callback=status_callback,
             complete_session_callback=complete_session_callback,
+            create_pr_callback=create_pr_callback,
             model_override=model_override,
             conversation_id=task.conversation_id,
             persist_conversation_id=True,
@@ -2235,7 +2538,6 @@ class SingleAgentService:
                 push_results=push_results,
                 coordinator_report=coordinator_report,
                 blockers=halt_blockers,
-                landed=False,
             )
         elif not outcomes or all(o.completed for o in outcomes):
             should_check_git = is_worktree_session and (
@@ -2249,7 +2551,7 @@ class SingleAgentService:
             has_committed_or_dirty = bool(git_check.get("has_changes")) or any(
                 bool(o.work_unit.commit_sha) for o in outcomes
             )
-            if not has_committed_or_dirty and outcomes and is_worktree_session and task.review_gate:
+            if not has_committed_or_dirty and outcomes and is_worktree_session:
                 try:
                     diffs = await self._worktree.get_structured_diff(task.id)
                     has_committed_or_dirty = any(
@@ -2265,71 +2567,8 @@ class SingleAgentService:
                         f"WorkUnit {wu.id} ({wu.domain}/{wu.target or 'general'}) is {wu.status}"
                     )
 
-            landed = False
-            force_land = bool(coordinator_report and coordinator_report.get("land_to_main"))
-            should_auto_land = (
-                is_worktree_session
-                and has_committed_or_dirty
-                and not blockers
-                and (force_land or not task.review_gate)
-            )
-            if should_auto_land:
-                merge_fn = getattr(self._worktree, "merge_worktree", None)
-                push_main_fn = getattr(self._worktree, "push_main", None)
-                if merge_fn is not None:
-                    try:
-                        merge_outcomes = await merge_fn(task.id, strategy="ff")
-                    except Exception as exc:
-                        merge_outcomes = [
-                            {"repo": "worktree", "merged": False, "skipped": False, "message": str(exc)}
-                        ]
-                    merge_failures = [
-                        r for r in merge_outcomes if not r.get("merged") and not r.get("skipped")
-                    ]
-                    if merge_failures:
-                        for mf in merge_failures:
-                            blockers.append(
-                                f"{mf.get('repo')}: merge into main failed ({mf.get('message')})"
-                            )
-                    else:
-                        merged_repos = [r["repo"] for r in merge_outcomes if r.get("merged")]
-                        main_push_failures: list[dict[str, Any]] = []
-                        if merged_repos and push_main_fn is not None:
-                            try:
-                                main_push_res = await push_main_fn(task.id, merged_repos)
-                            except Exception as exc:
-                                main_push_res = [
-                                    {
-                                        "repo": "worktree",
-                                        "branch": "main",
-                                        "remote": "origin",
-                                        "pushed": False,
-                                        "skipped": False,
-                                        "message": str(exc),
-                                    }
-                                ]
-                            push_results.extend(main_push_res)
-                            main_push_failures = [
-                                r
-                                for r in main_push_res
-                                if not r.get("pushed") and not r.get("skipped")
-                            ]
-                        if main_push_failures:
-                            for pf in main_push_failures:
-                                blockers.append(
-                                    f"{pf.get('repo')}: push main to origin failed ({pf.get('message')})"
-                                )
-                        elif merged_repos or all(r.get("skipped") for r in merge_outcomes):
-                            landed = True
-                            promote_fn = getattr(self._worktree, "promote_built_packages", None)
-                            if promote_fn is not None:
-                                try:
-                                    await promote_fn(task.id)
-                                except Exception:
-                                    pass
-
             if blockers and (outcomes or has_committed_or_dirty or coordinator_report):
-                # Hard completion gate: never mark COMPLETED or READY_FOR_REVIEW while dirty files,
+                # Hard completion gate: never mark COMPLETED while dirty files,
                 # unpushed commits, or unfinished WorkUnits remain.
                 task.status = TaskStatus.BLOCKED
                 task.review_summary = summary[:2000]
@@ -2337,10 +2576,6 @@ class SingleAgentService:
                     "Completion blocked until all changes are committed and pushed: "
                     + "; ".join(blockers[:4])
                 )
-            elif task.review_gate and not force_land and is_worktree_session and has_committed_or_dirty:
-                task.status = TaskStatus.READY_FOR_REVIEW
-                task.review_summary = summary[:2000]
-                task.error_message = None
             elif not outcomes and not all_work_units and not coordinator_report and not has_committed_or_dirty:
                 # Conversational / Q&A / open planning turn without WorkUnit execution or explicit completion.
                 task.status = TaskStatus.IDLE
@@ -2360,7 +2595,6 @@ class SingleAgentService:
                     push_results=push_results,
                     coordinator_report=coordinator_report,
                     blockers=blockers,
-                    landed=landed,
                 )
         else:
             task.status = TaskStatus.FAILED
@@ -2383,7 +2617,6 @@ class SingleAgentService:
                 push_results=push_results,
                 coordinator_report=coordinator_report,
                 blockers=blockers,
-                landed=False,
             )
 
         task.updated_at = utcnow_iso()
@@ -2402,152 +2635,6 @@ class SingleAgentService:
                 },
             )
         )
-
-    async def approve_and_land(
-        self,
-        task_id: str,
-        *,
-        strategy: str = "ff",
-        cleanup_worktree: bool = True,
-    ) -> dict[str, Any]:
-        """Verify clean worktree, merge session branches into main, push main to origin, and finalize COMPLETED."""
-        task = await self.resolve_session(task_id)
-        if task.status == TaskStatus.CANCELLED:
-            raise ValueError(
-                f"Cannot approve session '{task.id}' in terminal status {task.status.value}."
-            )
-        merge_results: list[dict[str, Any]] = []
-        push_results: list[dict[str, Any]] = []
-        promoted_packages: dict[str, Any] = {"promoted": [], "pruned": [], "errors": []}
-        git_check: dict[str, Any] = {
-            "ok": True,
-            "has_changes": False,
-            "dirty_repos": [],
-            "unpushed_repos": [],
-            "repos": [],
-            "blockers": [],
-        }
-        if (
-            task.worktree_path
-            and Path(task.worktree_path).resolve()
-            != self._config.workspace.workspace_root.resolve()
-        ):
-            git_check, _ = await self._verify_and_push_worktree(
-                task.id, auto_push=False
-            )
-            if git_check.get("dirty_repos"):
-                dirty_blockers = [
-                    b for b in git_check.get("blockers", []) if "uncommitted" in b
-                ]
-                detail = "; ".join(dirty_blockers) or ", ".join(git_check["dirty_repos"])
-                raise RuntimeError(
-                    f"Cannot approve & land while uncommitted changes exist in worktree: {detail}"
-                )
-
-            merge_results = await self._worktree.merge_worktree(task.id, strategy=strategy)
-            failures = [
-                r for r in merge_results if not r.get("merged") and not r.get("skipped")
-            ]
-            if failures:
-                detail = "; ".join(f"{r['repo']}: {r['message']}" for r in failures)
-                await self._storage.append_event(
-                    TaskEvent(
-                        id=new_id("evt"),
-                        task_id=task.id,
-                        source="single_agent_service",
-                        event_type="TASK_MERGE_FAILED",
-                        content=detail,
-                        metadata={"strategy": strategy, "results": merge_results},
-                    )
-                )
-                raise RuntimeError(f"Merge failed ({strategy}): {detail}")
-
-            merged_repos = [r["repo"] for r in merge_results if r.get("merged")]
-            push_main_fn = getattr(self._worktree, "push_main", None)
-            if merged_repos and push_main_fn is not None:
-                push_results = await push_main_fn(task.id, merged_repos)
-                push_failures = [
-                    r for r in push_results if not r.get("pushed") and not r.get("skipped")
-                ]
-                if push_failures:
-                    detail = "; ".join(
-                        f"{r['repo']}: {r['message']}" for r in push_failures
-                    )
-                    await self._storage.append_event(
-                        TaskEvent(
-                            id=new_id("evt"),
-                            task_id=task.id,
-                            source="single_agent_service",
-                            event_type="TASK_PUSH_FAILED",
-                            content=detail,
-                            metadata={"results": push_results},
-                        )
-                    )
-                    raise RuntimeError(f"Push to origin failed: {detail}")
-
-            promoted_packages: dict[str, Any] = {"promoted": [], "pruned": [], "errors": []}
-            promote_fn = getattr(self._worktree, "promote_built_packages", None)
-            if promote_fn is not None:
-                try:
-                    promoted_packages = await promote_fn(task.id)
-                except Exception as exc:
-                    promoted_packages = {"promoted": [], "pruned": [], "errors": [str(exc)]}
-
-            if cleanup_worktree:
-                await self._worktree.cleanup_worktree(task.id, delete_branch=True)
-                task.worktree_path = None
-
-        task.status = TaskStatus.COMPLETED
-        task.error_message = None
-        all_wus = await self._storage.list_work_units(task.id)
-        existing_report = task.completion_report or {}
-        # Mark repos in report as pushed & clean after landing
-        for r in git_check.get("repos", []):
-            r["pushed"] = True
-            r["unpushed_count"] = 0
-        git_check["ok"] = True
-        git_check["unpushed_repos"] = []
-        git_check["blockers"] = []
-        task.completion_report = await self._build_completion_report(
-            task,
-            summary=existing_report.get("summary")
-            or task.review_summary
-            or "Approved, merged, and pushed.",
-            work_units=all_wus,
-            git_check=git_check if git_check.get("repos") else existing_report.get("git", git_check),
-            push_results=push_results or existing_report.get("push_results", []),
-            coordinator_report={
-                "summary": existing_report.get("summary") or "",
-                "highlights": existing_report.get("highlights") or [],
-                "follow_ups": existing_report.get("follow_ups") or [],
-            },
-            blockers=[],
-            landed=True,
-        )
-        task.updated_at = utcnow_iso()
-        await self._storage.upsert_task(task)
-        await self._storage.append_event(
-            TaskEvent(
-                id=new_id("evt"),
-                task_id=task.id,
-                source="single_agent_service",
-                event_type="TASK_APPROVED",
-                content=f"Approved, merged ({strategy}), and pushed changes.",
-                metadata={
-                    "strategy": strategy,
-                    "cleanup_worktree": cleanup_worktree,
-                    "merge_results": merge_results,
-                    "push_results": push_results,
-                    "promoted_packages": promoted_packages,
-                },
-            )
-        )
-        return {
-            "task": task,
-            "merge_results": merge_results,
-            "push_results": push_results,
-            "promoted_packages": promoted_packages,
-        }
 
     async def request_changes(self, task_id: str, feedback: str) -> Task:
         """Record review feedback on a session so it continues iterating in its worktree."""

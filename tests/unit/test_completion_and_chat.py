@@ -163,11 +163,11 @@ async def test_session_completion_gate_auto_pushes_and_blocks_dirty_worktree(tmp
     )
     await container.initialize()
 
-    # Run with review_gate=True: should commit, auto-push wintermute/<id>, and populate completion_report
+    # Run session: should commit, auto-push wintermute/<id>, mark COMPLETED, and populate completion_report
     res = await container.single_agent_service.execute_prompt(
-        "Update docs README", domain="docs", review_gate=True
+        "Update docs README", domain="docs"
     )
-    assert res.task.status == TaskStatus.READY_FOR_REVIEW
+    assert res.task.status == TaskStatus.COMPLETED
     assert res.task.completion_report is not None
     rep = res.task.completion_report
     assert rep["summary"] == "Updated docs README and verified."
@@ -181,24 +181,11 @@ async def test_session_completion_gate_auto_pushes_and_blocks_dirty_worktree(tmp
     ).stdout
     assert f"refs/heads/wintermute/{res.task.id}" in refs
 
-    # Dirty file in worktree must block approve_and_land
-    dirty_file = Path(res.task.worktree_path) / "docs" / "untracked.txt"
-    dirty_file.write_text("oops", encoding="utf-8")
-    with pytest.raises(RuntimeError, match="uncommitted changes"):
-        await container.single_agent_service.approve_and_land(res.task.id)
-    dirty_file.unlink()
-
-    # Clean worktree -> approve_and_land merges + pushes main + marks COMPLETED
-    landed = await container.single_agent_service.approve_and_land(res.task.id)
-    assert landed["task"].status == TaskStatus.COMPLETED
-    assert landed["task"].completion_report["landed"] is True
-    assert landed["push_results"][0]["pushed"] is True
-
     # Reload from SQLite to confirm completion_report_json persisted
     reloaded = await container.storage.get_task(res.task.id)
     assert reloaded is not None
     assert reloaded.completion_report is not None
-    assert reloaded.completion_report["landed"] is True
+    assert reloaded.completion_report["summary"] == "Updated docs README and verified."
 
 
 @pytest.mark.asyncio
@@ -253,7 +240,10 @@ async def test_web_report_partial_ledger_stripping_and_chat_fingerprint_204(tmp_
             "highlights": ["Refreshed README"],
             "follow_ups": [],
             "branch": "wintermute/session_ui01",
-            "landed": True,
+            "pr_url": "https://github.com/freeside-os/docs/pull/12",
+            "pull_requests": [
+                {"repo": "docs", "number": 12, "url": "https://github.com/freeside-os/docs/pull/12"}
+            ],
             "git": {
                 "ok": True,
                 "has_changes": True,
@@ -313,7 +303,9 @@ async def test_web_report_partial_ledger_stripping_and_chat_fingerprint_204(tmp_
             f"/sessions/{task.id}?partial=report", headers={"HX-Request": "true"}
         )
         assert rep_resp.status == 200
-        assert "Landed &amp; pushed to main" in await rep_resp.text()
+        rep_html = await rep_resp.text()
+        assert "PR #12 (docs)" in rep_html
+        assert "https://github.com/freeside-os/docs/pull/12" in rep_html
 
         # Matching chat fingerprint returns 204 so HTMX does not re-swap or jump scroll
         fp = "1:msg_1:COMPLETED:0"
@@ -419,9 +411,8 @@ async def test_tdd_implement_advances_when_uncommitted_edits_already_exist_and_w
     assert res.task.status == TaskStatus.COMPLETED
     assert res.work_units[0].status == "COMPLETED"
     assert res.work_units[0].commit_sha
-    # With review_gate=False, session auto-merged into main and pushed to origin/main
     assert res.task.completion_report is not None
-    assert res.task.completion_report["landed"] is True
+    assert res.task.completion_report["git"]["ok"] is True
 
 
 @pytest.mark.asyncio
@@ -452,8 +443,7 @@ async def test_commit_verified_work_unit_and_worktree_justfile_copy_and_rebase_f
             )
             assert "Validated" in commit_out
             await tools_by_name["complete_session"](
-                summary="Committed and landed all changes.",
-                land_to_main=True,
+                summary="Committed and pushed all changes.",
             )
             return StageTurnResult(response_text=commit_out, usage=usage)
         return StageTurnResult(response_text="ok", usage=usage)
@@ -548,23 +538,22 @@ async def test_commit_verified_work_unit_and_worktree_justfile_copy_and_rebase_f
     )
     assert res.task.status == TaskStatus.COMPLETED
     assert res.task.completion_report is not None
-    assert res.task.completion_report["landed"] is True
+    assert res.task.completion_report["git"]["ok"] is True
     assert res.task.completion_report["blockers"] == []
 
     wus = {w.id: w for w in await container.storage.list_work_units(task_id)}
     assert wus["wu_dirty"].status == "COMPLETED"
     assert wus["wu_sib"].status == "COMPLETED"
 
-    # Confirm both commits are on origin/main
+    # Confirm both commits are on origin/wintermute/<task_id>
     origin_log = subprocess.run(
-        ["git", "log", "--oneline", "refs/heads/main"],
+        ["git", "log", "--oneline", f"refs/heads/wintermute/{task_id}"],
         cwd=bare_fstools,
         check=True,
         capture_output=True,
         text=True,
     ).stdout
     assert "fix(pkg): skip only base musl" in origin_log
-    assert "main advance" in origin_log
 
 
 @pytest.mark.asyncio
@@ -791,29 +780,12 @@ async def test_promote_built_packages_survives_worktree_cleanup_and_prunes_super
     await container.initialize()
 
     res = await container.single_agent_service.execute_prompt(
-        "Update bash", domain="packages", review_gate=True
+        "Update bash", domain="packages"
     )
-    assert res.task.status == TaskStatus.READY_FOR_REVIEW
-    # Before landing, host build/packages must still be untouched (isolated!)
+    assert res.task.status == TaskStatus.COMPLETED
+    # Host build/packages remains isolated from worktree builds
     assert (host_pkgs / "bash-5.2.21-1.tar.gz").exists()
     assert not (host_pkgs / "bash-5.2.37-1.tar.gz").exists()
     assert not (host_pkgs / "zlib-1.3.2-1.tar.gz").exists()
-
-    # Approve & land with cleanup_worktree=True -> promotes new tarballs, prunes bash-5.2.21, keeps musl & musl-fts
-    landed = await container.single_agent_service.approve_and_land(
-        res.task.id, cleanup_worktree=True
-    )
-    assert landed["task"].status == TaskStatus.COMPLETED
-    promo = landed["promoted_packages"]
-    assert promo["errors"] == []
-    assert sorted(promo["promoted"]) == ["bash-5.2.37-1.tar.gz", "zlib-1.3.2-1.tar.gz"]
-    assert promo["pruned"] == ["bash-5.2.21-1.tar.gz"]
-
-    # Verify host build/packages has the promoted tarballs and untouched musl/musl-fts
-    assert (host_pkgs / "bash-5.2.37-1.tar.gz").read_bytes() == b"bash-new"
-    assert (host_pkgs / "zlib-1.3.2-1.tar.gz").read_bytes() == b"zlib-new"
-    assert not (host_pkgs / "bash-5.2.21-1.tar.gz").exists()
-    assert (host_pkgs / "musl-1.2.6-1.tar.gz").read_bytes() == b"musl-orig"
-    assert (host_pkgs / "musl-fts-1.2.7-1.tar.gz").read_bytes() == b"musl-fts-orig"
 
 

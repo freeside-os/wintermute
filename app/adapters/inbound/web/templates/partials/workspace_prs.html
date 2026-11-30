@@ -1,0 +1,61 @@
+{% import "partials/_ui.html" as ui %}
+<div id="workspace-prs">
+  <span id="ws-prs-count" class="wm-count {% if pr_data.pull_requests %}wm-tone-ok{% endif %}" hx-swap-oob="true">{{ pr_data.pull_requests | length }}</span>
+
+  {% if pr_data.errors %}
+  <div class="wm-banner wm-tone-warn" style="margin-block-end: 0.75rem;">
+    {{ ui.icon("alert") }}
+    <span class="wm-grow">
+      Some repositories could not be queried: {{ pr_data.errors[:2] | join("; ") }}
+      {% if pr_data.errors | length > 2 %} (+{{ pr_data.errors | length - 2 }} more){% endif %}
+    </span>
+  </div>
+  {% endif %}
+
+  {% if not pr_data.pull_requests %}
+  <div class="wm-empty">
+    {{ ui.icon("pr", 22) }}
+    <span>No open pull requests across {{ pr_data.repos_checked | length }} GitHub repo{{ "s" if pr_data.repos_checked | length != 1 }}.</span>
+    {% if not pr_data.token_configured %}
+    <span class="wm-faint wm-small">Set <code>GITHUB_TOKEN</code> in <code>.env</code> for private repos or higher rate limits.</span>
+    {% endif %}
+  </div>
+  {% else %}
+  <div class="table-wrapper" tabindex="0" role="region" aria-label="Open pull requests">
+    <table>
+      <thead>
+        <tr>
+          <th>Repo</th>
+          <th>PR</th>
+          <th>Branch</th>
+          <th>Author</th>
+          <th class="wm-num">Updated</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for pr in pr_data.pull_requests %}
+        <tr>
+          <td class="wm-mono wm-nowrap">
+            <strong>{{ pr.repo }}</strong>
+          </td>
+          <td>
+            <a href="{{ pr.url }}" target="_blank" rel="noopener noreferrer">
+              <span class="wm-mono wm-tone-ok">#{{ pr.number }}</span>
+              {{ pr.title }}
+            </a>
+            {% if pr.draft %}<span class="wm-chip">draft</span>{% endif %}
+          </td>
+          <td class="wm-mono wm-small wm-nowrap">
+            {{ pr.head }} <span class="wm-faint">&rarr;</span> {{ pr.base }}
+          </td>
+          <td class="wm-small wm-muted wm-nowrap">{{ pr.author or "—" }}</td>
+          <td class="wm-num wm-muted wm-nowrap">
+            {% if pr.updated_at %}{{ ui.ago(pr.updated_at) }}{% else %}—{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>

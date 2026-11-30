@@ -76,7 +76,7 @@ model_output_max_retries = 4
 
 [pipeline]
 enable_fast_path = false
-review_gate = true
+review_gate = false
 default_template = "standard_change"
 
 [pipeline.domain_defaults]
@@ -232,3 +232,41 @@ thinking_level = "low"
 max_model_calls = 15
 max_tool_calls = 30
 max_total_tokens = 100_000
+
+[sessions.templates.upgrade_package_group]
+title = "Upgrade package group ({package_group})"
+description = "Check for upstream updates and upgrade all outdated packages in a package group."
+prompt = "Upgrade all packages on group {package_group}"
+domain = "packages"
+mode = "multi"
+
+[sessions.templates.upgrade_package_group.args.package_group]
+label = "Package group"
+placeholder = "base"
+
+[sessions.templates.patch_cve]
+title = "Patch {cve_id} in {package_name}"
+description = "Investigate and remediate a CVE in a specific Freeside package."
+prompt = "Investigate and patch {cve_id} in package {package_name} (notes: {notes})"
+domain = "packages"
+mode = "multi"
+
+[sessions.templates.patch_cve.args.cve_id]
+label = "CVE ID"
+placeholder = "CVE-2026-1234"
+
+[sessions.templates.patch_cve.args.package_name]
+label = "Package name"
+placeholder = "openssl"
+
+[sessions.templates.patch_cve.args.notes]
+label = "Additional notes"
+placeholder = "Optional context or upstream commit"
+default = "none"
+required = false
+
+[sessions.templates.workspace_git_sync]
+title = "Syncronize all workspace projects"
+description = "Synchronize all projects on the workspace with origin"
+prompt = "For each subproject on the workspace, commit any pending changes, pull (use `pull --rebase`) any new changes from origin (resolving any conflicts) then push every project to origin"
+mode = "multi"

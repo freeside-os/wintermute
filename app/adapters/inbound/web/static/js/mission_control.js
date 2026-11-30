@@ -270,7 +270,7 @@
   // Session detail: live event stream + debounced panel refresh
   // ---------------------------------------------------------------------------
   const REFRESH_PANELS = /^(SCHEDULER_UPDATE|STAGE_|GATE_|WORK_UNIT_|TASK_|READY_|REVIEW_|BUDGET_|PAUSED|COST_TICK|AGENT_INTENT|TOOL_CALL_|NETWORK_EGRESS)/;
-  const REFRESH_CHAT = /^(SCHEDULER_UPDATE|TASK_|READY_|REVIEW_)/;
+  const REFRESH_CHAT = /^(SCHEDULER_UPDATE|STAGE_|TASK_|READY_|REVIEW_)/;
   let pendingChat = false;
 
   function sessionId() {
@@ -940,11 +940,43 @@
     },
   };
 
+  const Sidebar = {
+    key: "wm.sidebarCollapsed",
+    syncButtons() {
+      const collapsed = document.body.classList.contains("wm-sidebar-collapsed");
+      document.querySelectorAll("[data-sidebar-toggle]").forEach(function (btn) {
+        btn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+        btn.setAttribute("title", collapsed ? "Expand sidebar" : "Collapse sidebar");
+      });
+    },
+    setCollapsed(collapsed) {
+      document.body.classList.toggle("wm-sidebar-collapsed", !!collapsed);
+      try {
+        localStorage.setItem(this.key, collapsed ? "1" : "0");
+      } catch (_e) { /* storage disabled */ }
+      this.syncButtons();
+    },
+    setup() {
+      this.syncButtons();
+      const self = this;
+      document.addEventListener("click", function (e) {
+        if (e.target.closest("[data-sidebar-toggle]")) {
+          self.setCollapsed(!document.body.classList.contains("wm-sidebar-collapsed"));
+          return;
+        }
+        if (e.target.closest("[data-sidebar-expand]")) {
+          self.setCollapsed(false);
+        }
+      });
+    },
+  };
+
   document.addEventListener("DOMContentLoaded", function () {
     document.querySelectorAll("[data-local-time]").forEach(function (el) {
       const formatted = formatLocalTime(el.getAttribute("data-local-time"));
       if (formatted) el.textContent = formatted;
     });
+    Sidebar.setup();
     Palette.setup();
     DiffReview.setup();
     // /sessions?new=1 opens the New Session dialog directly.

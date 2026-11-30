@@ -56,23 +56,8 @@
 
   {% if task.status.value in ["READY_FOR_REVIEW", "BLOCKED", "COMPLETED", "PAUSED", "FAILED"] and task.worktree_path %}
   <hr>
-  <p class="wm-section-label">Land or iterate</p>
+  <p class="wm-section-label">Iterate in worktree</p>
   <div class="wm-landing">
-    <form method="POST" action="/api/sessions/{{ task.id }}/approve"
-          hx-post="/api/sessions/{{ task.id }}/approve" hx-target="#session-header" hx-swap="outerHTML">
-      <input type="hidden" name="_csrf" value="{{ csrf_token }}">
-      <label for="merge-strategy">Merge strategy</label>
-      <select id="merge-strategy" name="strategy">
-        <option value="ff" selected>Fast-forward (--ff-only)</option>
-        <option value="no-ff">Merge commit (--no-ff)</option>
-      </select>
-      <label for="approve-cleanup">
-        <input id="approve-cleanup" name="cleanup_worktree" type="checkbox" value="true" checked>
-        Prune worktree after merge
-      </label>
-      <button type="submit">{{ ui.icon("check", 14) }} Approve &amp; land</button>
-    </form>
-
     <form method="POST" action="/api/sessions/{{ task.id }}/request-changes"
           hx-post="/api/sessions/{{ task.id }}/request-changes" hx-target="#session-header" hx-swap="outerHTML">
       <input type="hidden" name="_csrf" value="{{ csrf_token }}">

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hmac
+import json
 from collections.abc import AsyncIterable
 from typing import Any
 
@@ -65,6 +66,34 @@ def _extract_last_event_id(request: Request) -> int:
         return 0
 
 
+def _extract_task_prs(task: Any) -> list[dict[str, Any]]:
+    """Extract normalized pull-request link dicts from a Task's completion report."""
+    report = getattr(task, "completion_report", None)
+    if not isinstance(report, dict):
+        return []
+    prs: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in report.get("pull_requests") or []:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or "").strip()
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        prs.append(
+            {
+                "url": url,
+                "repo": str(item.get("repo") or "").strip(),
+                "number": item.get("number"),
+                "title": str(item.get("title") or "").strip(),
+            }
+        )
+    fallback_url = str(report.get("pr_url") or "").strip()
+    if fallback_url and fallback_url not in seen:
+        prs.append({"url": fallback_url, "repo": "", "number": None, "title": ""})
+    return prs
+
+
 def _task_to_dict(task: Any, *, msg_count: int = 0, wu_count: int = 0, total_usd: float = 0.0) -> dict[str, Any]:
     return {
         "id": task.id,
@@ -82,9 +111,11 @@ def _task_to_dict(task: Any, *, msg_count: int = 0, wu_count: int = 0, total_usd
         "max_usd": task.max_usd,
         "extra_usd_granted": task.extra_usd_granted,
         "review_gate": task.review_gate,
+        "plan_mode": task.plan_mode,
         "pending_question": task.pending_question,
         "review_summary": task.review_summary,
         "completion_report": task.completion_report,
+        "pull_requests": _extract_task_prs(task),
         "error_message": task.error_message,
         "created_at": task.created_at,
         "updated_at": task.updated_at,
@@ -397,7 +428,8 @@ async def _load_session_detail_context(
             "highlights": [],
             "follow_ups": [],
             "branch": task.branch_name or f"wintermute/{task.id}",
-            "landed": task.status == TaskStatus.COMPLETED and not task.worktree_path,
+            "pull_requests": [],
+            "pr_url": "",
             "git": {
                 "ok": all(r["clean"] for r in synth_repos),
                 "has_changes": diff_changes > 0,
@@ -518,6 +550,7 @@ async def _load_session_detail_context(
         "chat_fingerprint": chat_fingerprint,
         "completion_report": completion_report,
         "has_completion_report": bool(completion_report),
+        "pull_requests": _extract_task_prs(task),
         "events": events_with_seq,
         "last_seq": events_with_seq[-1][0] if events_with_seq else 0,
         "total_usd": total_usd,
@@ -654,6 +687,9 @@ def register_session_routes(
             "statuses": [s.value for s in TaskStatus],
             "domains": list(container.config.workspace.sub_repos),
             "templates": sorted(container.config.pipeline.templates),
+            "session_templates": [
+                t.to_dict() for t in container.config.session_templates.values()
+            ],
             "models": sorted(container.config.models),
         }
 
@@ -694,20 +730,77 @@ def register_session_routes(
         data = await _list_sessions_data(request)
         return json_response({"sessions": data["sessions"], "scheduler": data["scheduler"]})
 
+    @app.router.get("/api/session-templates")
+    async def api_list_session_templates(_request: Request) -> Response:
+        return json_response(
+            {
+                "templates": [
+                    t.to_dict() for t in container.config.session_templates.values()
+                ]
+            }
+        )
+
     @app.router.post("/api/sessions")
     async def api_create_session(request: Request) -> Response:
         body = await _parse_body(request)
-        prompt = str(body.get("prompt") or "").strip()
+        session_template_name = str(body.get("session_template") or "").strip()
+        sess_tpl = None
+        tpl_args: dict[str, Any] = {}
+        if session_template_name:
+            sess_tpl = container.config.session_templates.get(session_template_name)
+            if sess_tpl is None:
+                return json_response(
+                    {"error": f"Unknown session template '{session_template_name}'."},
+                    status=400,
+                )
+            raw_tpl_args = body.get("template_args")
+            if isinstance(raw_tpl_args, dict):
+                tpl_args.update(raw_tpl_args)
+            elif isinstance(raw_tpl_args, str) and raw_tpl_args.strip():
+                try:
+                    parsed = json.loads(raw_tpl_args)
+                    if isinstance(parsed, dict):
+                        tpl_args.update(parsed)
+                except json.JSONDecodeError:
+                    return json_response({"error": "Invalid template_args JSON."}, status=400)
+            for k, v in body.items():
+                if isinstance(k, str) and k.startswith("arg_") and v is not None:
+                    tpl_args[k[len("arg_") :]] = v
+            try:
+                prompt = sess_tpl.render_prompt(tpl_args)
+            except ValueError as exc:
+                return json_response({"error": str(exc)}, status=400)
+        else:
+            prompt = str(body.get("prompt") or "").strip()
+
         if not prompt:
             return json_response({"error": "Prompt is required."}, status=400)
-        title = str(body.get("title") or "").strip() or None
-        domain = str(body.get("domain") or "").strip() or None
-        target = str(body.get("target") or "").strip() or None
-        pipeline_template = str(body.get("pipeline_template") or "").strip() or None
+        title = str(body.get("title") or "").strip() or (
+            sess_tpl.render_optional(sess_tpl.title, tpl_args) if sess_tpl else None
+        )
+        domain = str(body.get("domain") or "").strip() or (sess_tpl.domain if sess_tpl else None)
+        target = str(body.get("target") or "").strip() or (
+            sess_tpl.render_optional(sess_tpl.target, tpl_args) if sess_tpl else None
+        )
+        pipeline_template = str(body.get("pipeline_template") or "").strip() or (
+            sess_tpl.pipeline_template if sess_tpl else None
+        )
         model_override = str(body.get("model_override") or "").strip() or None
-        mode = str(body.get("mode") or "multi").strip().lower()
-        fast_path = _as_bool(body.get("fast_path"), default=False)
-        use_worktree = _as_bool(body.get("use_worktree"), default=True)
+        mode = str(body.get("mode") or (sess_tpl.mode if sess_tpl else "multi")).strip().lower()
+        plan_mode = _as_bool(
+            body.get("plan_mode"),
+            default=(sess_tpl.plan_mode if sess_tpl else False),
+        )
+        fast_path = _as_bool(
+            body.get("fast_path"),
+            default=(sess_tpl.fast_path if sess_tpl else False),
+        )
+        if plan_mode or mode == "ask":
+            fast_path = False
+        use_worktree = _as_bool(
+            body.get("use_worktree"),
+            default=(False if mode == "ask" else (sess_tpl.use_worktree if sess_tpl else True)),
+        )
         review_gate_raw = body.get("review_gate")
         review_gate = (
             _as_bool(review_gate_raw)
@@ -725,6 +818,8 @@ def register_session_routes(
             skills = [str(s).strip() for s in raw_skills if str(s).strip()]
         elif isinstance(raw_skills, str):
             skills = [s.strip() for s in raw_skills.split(",") if s.strip()]
+        elif sess_tpl is not None:
+            skills = list(sess_tpl.skills)
         else:
             skills = []
 
@@ -740,6 +835,7 @@ def register_session_routes(
                 mode="single" if fast_path else mode,
                 use_worktree=use_worktree,
                 review_gate=review_gate,
+                plan_mode=plan_mode,
                 model_override=model_override,
                 max_usd=max_usd,
             )
@@ -1092,31 +1188,6 @@ def register_session_routes(
             ctx = await _load_session_detail_context(container, task.id)
             return render_template(jinja_env, request, "partials/session_header.html", ctx)
         return json_response({"session": _task_to_dict(task)}, status=202)
-
-    @app.router.post("/api/sessions/{task_id}/approve")
-    async def api_approve_and_land(request: Request, task_id: str) -> Response:
-        body = await _parse_body(request)
-        strategy = str(body.get("strategy") or "ff").strip().lower()
-        cleanup_wt = _as_bool(body.get("cleanup_worktree"), default=True)
-        try:
-            validate_safe_id(task_id, label="session_id")
-            res = await container.single_agent_service.approve_and_land(
-                task_id, strategy=strategy, cleanup_worktree=cleanup_wt
-            )
-        except ValueError as exc:
-            return json_response({"error": str(exc)}, status=400)
-        except KeyError as exc:
-            return json_response({"error": str(exc)}, status=404)
-        except RuntimeError as exc:
-            return json_response({"error": str(exc)}, status=409)
-
-        task = res["task"]
-        if is_htmx(request):
-            ctx = await _load_session_detail_context(container, task.id)
-            return render_template(jinja_env, request, "partials/session_header.html", ctx)
-        return json_response(
-            {"session": _task_to_dict(task), "merge_results": res["merge_results"]}
-        )
 
     def _sse_stream(request: Request, task_id: str | None) -> ServerSentEventsResponse:
         after_seq = _extract_last_event_id(request)

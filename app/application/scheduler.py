@@ -76,6 +76,7 @@ class ScheduledJob:
     fast_path: bool = False
     mode: str | None = None
     review_gate: bool | None = None
+    plan_mode: bool = False
     model_override: str | None = None
     use_worktree: bool | None = None
     work_unit_id: str | None = None
@@ -186,6 +187,7 @@ class SessionScheduler:
                             pipeline_template=t.pipeline_template,
                             mode=t.mode,
                             review_gate=t.review_gate,
+                            plan_mode=t.plan_mode,
                         )
                     )
         return stale_tasks, interrupted_runs
@@ -306,12 +308,14 @@ class SessionScheduler:
         mode: str = "multi",
         use_worktree: bool = True,
         review_gate: bool | None = None,
+        plan_mode: bool = False,
         model_override: str | None = None,
         max_usd: float | None = None,
     ) -> Task:
         clean_prompt = prompt.strip()
         if not clean_prompt:
             raise ValueError("Prompt cannot be empty.")
+        effective_fast_path = False if plan_mode or mode == "ask" else fast_path
         route = self.single_agent_service.classify_request(
             clean_prompt,
             domain=domain,
@@ -319,9 +323,11 @@ class SessionScheduler:
             pipeline_template=pipeline_template,
             complexity=complexity,
             skills=skills,
-            fast_path=fast_path,
+            fast_path=effective_fast_path,
         )
-        resolved_mode = mode if mode in {"single", "multi"} else ("single" if route.is_fast_path else "multi")
+        resolved_mode = (
+            mode if mode in {"single", "multi", "ask"} else ("single" if route.is_fast_path else "multi")
+        )
         effective_review_gate = (
             bool(review_gate)
             if review_gate is not None
@@ -339,6 +345,7 @@ class SessionScheduler:
             conversation_id=new_conversation_id(),
             max_usd=max_usd,
             review_gate=effective_review_gate,
+            plan_mode=bool(plan_mode) and resolved_mode != "ask",
             touched_repos=(
                 [route.domain] if route.domain in self.config.workspace.sub_repos else []
             ),
@@ -357,8 +364,9 @@ class SessionScheduler:
         opts = {
             "complexity": complexity,
             "skills": tuple(skills),
-            "fast_path": bool(fast_path or route.is_fast_path),
+            "fast_path": bool(effective_fast_path or route.is_fast_path) and not task.plan_mode,
             "use_worktree": use_worktree,
+            "plan_mode": task.plan_mode,
             "model_override": model_override,
         }
         self._task_options[task.id] = opts
@@ -371,9 +379,10 @@ class SessionScheduler:
                 pipeline_template=route.pipeline_template,
                 complexity=complexity,
                 skills=tuple(skills),
-                fast_path=bool(fast_path or route.is_fast_path),
+                fast_path=bool(effective_fast_path or route.is_fast_path) and not task.plan_mode,
                 mode=resolved_mode,
                 review_gate=effective_review_gate,
+                plan_mode=task.plan_mode,
                 model_override=model_override,
                 use_worktree=use_worktree,
             )
@@ -599,10 +608,22 @@ class SessionScheduler:
                 os.path.abspath(task.worktree_path)
                 != os.path.abspath(self.config.workspace.workspace_root)
             )
+        if prompt and prompt.strip():
+            resume_prompt = prompt.strip()
+        else:
+            prior_msgs = await self.storage.list_task_messages(task.id)
+            if prior_msgs:
+                resume_prompt = (
+                    "Continue and resume answering from where you left off."
+                    if task.mode == "ask"
+                    else "Continue and resume from where you left off. Check the current WorkUnit Status Ledger and worktree git status, complete any remaining work, and wrap up."
+                )
+            else:
+                resume_prompt = task.prompt
         await self._enqueue_job(
             ScheduledJob(
                 task_id=task.id,
-                prompt=(prompt.strip() if prompt and prompt.strip() else task.prompt),
+                prompt=resume_prompt,
                 domain=task.domain,
                 target=task.target,
                 pipeline_template=task.pipeline_template,
@@ -798,6 +819,7 @@ class SessionScheduler:
                     fast_path=job.fast_path,
                     mode=job.mode,
                     review_gate=job.review_gate,
+                    plan_mode=job.plan_mode,
                     model_override=job.model_override,
                     use_worktree=job.use_worktree,
                     event_callback=event_cb,

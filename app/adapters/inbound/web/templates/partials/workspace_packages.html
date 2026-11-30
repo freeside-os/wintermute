@@ -12,6 +12,7 @@
           <th>Group</th>
           <th>Manifest</th>
           <th>Built</th>
+          <th>Modified</th>
           <th>Status</th>
           <th class="wm-num">Artifact</th>
           <th class="wm-num"><span class="visually-hidden">Actions</span></th>
@@ -31,6 +32,13 @@
           <td class="wm-mono">
             {% if p.built %}
             <span>{{ p.built_version }}{% if p.built_release %}-{{ p.built_release }}{% endif %}</span>
+            {% else %}
+            <span class="wm-faint">—</span>
+            {% endif %}
+          </td>
+          <td class="wm-mono wm-small wm-muted wm-nowrap">
+            {% if p.modified_at %}
+            <span title="{{ p.modified_at | ts }}">{{ p.modified_at | ago }}</span>
             {% else %}
             <span class="wm-faint">—</span>
             {% endif %}

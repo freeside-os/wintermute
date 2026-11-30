@@ -47,6 +47,14 @@ def register_workspace_routes(
                     "pkg_filters": {"q": q, "group": group, "status": pkg_status},
                 },
             )
+        if partial == "prs":
+            pr_data = await ws.get_open_pull_requests()
+            return render_template(
+                jinja_env,
+                request,
+                "partials/workspace_prs.html",
+                {"pr_data": pr_data},
+            )
         if partial == "jobs":
             jobs = ws.list_jobs()
             return render_template(
@@ -147,6 +155,18 @@ def register_workspace_routes(
                 },
             )
         return json_response(pkg_data)
+
+    @app.router.get("/api/workspace/prs")
+    async def api_workspace_prs(request: Request) -> Response:
+        pr_data = await ws.get_open_pull_requests()
+        if is_htmx(request) or _as_bool(_query_param(request, "partial")):
+            return render_template(
+                jinja_env,
+                request,
+                "partials/workspace_prs.html",
+                {"pr_data": pr_data},
+            )
+        return json_response(pr_data)
 
     @app.router.get("/api/workspace/just/recipes")
     async def api_workspace_recipes(request: Request) -> Response:

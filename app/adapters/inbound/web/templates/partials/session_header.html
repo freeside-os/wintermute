@@ -7,11 +7,33 @@
       <a class="wm-back" href="/sessions" title="All sessions" aria-label="Back to sessions">{{ ui.icon("chevron-left", 18) }}</a>
       <h1 title="{{ task.title }}">{{ task.title }}</h1>
       {{ ui.status(st) }}
+      {% if task.plan_mode %}<span class="wm-chip">plan</span>{% endif %}
+      {% if task.mode == "ask" %}<span class="wm-chip">ask</span>{% endif %}
       {% if is_running %}<span class="wm-chip wm-tone-run"><span class="wm-dot wm-pulse"></span>executing</span>
       {% elif is_queued %}<span class="wm-chip wm-tone-run"><span class="wm-dot"></span>queued</span>{% endif %}
     </div>
 
     <div class="wm-page-actions">
+      {% if pull_requests %}
+      <span class="wm-pr-popover">
+        <a class="wm-btn-ghost wm-btn-sm wm-pr-header-btn" href="{{ pull_requests[0].url }}" target="_blank" rel="noopener noreferrer"
+           aria-label="Pull requests ({{ pull_requests | length }})">
+          {{ ui.icon("pr", 13) }} PR{% if pull_requests | length > 1 %}s <span class="wm-count wm-tone-ok">{{ pull_requests | length }}</span>{% endif %}
+        </a>
+        <span class="wm-pr-popover-menu" role="menu">
+          <span class="wm-pr-popover-head">Pull requests ({{ pull_requests | length }})</span>
+          {% for pr in pull_requests %}
+          <a href="{{ pr.url }}" target="_blank" rel="noopener noreferrer" role="menuitem">
+            {{ ui.icon("pr", 12) }}
+            <span class="wm-pr-link-label">
+              {% if pr.repo %}{{ pr.repo }}{% endif %}{% if pr.number %} #{{ pr.number }}{% endif %}{% if not pr.repo and not pr.number %}{{ pr.url }}{% endif %}
+            </span>
+            {% if pr.title %}<span class="wm-faint wm-truncate">{{ pr.title | compact(40) }}</span>{% endif %}
+          </a>
+          {% endfor %}
+        </span>
+      </span>
+      {% endif %}
       {% if has_completion_report %}
       <button type="button" class="wm-btn-ghost wm-btn-sm"
               command="show-modal" commandfor="completion-report-dialog">

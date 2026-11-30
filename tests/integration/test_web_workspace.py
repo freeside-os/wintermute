@@ -157,6 +157,7 @@ async def test_workspace_view_repos_packages_and_direct_just(
         assert nav_html.index('href="/workspace"') < nav_html.index('href="/sessions"')
         assert html.index('id="workspace-jobs"') < html.index('id="workspace-job-detail"')
         assert "zlib" in html
+        assert "<th>Modified</th>" in html
         assert "pkg::build-group" in html
 
         # 2. Git repo statuses
@@ -177,6 +178,7 @@ async def test_workspace_view_repos_packages_and_direct_just(
         by_name = {p["name"]: p for p in pkgs_data["packages"]}
         assert by_name["zlib"]["build_status"] == "built"
         assert by_name["zlib"]["up_to_date"] is True
+        assert by_name["zlib"]["modified_at"]
         assert by_name["bash"]["build_status"] == "outdated"
         assert by_name["bash"]["built_version"] == "5.2"
         assert by_name["bash"]["manifest_version"] == "5.3"
@@ -257,5 +259,43 @@ async def test_workspace_view_repos_packages_and_direct_just(
         assert done_partial.status == 200
         assert done_partial.headers.get_first(b"hx-trigger") == b"wm:workspace-jobs-refresh"
         release_slow.set()
+
+        # 5. Open PRs endpoint & workspace tab render open PRs across GitHub repos
+        ws_page_html = await (await client.get("/workspace")).text()
+        assert "/api/workspace/prs?partial=1" in ws_page_html
+        assert "Open PRs" in ws_page_html
+
+        async def _fake_get_open_prs(**_kwargs: Any) -> dict[str, Any]:
+            return {
+                "pull_requests": [
+                    {
+                        "repo": "packages",
+                        "github_repo": "freeside-os/packages",
+                        "number": 21,
+                        "title": "bash: upgrade to 5.3",
+                        "url": "https://github.com/freeside-os/packages/pull/21",
+                        "head": "wintermute/session_xyz",
+                        "base": "main",
+                        "author": "dq",
+                        "draft": False,
+                        "created_at": "2026-11-30T01:00:00Z",
+                        "updated_at": "2026-11-30T01:05:00Z",
+                    }
+                ],
+                "errors": [],
+                "repos_checked": ["packages"],
+                "token_configured": True,
+            }
+
+        container.workspace_service.get_open_pull_requests = _fake_get_open_prs  # type: ignore[method-assign]
+        prs_json = await (await client.get("/api/workspace/prs")).json()
+        assert len(prs_json["pull_requests"]) == 1
+        assert prs_json["pull_requests"][0]["number"] == 21
+
+        prs_partial = await client.get("/api/workspace/prs?partial=1", headers=htmx_headers)
+        assert prs_partial.status == 200
+        prs_html = await prs_partial.text()
+        assert "https://github.com/freeside-os/packages/pull/21" in prs_html
+        assert "bash: upgrade to 5.3" in prs_html
     finally:
         await app.stop()

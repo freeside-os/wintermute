@@ -292,6 +292,7 @@ class JustToolProviderPort(Protocol):
         commit_verified_callback: Callable[..., Awaitable[str]] | None = None,
         status_callback: Callable[..., Awaitable[str]] | None = None,
         complete_session_callback: Callable[..., Awaitable[str]] | None = None,
+        create_pr_callback: Callable[..., Awaitable[str]] | None = None,
         event_callback: EventCallback | None = None,
     ) -> list[Callable[..., Any]]: ...
 
