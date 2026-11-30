@@ -1999,11 +1999,16 @@ dialog.wm-palette:modal {
   flex: 1;
   min-block-size: 0;
   display: grid;
-  grid-template-columns: 18.5rem minmax(0, 1fr) minmax(23rem, 29rem);
+  grid-template-columns: 18.5rem minmax(0, 1fr) var(--wm-chat-width, 28rem);
 }
 
 .wm-session-body.is-chat-collapsed {
   grid-template-columns: 18.5rem minmax(0, 1fr) 2.5rem;
+}
+
+.wm-session-body.is-resizing {
+  user-select: none;
+  cursor: col-resize;
 }
 
 .wm-diff-backdrop {
@@ -2713,8 +2718,50 @@ pre.wm-pre {
 
 /* Conversation (right pane) */
 .wm-pane-chat {
+  position: relative;
   background: var(--wm-surface);
   overflow: hidden;
+}
+
+.wm-pane-resizer {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  inline-size: 6px;
+  z-index: 5;
+  cursor: col-resize;
+  touch-action: none;
+  background: transparent;
+  transition: background 0.12s ease;
+}
+
+.wm-pane-resizer::after {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  inline-size: 2px;
+  background: transparent;
+  transition: background 0.12s ease;
+}
+
+.wm-pane-resizer:hover::after,
+.wm-pane-resizer.is-resizing::after {
+  background: var(--wm-accent);
+}
+
+.wm-pane-resizer:hover,
+.wm-pane-resizer.is-resizing {
+  background: color-mix(in srgb, var(--wm-accent) 14%, transparent);
+}
+
+.wm-session-body.is-chat-collapsed .wm-pane-resizer {
+  display: none;
+}
+
+.wm-composer-status {
+  margin-block-end: 0.35rem;
+  min-block-size: 1.2rem;
 }
 
 .wm-pane-chat-head {
@@ -3497,7 +3544,11 @@ pre.wm-pre {
 /* ---------- Responsive ---------- */
 @media (max-width: 1280px) {
   .wm-session-body {
-    grid-template-columns: 236px minmax(0, 1fr) minmax(300px, 340px);
+    grid-template-columns: 236px minmax(0, 1fr) var(--wm-chat-width, 22rem);
+  }
+
+  .wm-session-body.is-chat-collapsed {
+    grid-template-columns: 236px minmax(0, 1fr) 2.5rem;
   }
 }
 
@@ -3516,6 +3567,10 @@ pre.wm-pre {
     border-inline-start: 0 !important;
     border-block-start: 1px solid var(--wm-border);
     max-block-size: 70vh;
+  }
+
+  .wm-pane-resizer {
+    display: none;
   }
 }
 

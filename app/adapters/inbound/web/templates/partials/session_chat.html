@@ -1,15 +1,24 @@
 {% import "partials/_ui.html" as ui %}
-{% set composer_disabled = is_running or is_queued or task.status.value == "CANCELLED" %}
+{% set composer_disabled = task.status.value == "CANCELLED" %}
+{% set agent_busy = is_running or is_queued %}
+{% set q_count = queued_followups_count | default(0) %}
 <div id="session-chat">
   <div class="wm-chat-scroll" data-autoscroll>
     {% include "partials/chat_log.html" %}
   </div>
 
   <div class="wm-composer">
+    <div id="composer-status" class="wm-composer-status wm-row-between"{% if not (agent_busy or q_count) %} hidden{% endif %}>
+      <span class="wm-faint wm-small">{% if agent_busy %}Agent busy — messages will be queued{% endif %}</span>
+      {% if q_count %}
+      <span class="wm-chip wm-tone-run" data-queued-badge>Queued ({{ q_count }})</span>
+      {% endif %}
+    </div>
     <form method="POST" action="/api/sessions/{{ task.id }}/messages"
           enctype="multipart/form-data"
           hx-post="/api/sessions/{{ task.id }}/messages" hx-target="#session-chat" hx-swap="outerHTML"
           hx-encoding="multipart/form-data"
+          hx-disabled-elt="find button[type='submit']"
           class="wm-dropzone"
           data-attachment-dropzone>
       <input type="hidden" name="_csrf" value="{{ csrf_token }}">

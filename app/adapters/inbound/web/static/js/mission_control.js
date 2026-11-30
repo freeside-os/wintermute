@@ -266,11 +266,17 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Session detail: live event stream + debounced panel refresh
+  // Session detail: live event stream + throttled/coalesced panel refresh
   // ---------------------------------------------------------------------------
-  const REFRESH_PANELS = /^(SCHEDULER_UPDATE|STAGE_|GATE_|WORK_UNIT_|TASK_|READY_|REVIEW_|BUDGET_|PAUSED|COST_TICK|AGENT_INTENT|TOOL_CALL_|NETWORK_EGRESS)/;
-  const REFRESH_CHAT = /^(SCHEDULER_UPDATE|STAGE_|TASK_|READY_|REVIEW_)/;
+  const REFRESH_PANELS = /^(SCHEDULER_UPDATE|STAGE_|GATE_|WORK_UNIT_|TASK_|READY_|REVIEW_|BUDGET_|PAUSED|COST_TICK|AGENT_INTENT|TOOL_CALL_|NETWORK_EGRESS|MESSAGE_)/;
+  const REFRESH_CHAT = /^(SCHEDULER_UPDATE|STAGE_|WORK_UNIT_|TASK_|READY_|REVIEW_|MESSAGE_)/;
+  const REFRESH_INTERVAL_MS = 450;
+
   let pendingChat = false;
+  let refreshTimer = null;
+  let lastRefreshAt = 0;
+  const inFlight = { header: false, work_units: false, chat_log: false, report: false };
+  const dirtyPartials = { header: false, work_units: false, chat_log: false, report: false };
 
   function sessionId() {
     const root = document.querySelector("[data-session-id]");
@@ -287,25 +293,116 @@
     return !!el.querySelector("details.wm-menu[open]");
   }
 
-  const refreshPanels = debounce(function () {
+  function runAjaxPartial(key, url, targetSelector, onBefore) {
+    if (inFlight[key]) {
+      dirtyPartials[key] = true;
+      return;
+    }
+    if (onBefore && !onBefore()) return;
+    inFlight[key] = true;
+    dirtyPartials[key] = false;
+    let req;
+    try {
+      req = htmx.ajax("GET", url, { target: targetSelector, swap: "outerHTML" });
+    } catch (_e) {
+      inFlight[key] = false;
+      return;
+    }
+    Promise.resolve(req).finally(function () {
+      inFlight[key] = false;
+      if (dirtyPartials[key]) {
+        dirtyPartials[key] = false;
+        if (key === "chat_log") pendingChat = true;
+        refreshPanels();
+      }
+    });
+  }
+
+  function executeRefreshPanels(forceChat) {
     const id = sessionId();
     if (!id || !window.htmx || document.hidden) return;
+    lastRefreshAt = Date.now();
     const base = "/sessions/" + encodeURIComponent(id) + "?partial=";
+
     if (!busyIn("#session-header")) {
-      htmx.ajax("GET", base + "header", { target: "#session-header", swap: "outerHTML" });
+      runAjaxPartial("header", base + "header", "#session-header");
+    } else {
+      dirtyPartials.header = true;
     }
-    htmx.ajax("GET", base + "work_units", { target: "#work-units-panel", swap: "outerHTML" });
-    if (pendingChat && !busyIn("#chat-log")) {
-      pendingChat = false;
-      const log = document.getElementById("chat-log");
-      const fp = log && log.dataset.chatFp ? "&fp=" + encodeURIComponent(log.dataset.chatFp) : "";
-      htmx.ajax("GET", base + "chat_log" + fp, { target: "#chat-log", swap: "outerHTML" });
+
+    runAjaxPartial("work_units", base + "work_units", "#work-units-panel");
+
+    if (forceChat) pendingChat = true;
+    if (pendingChat) {
+      if (!busyIn("#chat-log")) {
+        const log = document.getElementById("chat-log");
+        const fp = log && log.dataset.chatFp ? "&fp=" + encodeURIComponent(log.dataset.chatFp) : "";
+        runAjaxPartial("chat_log", base + "chat_log" + fp, "#chat-log", function () {
+          pendingChat = false;
+          return true;
+        });
+      }
+      // Keep pendingChat = true if skipped while focused inside #chat-log.
     }
+
     if (document.getElementById("completion-report-body")) {
-      htmx.ajax("GET", base + "report", { target: "#completion-report-body", swap: "outerHTML" });
+      runAjaxPartial("report", base + "report", "#completion-report-body");
     }
     htmx.trigger("#wm-shell-status", "wm:refresh");
-  }, 400);
+  }
+
+  function refreshPanels(immediate) {
+    if (immediate) {
+      if (refreshTimer) {
+        clearTimeout(refreshTimer);
+        refreshTimer = null;
+      }
+      executeRefreshPanels(true);
+      return;
+    }
+    const elapsed = Date.now() - lastRefreshAt;
+    if (elapsed >= REFRESH_INTERVAL_MS && !refreshTimer) {
+      executeRefreshPanels(false);
+      return;
+    }
+    if (!refreshTimer) {
+      const wait = Math.max(50, REFRESH_INTERVAL_MS - elapsed);
+      refreshTimer = setTimeout(function () {
+        refreshTimer = null;
+        executeRefreshPanels(false);
+      }, wait);
+    }
+  }
+
+  document.addEventListener("wm:refresh-panels", function () {
+    const active = document.activeElement;
+    const chatLog = document.getElementById("chat-log");
+    if (active && chatLog && chatLog.contains(active) && typeof active.blur === "function") {
+      active.blur();
+    }
+    pendingChat = true;
+    refreshPanels(true);
+  });
+
+  document.addEventListener("focusout", function (event) {
+    const chatLog = document.getElementById("chat-log");
+    if (!pendingChat || !chatLog || !chatLog.contains(event.target)) return;
+    setTimeout(function () {
+      if (pendingChat && !busyIn("#chat-log")) {
+        refreshPanels();
+      }
+    }, 0);
+  });
+
+  document.addEventListener("submit", function (event) {
+    const chatLog = document.getElementById("chat-log");
+    if (chatLog && chatLog.contains(event.target)) {
+      const active = document.activeElement;
+      if (active && chatLog.contains(active) && typeof active.blur === "function") {
+        active.blur();
+      }
+    }
+  });
 
   document.addEventListener("htmx:sseMessage", function (event) {
     const stream = document.getElementById("wm-event-stream");
@@ -385,10 +482,12 @@
     window.Alpine.data("wmSession", function (opts) {
       const storeKey = "wm:session:" + opts.taskId;
       const chatKey = "wm:chat-open";
+      const chatWidthKey = "wm:chatWidth";
       return {
         sel: "",
         diffOpen: !!opts.defaultDiffOpen,
         chatOpen: true,
+        resizing: false,
         init() {
           this.$el.setAttribute("data-session-id", opts.taskId);
           try {
@@ -396,7 +495,19 @@
             if (savedChat !== null && !opts.waitingForInput) {
               this.chatOpen = savedChat === "1";
             }
+            const savedWidth = parseFloat(localStorage.getItem(chatWidthKey) || "");
+            if (Number.isFinite(savedWidth) && savedWidth > 0) {
+              this.applyChatWidth(this.clampChatWidth(savedWidth));
+            }
           } catch (_e) { /* storage disabled */ }
+          window.addEventListener("resize", () => {
+            try {
+              const savedWidth = parseFloat(localStorage.getItem(chatWidthKey) || "");
+              if (Number.isFinite(savedWidth) && savedWidth > 0) {
+                this.applyChatWidth(this.clampChatWidth(savedWidth));
+              }
+            } catch (_e) { /* ignore */ }
+          });
           const hash = (location.hash.match(/wu=([\w-]+)/) || [])[1];
           let saved = null;
           try { saved = localStorage.getItem(storeKey); } catch (_e) { /* storage disabled */ }
@@ -413,6 +524,66 @@
               refreshPanels();
             }
           }, 5000);
+        },
+        sessionBodyEl() {
+          return this.$refs.sessionBody || this.$el.querySelector(".wm-session-body");
+        },
+        clampChatWidth(px) {
+          const body = this.sessionBodyEl();
+          const containerWidth = (body && body.getBoundingClientRect().width) || window.innerWidth;
+          const maxW = Math.max(320, Math.min(window.innerWidth * 0.7, containerWidth - 520));
+          return Math.round(Math.max(320, Math.min(maxW, px)));
+        },
+        applyChatWidth(px) {
+          const body = this.sessionBodyEl();
+          if (!body) return;
+          if (px == null) {
+            body.style.removeProperty("--wm-chat-width");
+          } else {
+            body.style.setProperty("--wm-chat-width", px + "px");
+          }
+        },
+        startChatResize(event) {
+          if (!this.chatOpen || (event.button && event.button !== 0)) return;
+          const body = this.sessionBodyEl();
+          if (!body) return;
+          event.preventDefault();
+          const handle = event.currentTarget;
+          const pointerId = event.pointerId;
+          this.resizing = true;
+          if (handle && typeof handle.setPointerCapture === "function") {
+            try { handle.setPointerCapture(pointerId); } catch (_e) { /* ignore */ }
+          }
+          let latestWidth = null;
+          const onMove = (moveEvent) => {
+            const rect = body.getBoundingClientRect();
+            const rawWidth = rect.right - moveEvent.clientX;
+            latestWidth = this.clampChatWidth(rawWidth);
+            this.applyChatWidth(latestWidth);
+          };
+          const onEnd = () => {
+            window.removeEventListener("pointermove", onMove);
+            window.removeEventListener("pointerup", onEnd);
+            window.removeEventListener("pointercancel", onEnd);
+            if (handle && typeof handle.releasePointerCapture === "function") {
+              try {
+                if (handle.hasPointerCapture && handle.hasPointerCapture(pointerId)) {
+                  handle.releasePointerCapture(pointerId);
+                }
+              } catch (_e) { /* ignore */ }
+            }
+            this.resizing = false;
+            if (latestWidth !== null) {
+              try { localStorage.setItem(chatWidthKey, String(latestWidth)); } catch (_e) { /* ignore */ }
+            }
+          };
+          window.addEventListener("pointermove", onMove);
+          window.addEventListener("pointerup", onEnd);
+          window.addEventListener("pointercancel", onEnd);
+        },
+        resetChatWidth() {
+          this.applyChatWidth(null);
+          try { localStorage.removeItem(chatWidthKey); } catch (_e) { /* ignore */ }
         },
         select(id) {
           this.sel = id;

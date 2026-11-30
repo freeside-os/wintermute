@@ -52,7 +52,8 @@
   <div class="wm-hitl-box" role="region" aria-label="{{ 'Plan approval required' if task.plan_mode else 'Agent clarification required' }}">
     <h3>{{ ui.icon("message", 14) }} {{ "Plan approval required" if task.plan_mode else "Wintermute needs your input" }}</h3>
     <form method="POST" action="/api/sessions/{{ task.id }}/answer"
-          hx-post="/api/sessions/{{ task.id }}/answer" hx-target="#session-chat" hx-swap="outerHTML">
+          hx-post="/api/sessions/{{ task.id }}/answer" hx-target="#session-chat" hx-swap="outerHTML"
+          hx-disabled-elt="find button[type='submit']">
       <input type="hidden" name="_csrf" value="{{ csrf_token }}">
       {% for q in questions %}
       {% set q_idx = loop.index %}
@@ -78,3 +79,13 @@
   </div>
   {% endif %}
 </div>
+{% if chat_log_partial %}
+{% set agent_busy = is_running or is_queued %}
+{% set q_count = queued_followups_count | default(0) %}
+<div id="composer-status" class="wm-composer-status wm-row-between" hx-swap-oob="true"{% if not (agent_busy or q_count) %} hidden{% endif %}>
+  <span class="wm-faint wm-small">{% if agent_busy %}Agent busy — messages will be queued{% endif %}</span>
+  {% if q_count %}
+  <span class="wm-chip wm-tone-run" data-queued-badge>Queued ({{ q_count }})</span>
+  {% endif %}
+</div>
+{% endif %}
