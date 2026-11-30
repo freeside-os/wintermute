@@ -98,9 +98,7 @@
         <button type="button" class="wm-btn-ghost wm-btn-sm"
           x-on:click="selectPreset('pkg::verify-all', {})">pkg::verify-all</button>
         <button type="button" class="wm-btn-ghost wm-btn-sm"
-          x-on:click="selectPreset('git::status', {})">git::status</button>
-        <button type="button" class="wm-btn-ghost wm-btn-sm"
-          x-on:click="selectPreset('wintermute::test', {})">wintermute::test</button>
+          x-on:click="selectPreset('git::pull', {})">git::pull</button>
       </div>
 
       <form method="POST" action="/api/workspace/just/run" hx-post="/api/workspace/just/run"
