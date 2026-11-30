@@ -3595,3 +3595,172 @@ pre.wm-pre {
   grid-template-columns: 3.8rem 8.5rem minmax(0, 1fr);
   gap: 0.55rem;
 }
+
+/* ---------- Screenshot attachments & lightbox ---------- */
+.wm-dropzone {
+  border-radius: var(--wm-radius);
+  transition: outline-color 0.12s ease, background-color 0.12s ease;
+}
+
+.wm-dropzone.is-dragover {
+  outline: 2px dashed var(--wm-accent);
+  outline-offset: 2px;
+  background: color-mix(in srgb, var(--wm-accent) 8%, transparent);
+}
+
+.wm-attachment-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.wm-attachment-previews {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-block: 0.45rem;
+}
+
+.wm-attachment-previews[hidden],
+.wm-attachment-error[hidden] {
+  display: none;
+}
+
+.wm-attachment-chip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.25rem 0.4rem 0.25rem 0.25rem;
+  background: var(--wm-surface-2);
+  border: 1px solid var(--wm-border-strong);
+  border-radius: var(--wm-radius-sm);
+  max-inline-size: 210px;
+}
+
+.wm-attachment-thumb {
+  inline-size: 40px;
+  block-size: 40px;
+  object-fit: cover;
+  border-radius: var(--wm-radius-sm);
+  border: 1px solid var(--wm-border);
+  flex: none;
+}
+
+.wm-attachment-meta {
+  display: flex;
+  flex-direction: column;
+  min-inline-size: 0;
+  font-family: var(--wm-mono);
+  font-size: 0.68rem;
+  line-height: 1.3;
+}
+
+.wm-attachment-remove {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  inline-size: 1.25rem;
+  block-size: 1.25rem;
+  padding: 0;
+  margin: 0;
+  border: 1px solid transparent;
+  border-radius: var(--wm-radius-sm);
+  background: transparent;
+  color: var(--wm-muted);
+  font-size: 0.9rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.wm-attachment-remove:hover {
+  color: var(--wm-err);
+  border-color: var(--wm-border-strong);
+  background: var(--wm-surface);
+}
+
+.wm-attachment-error {
+  color: var(--wm-err);
+  font-size: 0.78rem;
+  margin: 0.25rem 0 0;
+}
+
+.wm-msg-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-block-start: 0.45rem;
+}
+
+.wm-msg-attachment-card {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.3rem;
+  background: var(--wm-surface-2);
+  border: 1px solid var(--wm-border-strong);
+  border-radius: var(--wm-radius);
+  text-decoration: none;
+  max-inline-size: 180px;
+  transition: border-color 0.12s ease;
+}
+
+.wm-msg-attachment-card:hover {
+  border-color: var(--wm-accent);
+}
+
+.wm-msg-attachment-card img {
+  inline-size: 100%;
+  max-inline-size: 168px;
+  max-block-size: 120px;
+  object-fit: cover;
+  border-radius: var(--wm-radius-sm);
+  display: block;
+}
+
+.wm-msg-attachment-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.4rem;
+  font-family: var(--wm-mono);
+  font-size: 0.66rem;
+  color: var(--wm-muted);
+  min-inline-size: 0;
+}
+
+dialog.wm-lightbox {
+  padding: 0;
+  border: 1px solid var(--wm-border-strong);
+  border-radius: var(--wm-radius);
+  background: var(--wm-surface);
+  color: var(--wm-text);
+  max-inline-size: 92vw;
+  max-block-size: 92vh;
+  overflow: hidden;
+  box-shadow: 0 24px 64px rgb(0 0 0 / 65%);
+}
+
+dialog.wm-lightbox::backdrop {
+  background: rgb(0 0 0 / 78%);
+}
+
+.wm-lightbox-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.45rem 0.7rem;
+  border-block-end: 1px solid var(--wm-border);
+  background: var(--wm-surface-2);
+}
+
+.wm-lightbox-img {
+  display: block;
+  max-inline-size: 90vw;
+  max-block-size: calc(90vh - 2.6rem);
+  object-fit: contain;
+  margin: auto;
+  background: var(--wm-code-bg);
+}

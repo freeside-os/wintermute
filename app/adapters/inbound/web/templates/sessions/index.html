@@ -118,7 +118,9 @@
       <button type="button" command="close" commandfor="new-session-dialog" class="wm-btn-ghost wm-btn-icon wm-btn-sm"
         aria-label="Close dialog">{{ ui.icon("x", 14) }}</button>
     </header>
-    <form method="POST" action="/api/sessions" hx-post="/api/sessions">
+    <form method="POST" action="/api/sessions" hx-post="/api/sessions"
+          enctype="multipart/form-data" hx-encoding="multipart/form-data"
+          class="wm-dropzone" data-attachment-dropzone>
       <input type="hidden" name="_csrf" value="{{ csrf_token }}">
 
       {% if session_templates %}
@@ -154,9 +156,22 @@
 
       <div x-show="!currentTemplate">
         <label for="ns-prompt">What should Wintermute do?</label>
-        <textarea id="ns-prompt" name="prompt" rows="4" :required="!currentTemplate" :disabled="!!currentTemplate" autofocus data-enter-submit="true"
+        <textarea id="ns-prompt" name="prompt" rows="4" :disabled="!!currentTemplate" autofocus data-enter-submit="true"
           placeholder="Describe the feature, package upgrade, CVE fix, or audit…"></textarea>
       </div>
+
+      <div class="wm-attachment-bar" style="margin-block-start: 0.55rem;">
+        <input id="ns-attachments" class="visually-hidden" type="file" name="attachments"
+               accept="image/png,image/jpeg,image/webp,image/gif" multiple
+               data-attachment-input>
+        <button type="button" class="wm-btn-ghost wm-btn-sm" data-attachment-trigger
+                title="Attach screenshots (PNG, JPEG, WebP, GIF; max 5, 10 MB each)">
+          {{ ui.icon("image", 14) }} Attach screenshot
+        </button>
+        <span class="wm-small wm-faint">Paste (Ctrl+V) or drop images</span>
+      </div>
+      <div class="wm-attachment-previews" data-attachment-previews hidden></div>
+      <p class="wm-attachment-error" data-attachment-error role="alert" hidden></p>
 
       <div style="margin-block-start: 0.75rem;">
         <label for="ns-domain">Domain</label>

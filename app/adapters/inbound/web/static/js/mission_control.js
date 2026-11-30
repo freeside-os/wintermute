@@ -971,6 +971,311 @@
     },
   };
 
+  // ---------------------------------------------------------------------------
+  // Screenshot attachments (paste, drag-and-drop, file picker, DataTransfer)
+  // ---------------------------------------------------------------------------
+  const Attachments = {
+    MAX_FILES: 5,
+    MAX_BYTES: 10 * 1024 * 1024,
+    ALLOWED_TYPES: new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]),
+    EXT_BY_TYPE: {
+      "image/png": "png",
+      "image/jpeg": "jpg",
+      "image/webp": "webp",
+      "image/gif": "gif",
+    },
+    formatBytes(bytes) {
+      if (bytes < 1024) return bytes + " B";
+      if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
+      return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+    },
+    pastedFilename(mimeType) {
+      const d = new Date();
+      const pad = (n) => String(n).padStart(2, "0");
+      const stamp =
+        d.getFullYear() +
+        pad(d.getMonth() + 1) +
+        pad(d.getDate()) +
+        "-" +
+        pad(d.getHours()) +
+        pad(d.getMinutes()) +
+        pad(d.getSeconds());
+      const ext = this.EXT_BY_TYPE[mimeType] || "png";
+      return "screenshot-" + stamp + "." + ext;
+    },
+    initAll(root) {
+      const scope = root || document;
+      scope.querySelectorAll("form[data-attachment-dropzone]").forEach((form) => {
+        this.bindForm(form);
+      });
+    },
+    bindForm(form) {
+      if (!form || form.dataset.attachmentBound === "1") return;
+      const input = form.querySelector("[data-attachment-input]");
+      const trigger = form.querySelector("[data-attachment-trigger]");
+      const previews = form.querySelector("[data-attachment-previews]");
+      const errorEl = form.querySelector("[data-attachment-error]");
+      if (!input || !previews) return;
+
+      form.dataset.attachmentBound = "1";
+      let pending = [];
+      let objectUrls = [];
+      let dragDepth = 0;
+
+      const showError = (msg) => {
+        if (!errorEl) return;
+        errorEl.textContent = msg || "";
+        errorEl.hidden = !msg;
+      };
+
+      const syncInputFiles = () => {
+        if (typeof DataTransfer === "undefined") return;
+        const dt = new DataTransfer();
+        pending.forEach((f) => dt.items.add(f));
+        input.files = dt.files;
+      };
+
+      const render = () => {
+        objectUrls.forEach((u) => URL.revokeObjectURL(u));
+        objectUrls = [];
+        previews.textContent = "";
+        previews.hidden = pending.length === 0;
+
+        pending.forEach((file, idx) => {
+          const chip = document.createElement("div");
+          chip.className = "wm-attachment-chip";
+
+          const img = document.createElement("img");
+          img.className = "wm-attachment-thumb";
+          img.alt = file.name || "screenshot";
+          const url = URL.createObjectURL(file);
+          objectUrls.push(url);
+          img.src = url;
+
+          const meta = document.createElement("div");
+          meta.className = "wm-attachment-meta";
+          const nameSpan = document.createElement("span");
+          nameSpan.className = "wm-truncate";
+          nameSpan.textContent = file.name || "screenshot.png";
+          const sizeSpan = document.createElement("span");
+          sizeSpan.className = "wm-faint";
+          sizeSpan.textContent = this.formatBytes(file.size);
+          meta.append(nameSpan, sizeSpan);
+
+          const rmBtn = document.createElement("button");
+          rmBtn.type = "button";
+          rmBtn.className = "wm-attachment-remove";
+          rmBtn.setAttribute("aria-label", "Remove " + (file.name || "screenshot"));
+          rmBtn.textContent = "×";
+          rmBtn.addEventListener("click", () => {
+            pending.splice(idx, 1);
+            showError("");
+            syncInputFiles();
+            render();
+          });
+
+          chip.append(img, meta, rmBtn);
+          previews.appendChild(chip);
+        });
+      };
+
+      const reset = () => {
+        pending = [];
+        showError("");
+        syncInputFiles();
+        render();
+      };
+
+      const addFiles = (fileList) => {
+        const incoming = Array.from(fileList || []);
+        if (!incoming.length) return;
+        let errMsg = "";
+
+        for (const rawFile of incoming) {
+          if (pending.length >= this.MAX_FILES) {
+            errMsg = "Maximum " + this.MAX_FILES + " screenshots per message.";
+            break;
+          }
+          const mime = (rawFile.type || "").toLowerCase();
+          if (!this.ALLOWED_TYPES.has(mime)) {
+            errMsg = "Unsupported image type. Use PNG, JPEG, WebP, or GIF.";
+            continue;
+          }
+          if (rawFile.size > this.MAX_BYTES) {
+            errMsg = "File '" + (rawFile.name || "image") + "' exceeds 10 MB limit.";
+            continue;
+          }
+          let file = rawFile;
+          if (!file.name || file.name === "image.png" || file.name === "blob") {
+            file = new File([rawFile], this.pastedFilename(mime), {
+              type: mime,
+              lastModified: rawFile.lastModified || Date.now(),
+            });
+          }
+          const dup = pending.some(
+            (p) => p.name === file.name && p.size === file.size && p.lastModified === file.lastModified
+          );
+          if (!dup) pending.push(file);
+        }
+
+        showError(errMsg);
+        syncInputFiles();
+        render();
+      };
+
+      if (trigger) {
+        trigger.addEventListener("click", () => {
+          if (!input.disabled) input.click();
+        });
+      }
+
+      input.addEventListener("change", () => {
+        if (input.files && input.files.length) {
+          addFiles(input.files);
+        }
+      });
+
+      form.addEventListener("paste", (e) => {
+        if (input.disabled) return;
+        const items = e.clipboardData && e.clipboardData.items ? Array.from(e.clipboardData.items) : [];
+        const imageFiles = [];
+        for (const item of items) {
+          if (item.kind === "file" && item.type && item.type.startsWith("image/")) {
+            const f = item.getAsFile();
+            if (f) imageFiles.push(f);
+          }
+        }
+        if (imageFiles.length > 0) {
+          e.preventDefault();
+          addFiles(imageFiles);
+        }
+      });
+
+      const hasFiles = (e) => {
+        const types = e.dataTransfer && e.dataTransfer.types ? Array.from(e.dataTransfer.types) : [];
+        return types.includes("Files");
+      };
+
+      form.addEventListener("dragenter", (e) => {
+        if (input.disabled || !hasFiles(e)) return;
+        e.preventDefault();
+        dragDepth += 1;
+        form.classList.add("is-dragover");
+      });
+
+      form.addEventListener("dragover", (e) => {
+        if (input.disabled || !hasFiles(e)) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "copy";
+      });
+
+      form.addEventListener("dragleave", (e) => {
+        if (!hasFiles(e)) return;
+        dragDepth = Math.max(0, dragDepth - 1);
+        if (dragDepth === 0) form.classList.remove("is-dragover");
+      });
+
+      form.addEventListener("drop", (e) => {
+        dragDepth = 0;
+        form.classList.remove("is-dragover");
+        if (input.disabled || !hasFiles(e)) return;
+        e.preventDefault();
+        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+          addFiles(e.dataTransfer.files);
+        }
+      });
+
+      form.addEventListener("submit", (e) => {
+        const textEl = form.querySelector('textarea[name="content"], textarea[name="prompt"]');
+        if (textEl && !textEl.disabled) {
+          const hasText = textEl.value.trim().length > 0;
+          if (!hasText && pending.length === 0) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            showError("Enter a message or attach at least one screenshot.");
+            textEl.focus();
+            return;
+          }
+        }
+        showError("");
+        syncInputFiles();
+      }, true);
+
+      form.addEventListener("htmx:afterRequest", (e) => {
+        if (e.detail && e.detail.successful) reset();
+      });
+
+      form.addEventListener("reset", () => reset());
+
+      const dlg = form.closest("dialog");
+      if (dlg) {
+        dlg.addEventListener("close", () => reset());
+      }
+    },
+  };
+
+  // ---------------------------------------------------------------------------
+  // Click-to-zoom image lightbox
+  // ---------------------------------------------------------------------------
+  const Lightbox = {
+    dialog: null,
+    img: null,
+    caption: null,
+    ensure() {
+      if (this.dialog) return this.dialog;
+      const dlg = document.createElement("dialog");
+      dlg.id = "wm-lightbox";
+      dlg.className = "wm-lightbox";
+      dlg.setAttribute("aria-label", "Screenshot preview");
+
+      const bar = document.createElement("div");
+      bar.className = "wm-lightbox-bar";
+      const cap = document.createElement("span");
+      cap.className = "wm-mono wm-small wm-truncate";
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "wm-btn-ghost wm-btn-sm";
+      closeBtn.setAttribute("aria-label", "Close preview");
+      closeBtn.textContent = "×";
+      closeBtn.addEventListener("click", () => dlg.close());
+      bar.append(cap, closeBtn);
+
+      const img = document.createElement("img");
+      img.className = "wm-lightbox-img";
+      img.alt = "";
+
+      dlg.append(bar, img);
+      dlg.addEventListener("click", (e) => {
+        if (e.target === dlg) dlg.close();
+      });
+      document.body.appendChild(dlg);
+      this.dialog = dlg;
+      this.img = img;
+      this.caption = cap;
+      return dlg;
+    },
+    setup() {
+      document.addEventListener("click", (e) => {
+        const link = e.target.closest("[data-lightbox-src]");
+        if (!link) return;
+        const dlg = this.ensure();
+        if (typeof dlg.showModal !== "function") return; // graceful fallback to target="_blank"
+        e.preventDefault();
+        const src = link.getAttribute("data-lightbox-src");
+        const title = link.getAttribute("data-lightbox-title") || "Screenshot";
+        this.img.src = src;
+        this.img.alt = title;
+        this.caption.textContent = title;
+        dlg.showModal();
+      });
+    },
+  };
+
+  document.addEventListener("htmx:afterSwap", function (event) {
+    const target = event.detail && event.detail.target;
+    if (target) Attachments.initAll(target.parentElement || document);
+  });
+
   document.addEventListener("DOMContentLoaded", function () {
     document.querySelectorAll("[data-local-time]").forEach(function (el) {
       const formatted = formatLocalTime(el.getAttribute("data-local-time"));
@@ -979,6 +1284,8 @@
     Sidebar.setup();
     Palette.setup();
     DiffReview.setup();
+    Attachments.initAll(document);
+    Lightbox.setup();
     // /sessions?new=1 opens the New Session dialog directly.
     if (new URLSearchParams(location.search).get("new") === "1") {
       const dlg = document.getElementById("new-session-dialog");

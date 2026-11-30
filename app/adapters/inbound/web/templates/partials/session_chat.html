@@ -1,4 +1,5 @@
 {% import "partials/_ui.html" as ui %}
+{% set composer_disabled = is_running or is_queued or task.status.value == "CANCELLED" %}
 <div id="session-chat">
   <div class="wm-chat-scroll" data-autoscroll>
     {% include "partials/chat_log.html" %}
@@ -6,18 +7,37 @@
 
   <div class="wm-composer">
     <form method="POST" action="/api/sessions/{{ task.id }}/messages"
-          hx-post="/api/sessions/{{ task.id }}/messages" hx-target="#session-chat" hx-swap="outerHTML">
+          enctype="multipart/form-data"
+          hx-post="/api/sessions/{{ task.id }}/messages" hx-target="#session-chat" hx-swap="outerHTML"
+          hx-encoding="multipart/form-data"
+          class="wm-dropzone"
+          data-attachment-dropzone>
       <input type="hidden" name="_csrf" value="{{ csrf_token }}">
       <label for="chat-prompt" class="visually-hidden">Follow-up or steering prompt</label>
-      <textarea id="chat-prompt" name="content" rows="2" data-enter-submit="true" required
-                placeholder="Steer, clarify, or follow up…"></textarea>
+      <textarea id="chat-prompt" name="content" rows="2" data-enter-submit="true"
+                {% if composer_disabled %}disabled{% endif %}
+                placeholder="Steer, clarify, follow up, or paste/drop screenshots…"></textarea>
+      <div class="wm-attachment-previews" data-attachment-previews hidden></div>
+      <p class="wm-attachment-error" data-attachment-error role="alert" hidden></p>
       <div class="wm-row-between">
-        <label for="chat-fast-path" title="Skip orchestrator for this turn">
-          <input id="chat-fast-path" name="fast_path" type="checkbox" value="true"> Fast-path
-        </label>
+        <div class="wm-row">
+          <input id="chat-attachments" class="visually-hidden" type="file" name="attachments"
+                 accept="image/png,image/jpeg,image/webp,image/gif" multiple
+                 data-attachment-input
+                 {% if composer_disabled %}disabled{% endif %}>
+          <button type="button" class="wm-btn-ghost wm-btn-sm" data-attachment-trigger
+                  {% if composer_disabled %}disabled{% endif %}
+                  title="Attach screenshots (PNG, JPEG, WebP, GIF; max 5, 10 MB each)">
+            {{ ui.icon("image", 14) }} Attach screenshot
+          </button>
+          <label for="chat-fast-path" title="Skip orchestrator for this turn">
+            <input id="chat-fast-path" name="fast_path" type="checkbox" value="true"
+                   {% if composer_disabled %}disabled{% endif %}> Fast-path
+          </label>
+        </div>
         <span class="wm-row">
           <kbd>Ctrl ↵</kbd>
-          <button type="submit" class="wm-btn-sm">Send</button>
+          <button type="submit" class="wm-btn-sm" {% if composer_disabled %}disabled{% endif %}>Send</button>
         </span>
       </div>
     </form>
