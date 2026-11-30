@@ -1,0 +1,107 @@
+{% extends "base.html" %}
+{% import "partials/_ui.html" as ui %}
+{% block title %}Packages — Wintermute{% endblock %}
+{% block content %}
+<div class="wm-page">
+  <div class="wm-page-head">
+    <div>
+      <h1>Packages</h1>
+      <p>Package build state, artifact versions, zero-LLM upstream tracking, and 1-click upgrades.</p>
+    </div>
+    <div class="wm-page-actions">
+      <button type="button"
+              class="wm-btn-ghost wm-btn-sm"
+              hx-get="/api/packages/updates?partial=1"
+              hx-target="#packages-table"
+              hx-swap="outerHTML">
+        {{ ui.icon("refresh", 13) }} Refresh local
+      </button>
+      <button type="button"
+              class="wm-btn-primary wm-btn-sm"
+              hx-post="/api/packages/check"
+              hx-target="#packages-runs"
+              hx-swap="outerHTML">
+        {{ ui.icon("refresh", 13) }} Check upstream now
+      </button>
+    </div>
+  </div>
+
+  {%- set s = data.summary -%}
+  <div class="wm-stat-inline" aria-label="Package summary">
+    <span>Total <strong>{{ s.total }}</strong></span>
+    <span>Built <strong class="wm-tone-ok">{{ s.built }}</strong></span>
+    <span>Build outdated <strong class="{% if s.build_outdated %}wm-tone-warn{% endif %}">{{ s.build_outdated }}</strong></span>
+    <span>Not built <strong>{{ s.not_built }}</strong></span>
+    <span>Updates available <strong class="{% if s.update_available %}wm-tone-warn{% else %}wm-tone-ok{% endif %}">{{ s.update_available }}</strong></span>
+    <span>Active upgrades <strong class="{% if s.session_launched %}wm-tone-run{% endif %}">{{ s.session_launched }}</strong></span>
+    <span>Up to date <strong class="wm-tone-ok">{{ s.up_to_date }}</strong></span>
+    <span>Ignored <strong>{{ s.ignored }}</strong></span>
+    <span>Errors <strong class="{% if s.error %}wm-tone-err{% endif %}">{{ s.error }}</strong></span>
+    <span>Watch interval <strong>{{ data.config.interval_hours | int if data.config.interval_hours == (data.config.interval_hours | int) else data.config.interval_hours }}h</strong></span>
+  </div>
+
+  <search>
+    <form class="wm-toolbar"
+          method="GET"
+          action="/packages"
+          hx-get="/api/packages/updates?partial=1"
+          hx-target="#packages-table"
+          hx-trigger="submit, change, input changed delay:250ms from:#pkg-watch-q, wm:packages-refresh from:body"
+          hx-swap="outerHTML">
+      <div class="wm-segmented" role="radiogroup" aria-label="Upstream status">
+        {% for val, label in [
+          ("", "All"),
+          ("update_available", "Updates"),
+          ("session_launched", "Upgrading"),
+          ("up_to_date", "Current"),
+          ("error", "Errors"),
+          ("ignored", "Ignored"),
+        ] %}
+        <label><input type="radio" name="status" value="{{ val }}" {% if filters.status == val %}checked{% endif %}><span>{{ label }}</span></label>
+        {% endfor %}
+      </div>
+      <div class="wm-searchbar">
+        {{ ui.icon("search", 14) }}
+        <label for="pkg-watch-q" class="visually-hidden">Search packages</label>
+        <input id="pkg-watch-q"
+               name="q"
+               type="search"
+               value="{{ filters.q }}"
+               placeholder="Search package name, description, or version…">
+      </div>
+      <label for="pkg-watch-build" class="visually-hidden">Build status</label>
+      <select id="pkg-watch-build" name="build_status" class="wm-select-chip">
+        <option value="">All builds</option>
+        <option value="built" {% if filters.build_status == "built" %}selected{% endif %}>Built</option>
+        <option value="outdated" {% if filters.build_status == "outdated" %}selected{% endif %}>Build outdated</option>
+        <option value="not_built" {% if filters.build_status == "not_built" %}selected{% endif %}>Not built</option>
+      </select>
+      <label for="pkg-watch-group" class="visually-hidden">Package group</label>
+      <select id="pkg-watch-group" name="group" class="wm-select-chip">
+        <option value="">All groups</option>
+        {% for g in data.groups %}
+        <option value="{{ g }}" {% if filters.group == g %}selected{% endif %}>{{ g }}</option>
+        {% endfor %}
+      </select>
+    </form>
+  </search>
+
+  {% include "partials/packages_table.html" %}
+
+  <div id="workspace-job-detail" style="margin-top: 1.25rem;"></div>
+
+  <section style="margin-top: 2rem;">
+    <div class="wm-section-head" style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.75rem;">
+      <h2 style="margin: 0; font-size: 1rem;">Recent Watch Runs</h2>
+      <button type="button"
+              class="wm-btn-ghost wm-btn-sm"
+              hx-get="/api/packages/runs?partial=1"
+              hx-target="#packages-runs"
+              hx-swap="outerHTML">
+        {{ ui.icon("refresh", 12) }} Refresh runs
+      </button>
+    </div>
+    {% include "partials/packages_runs.html" %}
+  </section>
+</div>
+{% endblock %}

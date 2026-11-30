@@ -525,7 +525,7 @@ async def test_coordinator_and_tech_lead_receive_search_memory_tool(tmp_path: Pa
         feed_fetcher=lambda _u: {},
     )
     await container.initialize(sync_pricing=False)
-    await container.single_agent_service.execute_prompt("Check elfutils", use_worktree=False)
+    await container.session_runner.execute_prompt("Check elfutils", use_worktree=False)
 
     assert "search_memory" in seen_tools[AgentRole.ORCHESTRATOR]
 

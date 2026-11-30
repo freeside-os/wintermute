@@ -1,0 +1,122 @@
+{% import "partials/_ui.html" as ui %}
+<div id="packages-table">
+  {% set pkgs = data.packages %}
+  {% if not pkgs %}
+  <div class="wm-empty">{{ ui.icon("package", 20) }}<span>No packages match the current filter.</span></div>
+  {% else %}
+  <div class="table-wrapper" tabindex="0" role="region" aria-label="Packages">
+    <table>
+      <thead>
+        <tr>
+          <th>Package</th>
+          <th>Group</th>
+          <th>Manifest</th>
+          <th>Built</th>
+          <th>Build</th>
+          <th>Modified</th>
+          <th>Upstream</th>
+          <th>Watch</th>
+          <th>Checked</th>
+          <th class="wm-num"><span class="visually-hidden">Actions</span></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for p in pkgs %}
+        <tr>
+          <td>
+            <div class="wm-title-cell">
+              <span class="wm-mono" style="font-weight: 600;">{{ p.package_name }}</span>
+              {% if p.description %}<span class="wm-sub">{{ p.description | compact(68) }}</span>{% endif %}
+              {% if p.error_message %}<span class="wm-sub wm-tone-err">{{ p.error_message | compact(80) }}</span>{% endif %}
+            </div>
+          </td>
+          <td>{% if p.group_name %}<span class="wm-chip wm-mono">{{ p.group_name }}</span>{% else %}<span class="wm-faint">—</span>{% endif %}</td>
+          <td class="wm-mono">{{ p.current_version or "—" }}</td>
+          <td class="wm-mono wm-small">
+            {% if p.built %}
+            <span title="{{ p.built_filename }}">{{ p.built_version }}{% if p.built_release %}-{{ p.built_release }}{% endif %}</span>
+            <span class="wm-faint">({{ p.built_size_bytes | bytes_fmt }})</span>
+            {% else %}
+            <span class="wm-faint">—</span>
+            {% endif %}
+          </td>
+          <td>{{ ui.status(p.build_status) }}</td>
+          <td class="wm-mono wm-small wm-muted wm-nowrap">
+            {% if p.modified_at %}
+            <span title="{{ p.modified_at | ts }}">{{ p.modified_at | ago }}</span>
+            {% else %}
+            <span class="wm-faint">—</span>
+            {% endif %}
+          </td>
+          <td class="wm-mono">
+            {% if p.latest_version %}
+              {% if p.source_url %}
+              <a href="{{ p.source_url }}" target="_blank" rel="noopener noreferrer">{{ p.latest_version }}</a>
+              {% else %}
+              {{ p.latest_version }}
+              {% endif %}
+              {% if p.provider %}<span class="wm-faint wm-small">({{ p.provider }})</span>{% endif %}
+            {% else %}
+            <span class="wm-faint">—</span>
+            {% endif %}
+          </td>
+          <td>
+            {{ ui.status(p.status) }}
+            {% if p.session_id %}
+            <a class="wm-chip wm-mono" href="/sessions/{{ p.session_id }}" title="View upgrade session" style="margin-left: 0.25rem;">{{ p.session_id }}</a>
+            {% endif %}
+          </td>
+          <td class="wm-mono wm-small wm-muted wm-nowrap">
+            {% if p.checked_at %}
+            {{ ui.ago(p.checked_at) }}
+            {% else %}
+            <span class="wm-faint">never</span>
+            {% endif %}
+          </td>
+          <td class="wm-num wm-nowrap">
+            {% if p.status == "update_available" %}
+            <button type="button"
+                    class="wm-btn-primary wm-btn-sm"
+                    hx-post="/api/packages/{{ p.package_name }}/upgrade"
+                    hx-vals='{{ {"target_version": p.latest_version or ""} | tojson }}'
+                    hx-target="#packages-table"
+                    hx-swap="outerHTML">
+              {{ ui.icon("play", 12) }} Upgrade
+            </button>
+            {% elif p.status == "session_launched" and p.session_id %}
+            <a class="wm-btn-ghost wm-btn-sm" href="/sessions/{{ p.session_id }}">View session</a>
+            {% endif %}
+            <button type="button"
+                    class="wm-btn-ghost wm-btn-sm"
+                    title="Run just pkg::build {{ p.package_name }}"
+                    hx-post="/api/workspace/just/run"
+                    hx-vals='{{ {"recipe": "pkg::build", "param_pkg_name": p.package_name} | tojson }}'
+                    hx-target="#workspace-job-detail"
+                    hx-swap="outerHTML">
+              {{ ui.icon("play", 12) }} Build
+            </button>
+            <button type="button"
+                    class="wm-btn-ghost wm-btn-sm"
+                    title="Check {{ p.package_name }} upstream now"
+                    hx-post="/api/packages/check"
+                    hx-vals='{{ {"package": p.package_name} | tojson }}'
+                    hx-target="#packages-table"
+                    hx-swap="outerHTML">
+              {{ ui.icon("refresh", 12) }}
+            </button>
+            <button type="button"
+                    class="wm-btn-ghost wm-btn-sm"
+                    title="{% if p.status == 'ignored' %}Unignore{% else %}Ignore{% endif %} {{ p.package_name }}"
+                    hx-post="/api/packages/{{ p.package_name }}/ignore"
+                    hx-target="#packages-table"
+                    hx-swap="outerHTML">
+              {% if p.status == "ignored" %}Unignore{% else %}Ignore{% endif %}
+            </button>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>

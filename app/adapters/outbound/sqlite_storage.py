@@ -37,6 +37,11 @@ from app.domain.models import (
     new_id,
     utcnow_iso,
 )
+from app.domain.package_watch import (
+    PackageCheckStatus,
+    PackageUpdateRecord,
+    PackageWatchRun,
+)
 
 _T = TypeVar("_T")
 
@@ -279,6 +284,34 @@ class SQLiteStorageAdapter(StoragePort):
                     candidate_tokens INTEGER NOT NULL DEFAULT 0,
                     thoughts_tokens INTEGER NOT NULL DEFAULT 0,
                     total_tokens INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS package_watch_runs (
+                    id TEXT PRIMARY KEY,
+                    trigger TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    total_packages INTEGER NOT NULL DEFAULT 0,
+                    checked_count INTEGER NOT NULL DEFAULT 0,
+                    updates_available INTEGER NOT NULL DEFAULT 0,
+                    error_count INTEGER NOT NULL DEFAULT 0,
+                    summary TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS package_updates (
+                    package_name TEXT PRIMARY KEY,
+                    group_name TEXT NOT NULL DEFAULT '',
+                    current_version TEXT NOT NULL,
+                    latest_version TEXT,
+                    status TEXT NOT NULL,
+                    provider TEXT NOT NULL DEFAULT '',
+                    source_url TEXT NOT NULL DEFAULT '',
+                    error_message TEXT NOT NULL DEFAULT '',
+                    ignored_version TEXT,
+                    session_id TEXT,
+                    checked_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
 
@@ -1625,5 +1658,240 @@ class SQLiteStorageAdapter(StoragePort):
             )
             interrupted_runs = max(0, cur_runs.rowcount)
             return stale_tasks, interrupted_runs
+
+        return await self._run_write(_op)
+
+    @staticmethod
+    def _row_to_package_watch_run(row: aiosqlite.Row) -> PackageWatchRun:
+        return PackageWatchRun(
+            id=row["id"],
+            trigger=row["trigger"],
+            status=row["status"],
+            started_at=row["started_at"],
+            finished_at=row["finished_at"],
+            total_packages=int(row["total_packages"]),
+            checked_count=int(row["checked_count"]),
+            updates_available=int(row["updates_available"]),
+            error_count=int(row["error_count"]),
+            summary=row["summary"],
+        )
+
+    @staticmethod
+    def _row_to_package_update(row: aiosqlite.Row) -> PackageUpdateRecord:
+        try:
+            status = PackageCheckStatus(row["status"])
+        except ValueError:
+            status = PackageCheckStatus.UNKNOWN
+        return PackageUpdateRecord(
+            package_name=row["package_name"],
+            group_name=row["group_name"],
+            current_version=row["current_version"],
+            latest_version=row["latest_version"],
+            status=status,
+            provider=row["provider"],
+            source_url=row["source_url"],
+            error_message=row["error_message"],
+            ignored_version=row["ignored_version"],
+            session_id=row["session_id"],
+            checked_at=row["checked_at"],
+            updated_at=row["updated_at"],
+        )
+
+    async def upsert_package_watch_run(self, run: PackageWatchRun) -> None:
+        async def _op(conn: aiosqlite.Connection) -> None:
+            await conn.execute(
+                """
+                INSERT INTO package_watch_runs (
+                    id, trigger, status, started_at, finished_at,
+                    total_packages, checked_count, updates_available, error_count, summary
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    trigger = excluded.trigger,
+                    status = excluded.status,
+                    started_at = excluded.started_at,
+                    finished_at = excluded.finished_at,
+                    total_packages = excluded.total_packages,
+                    checked_count = excluded.checked_count,
+                    updates_available = excluded.updates_available,
+                    error_count = excluded.error_count,
+                    summary = excluded.summary
+                """,
+                (
+                    run.id,
+                    run.trigger,
+                    run.status,
+                    run.started_at,
+                    run.finished_at,
+                    run.total_packages,
+                    run.checked_count,
+                    run.updates_available,
+                    run.error_count,
+                    run.summary,
+                ),
+            )
+
+        await self._run_write(_op)
+
+    async def list_package_watch_runs(self, limit: int = 20) -> list[PackageWatchRun]:
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                """
+                SELECT * FROM package_watch_runs
+                ORDER BY started_at DESC
+                LIMIT ?
+                """,
+                (max(1, limit),),
+            )
+            return [self._row_to_package_watch_run(r) for r in await cur.fetchall()]
+
+    async def get_latest_package_watch_run(self) -> PackageWatchRun | None:
+        runs = await self.list_package_watch_runs(limit=1)
+        return runs[0] if runs else None
+
+    async def upsert_package_update(self, record: PackageUpdateRecord) -> None:
+        async def _op(conn: aiosqlite.Connection) -> None:
+            await conn.execute(
+                """
+                INSERT INTO package_updates (
+                    package_name, group_name, current_version, latest_version,
+                    status, provider, source_url, error_message,
+                    ignored_version, session_id, checked_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(package_name) DO UPDATE SET
+                    group_name = excluded.group_name,
+                    current_version = excluded.current_version,
+                    latest_version = excluded.latest_version,
+                    status = excluded.status,
+                    provider = excluded.provider,
+                    source_url = excluded.source_url,
+                    error_message = excluded.error_message,
+                    ignored_version = excluded.ignored_version,
+                    session_id = excluded.session_id,
+                    checked_at = excluded.checked_at,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    record.package_name,
+                    record.group_name,
+                    record.current_version,
+                    record.latest_version,
+                    str(record.status),
+                    record.provider,
+                    record.source_url,
+                    record.error_message,
+                    record.ignored_version,
+                    record.session_id,
+                    record.checked_at,
+                    record.updated_at,
+                ),
+            )
+
+        await self._run_write(_op)
+
+    async def get_package_update(self, package_name: str) -> PackageUpdateRecord | None:
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM package_updates WHERE package_name = ?",
+                (package_name,),
+            )
+            row = await cur.fetchone()
+            return self._row_to_package_update(row) if row is not None else None
+
+    async def list_package_updates(
+        self,
+        *,
+        status: str | None = None,
+        group: str | None = None,
+        query: str | None = None,
+    ) -> list[PackageUpdateRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status.strip().lower())
+        if group:
+            clauses.append("group_name = ?")
+            params.append(group.strip())
+        if query:
+            q_like = f"%{query.strip().lower()}%"
+            clauses.append(
+                "(LOWER(package_name) LIKE ? OR LOWER(group_name) LIKE ? OR LOWER(COALESCE(latest_version, '')) LIKE ?)"
+            )
+            params.extend([q_like, q_like, q_like])
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM package_updates {where} ORDER BY package_name ASC"
+        async with self._connect() as conn:
+            cur = await conn.execute(sql, tuple(params))
+            return [self._row_to_package_update(r) for r in await cur.fetchall()]
+
+    async def set_package_update_ignored(
+        self,
+        package_name: str,
+        *,
+        ignored: bool,
+        version: str | None = None,
+    ) -> PackageUpdateRecord | None:
+        async def _op(conn: aiosqlite.Connection) -> PackageUpdateRecord | None:
+            cur = await conn.execute(
+                "SELECT * FROM package_updates WHERE package_name = ?",
+                (package_name,),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                return None
+            rec = self._row_to_package_update(row)
+            now = utcnow_iso()
+            if ignored:
+                rec.ignored_version = version or rec.latest_version or rec.current_version
+                rec.status = PackageCheckStatus.IGNORED
+            else:
+                rec.ignored_version = None
+                if rec.session_id:
+                    rec.status = PackageCheckStatus.SESSION_LAUNCHED
+                elif rec.latest_version and rec.latest_version != rec.current_version:
+                    rec.status = PackageCheckStatus.UPDATE_AVAILABLE
+                elif rec.error_message:
+                    rec.status = PackageCheckStatus.ERROR
+                elif rec.latest_version:
+                    rec.status = PackageCheckStatus.UP_TO_DATE
+                else:
+                    rec.status = PackageCheckStatus.UNKNOWN
+            rec.updated_at = now
+            await conn.execute(
+                """
+                UPDATE package_updates
+                SET status = ?, ignored_version = ?, updated_at = ?
+                WHERE package_name = ?
+                """,
+                (str(rec.status), rec.ignored_version, rec.updated_at, package_name),
+            )
+            return rec
+
+        return await self._run_write(_op)
+
+    async def link_package_update_session(
+        self, package_name: str, session_id: str
+    ) -> PackageUpdateRecord | None:
+        async def _op(conn: aiosqlite.Connection) -> PackageUpdateRecord | None:
+            cur = await conn.execute(
+                "SELECT * FROM package_updates WHERE package_name = ?",
+                (package_name,),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                return None
+            rec = self._row_to_package_update(row)
+            rec.session_id = session_id
+            rec.status = PackageCheckStatus.SESSION_LAUNCHED
+            rec.updated_at = utcnow_iso()
+            await conn.execute(
+                """
+                UPDATE package_updates
+                SET session_id = ?, status = ?, updated_at = ?
+                WHERE package_name = ?
+                """,
+                (rec.session_id, str(rec.status), rec.updated_at, package_name),
+            )
+            return rec
 
         return await self._run_write(_op)

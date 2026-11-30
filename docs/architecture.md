@@ -22,7 +22,7 @@ graph TD
     subgraph Application ["Application Layer (Services & Protocol Ports)"]
         SCHED["SessionScheduler (Bounded Concurrency, HITL, Startup Reconciliation)"]
         BUS["EventBus (Bounded Per-Task & Global SSE Pub/Sub)"]
-        SAS["SingleAgentService (Coordinator / Tech Lead / Parallel Fan-Out)"]
+        SAS["SessionRunnerService (Coordinator / Tech Lead / Parallel Fan-Out)"]
         PIPE["WorkUnitPipelineEngine (Deterministic Stage-Gate Runner)"]
         COST["CostController (Task, Daily & Monthly Budgets + Ledger)"]
         KNOW["KnowledgeService (Hybrid RRF Priming & Consolidation)"]
@@ -78,7 +78,7 @@ graph TD
 | [app/domain/cost.py](../app/domain/cost.py) | Domain | `TokenUsage` math, `ModelPricing.calculate_usd()`, `CostLedgerEntry`, `BudgetPolicy`, `BudgetVerdict`, and offline `compute_deterministic_embedding()`. |
 | [app/domain/text_compaction.py](../app/domain/text_compaction.py) | Domain | `compact_command_output()` and `compact_diff_output()` — trims noisy logs/diffs while preserving headers, compiler/test error lines, and tails. |
 | [app/application/ports.py](../app/application/ports.py) | Application | `@runtime_checkable` `Protocol` interfaces (`AgentHarnessPort`, `StoragePort`, `PricingCatalogPort`, `WorktreePort`, `JustToolProviderPort`) and callback types. |
-| [app/application/single_agent_service.py](../app/application/single_agent_service.py) | Application | Prompt classification, **Swarm-Path** (`coordinator` -> `tech_lead` -> `WorkUnit`s) vs. **Fast-Path** routing, parallel `WorkUnit` fan-out (`mode="multi"`), `READY_FOR_REVIEW` / `approve_and_land`, guarded escalation recovery, and session management. |
+| [app/application/session_runner_service.py](../app/application/session_runner_service.py) | Application | Prompt classification, **Swarm-Path** (`coordinator` -> `tech_lead` -> `WorkUnit`s) vs. **Fast-Path** routing, parallel `WorkUnit` fan-out (`mode="multi"`), `READY_FOR_REVIEW` / `approve_and_land`, guarded escalation recovery, and session management. |
 | [app/application/scheduler.py](../app/application/scheduler.py) | Application | `SessionScheduler` enforcing `max_concurrent_tasks`, async HITL `WAITING_FOR_INPUT` futures, pause/resume/cancel, startup reconciliation, WAL checkpointing, and `active_server_lease` heartbeats. |
 | [app/application/event_bus.py](../app/application/event_bus.py) | Application | Bounded-queue in-process pub/sub `EventBus` bridging SQLite-persisted `TaskEvent` sequence IDs and live SSE frames. |
 | [app/application/pipeline.py](../app/application/pipeline.py) | Application | `WorkUnitPipelineEngine` state machine executing `agent`, `gate`, and `commit` stages with `@hooks.stop` edit verification and pre-commit guards. |
@@ -101,13 +101,13 @@ graph TD
 
 ## 2. Request & Pipeline Execution Flows
 
-### 2.1 Swarm-Path vs. Fast-Path Routing (`SingleAgentService`)
+### 2.1 Swarm-Path vs. Fast-Path Routing (`SessionRunnerService`)
 
 ```mermaid
 sequenceDiagram
     actor User
     participant CLI as Inbound CLI / REPL
-    participant SAS as SingleAgentService
+    participant SAS as SessionRunnerService
     participant Coord as Coordinator (hydrogen, low)
     participant Lead as Tech Lead (neon, high)
     participant Engine as WorkUnitPipelineEngine
@@ -138,7 +138,7 @@ sequenceDiagram
             end
         end
     end
-    SAS-->>CLI: SingleAgentRunResult
+    SAS-->>CLI: SessionRunResult
     CLI-->>User: Render Pipeline Stepper, Summary & Cost Panel
 ```
 

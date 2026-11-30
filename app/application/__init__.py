@@ -22,8 +22,8 @@ __all__ = [
     "PipelineRunResult",
     "PricingCatalogPort",
     "RequestRoute",
-    "SingleAgentRunResult",
-    "SingleAgentService",
+    "SessionRunResult",
+    "SessionRunnerService",
     "StageTurnResult",
     "StoragePort",
     "WorkUnitPipelineEngine",
@@ -45,10 +45,10 @@ def __getattr__(name: str) -> Any:
         from app.application import pipeline
 
         return getattr(pipeline, name)
-    if name in {"RequestRoute", "SingleAgentRunResult", "SingleAgentService"}:
-        from app.application import single_agent_service
+    if name in {"RequestRoute", "SessionRunResult", "SessionRunnerService"}:
+        from app.application import session_runner
 
-        return getattr(single_agent_service, name)
+        return getattr(session_runner, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

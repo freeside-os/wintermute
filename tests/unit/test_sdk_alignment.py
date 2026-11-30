@@ -381,10 +381,10 @@ async def test_pipeline_blocks_halted_reviewer_and_resumed_coordinator_uses_forw
         feed_fetcher=lambda _u: {},
     )
     await container.initialize(sync_pricing=False)
-    res1 = await container.single_agent_service.execute_prompt("Hello", use_worktree=False)
+    res1 = await container.session_runner.execute_prompt("Hello", use_worktree=False)
     assert seen_scopes[0] == BudgetScope.LIFETIME
 
-    await container.single_agent_service.execute_prompt(
+    await container.session_runner.execute_prompt(
         "Follow up", task_id=res1.task.id, use_worktree=False
     )
     assert seen_scopes[1] == BudgetScope.FORWARD_LOOKING

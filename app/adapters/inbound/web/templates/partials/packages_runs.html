@@ -1,0 +1,42 @@
+{% import "partials/_ui.html" as ui %}
+<div id="packages-runs"
+     {% if data.is_running %}hx-get="/api/packages/runs?partial=1" hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
+  {% if data.is_running %}
+  <p class="wm-sub wm-tone-run" style="margin-bottom: 0.5rem;">Upstream check in progress…</p>
+  {% endif %}
+  {% set runs = data.recent_runs %}
+  {% if not runs %}
+  <div class="wm-empty">{{ ui.icon("activity", 18) }}<span>No upstream watch runs recorded yet.</span></div>
+  {% else %}
+  <div class="table-wrapper" tabindex="0" role="region" aria-label="Recent package watch runs">
+    <table>
+      <thead>
+        <tr>
+          <th>Run</th>
+          <th>Trigger</th>
+          <th>Status</th>
+          <th class="wm-num">Checked</th>
+          <th class="wm-num">Updates</th>
+          <th class="wm-num">Errors</th>
+          <th>Started</th>
+          <th>Summary</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in runs %}
+        <tr>
+          <td class="wm-mono wm-small">{{ r.id }}</td>
+          <td><span class="wm-chip wm-mono">{{ r.trigger }}</span></td>
+          <td>{{ ui.status(r.status) }}</td>
+          <td class="wm-num wm-mono">{{ r.checked_count }}/{{ r.total_packages }}</td>
+          <td class="wm-num wm-mono">{{ r.updates_available }}</td>
+          <td class="wm-num wm-mono">{{ r.error_count }}</td>
+          <td class="wm-mono wm-small wm-muted wm-nowrap">{{ ui.ago(r.started_at) }}</td>
+          <td class="wm-small wm-muted">{{ r.summary or "—" }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>

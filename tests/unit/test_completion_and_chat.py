@@ -164,7 +164,7 @@ async def test_session_completion_gate_auto_pushes_and_blocks_dirty_worktree(tmp
     await container.initialize()
 
     # Run session: should commit, auto-push wintermute/<id>, mark COMPLETED, and populate completion_report
-    res = await container.single_agent_service.execute_prompt(
+    res = await container.session_runner.execute_prompt(
         "Update docs README", domain="docs"
     )
     assert res.task.status == TaskStatus.COMPLETED
@@ -397,7 +397,7 @@ async def test_tdd_implement_advances_when_uncommitted_edits_already_exist_and_w
     )
     await container.initialize()
 
-    res = await container.single_agent_service.execute_prompt(
+    res = await container.session_runner.execute_prompt(
         "Refactor fstools musl install",
         domain="fstools",
         pipeline_template="tdd_coding",
@@ -466,7 +466,7 @@ async def test_commit_verified_work_unit_and_worktree_justfile_copy_and_rebase_f
     )
     await container.initialize()
 
-    route = container.single_agent_service.classify_request("fix typo in fstools", domain="fstools")
+    route = container.session_runner.classify_request("fix typo in fstools", domain="fstools")
     assert route.complexity == "simple"
     assert route.pipeline_template == "standard_change"
 
@@ -532,7 +532,7 @@ async def test_commit_verified_work_unit_and_worktree_justfile_copy_and_rebase_f
         )
     )
 
-    res = await container.single_agent_service.execute_prompt(
+    res = await container.session_runner.execute_prompt(
         "commit all the changes and push",
         task_id=task_id,
     )
@@ -600,7 +600,7 @@ async def test_halted_orchestrator_marks_session_blocked_not_completed(tmp_path:
     )
     await container.initialize()
 
-    res = await container.single_agent_service.execute_prompt(
+    res = await container.session_runner.execute_prompt(
         "update all the packages in the base group", domain="packages"
     )
     assert res.task.status == TaskStatus.BLOCKED
@@ -647,7 +647,7 @@ async def test_conversational_turn_without_work_units_is_idle_not_completed(tmp_
     )
     await container.initialize()
 
-    res = await container.single_agent_service.execute_prompt(
+    res = await container.session_runner.execute_prompt(
         "how many packages are in base?", domain="docs"
     )
     assert res.task.status == TaskStatus.IDLE
@@ -779,7 +779,7 @@ async def test_promote_built_packages_survives_worktree_cleanup_and_prunes_super
     )
     await container.initialize()
 
-    res = await container.single_agent_service.execute_prompt(
+    res = await container.session_runner.execute_prompt(
         "Update bash", domain="packages"
     )
     assert res.task.status == TaskStatus.COMPLETED

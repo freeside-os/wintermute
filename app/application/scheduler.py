@@ -20,7 +20,7 @@ from app.application.ports import (
     StoragePort,
     WorktreePort,
 )
-from app.application.single_agent_service import SingleAgentService
+from app.application.session_runner_service import SessionRunnerService
 from app.bootstrap.config import WintermuteConfig
 from app.domain.models import (
     Task,
@@ -99,7 +99,7 @@ class SessionScheduler:
 
     config: WintermuteConfig
     storage: StoragePort
-    single_agent_service: SingleAgentService
+    session_runner: SessionRunnerService
     cost_controller: CostController
     harness: AgentHarnessPort
     worktree: WorktreePort
@@ -316,7 +316,7 @@ class SessionScheduler:
         if not clean_prompt:
             raise ValueError("Prompt cannot be empty.")
         effective_fast_path = False if plan_mode or mode == "ask" else fast_path
-        route = self.single_agent_service.classify_request(
+        route = self.session_runner.classify_request(
             clean_prompt,
             domain=domain,
             target=target,
@@ -400,7 +400,7 @@ class SessionScheduler:
         clean = prompt.strip()
         if not clean:
             raise ValueError("Message cannot be empty.")
-        task = await self.single_agent_service.resolve_session(task_id)
+        task = await self.session_runner.resolve_session(task_id)
         if task.status == TaskStatus.WAITING_FOR_INPUT:
             return await self.answer_interaction(task.id, [clean])
         if task.id in self._running_tasks or task.id in self._queued_jobs:
@@ -416,7 +416,7 @@ class SessionScheduler:
             self.harness.uncancel_task(task.id)
 
         if task.status == TaskStatus.READY_FOR_REVIEW:
-            await self.single_agent_service.request_changes(task.id, clean)
+            await self.session_runner.request_changes(task.id, clean)
 
         task.status = TaskStatus.QUEUED
         task.error_message = None
@@ -468,7 +468,7 @@ class SessionScheduler:
         return task
 
     async def answer_interaction(self, task_id: str, answers: list[str]) -> Task:
-        task = await self.single_agent_service.resolve_session(task_id)
+        task = await self.session_runner.resolve_session(task_id)
         cleaned_answers = [str(a).strip() for a in answers if str(a).strip()]
         if not cleaned_answers:
             raise ValueError("Answer cannot be empty.")
@@ -537,7 +537,7 @@ class SessionScheduler:
         return task
 
     async def pause_session(self, task_id: str) -> Task:
-        task = await self.single_agent_service.resolve_session(task_id)
+        task = await self.session_runner.resolve_session(task_id)
         if task.status.is_terminal:
             raise RuntimeError(f"Cannot pause terminal session '{task.id}' ({task.status.value}).")
 
@@ -580,7 +580,7 @@ class SessionScheduler:
     async def resume_session(
         self, task_id: str, *, prompt: str | None = None
     ) -> Task:
-        task = await self.single_agent_service.resolve_session(task_id)
+        task = await self.session_runner.resolve_session(task_id)
         if task.id in self._running_tasks or task.id in self._queued_jobs:
             return task
         self._pause_requested.discard(task.id)
@@ -592,7 +592,7 @@ class SessionScheduler:
             verdict = await self.cost_controller.check_budget(task)
             if not verdict.allowed:
                 raise RuntimeError(verdict.reason)
-            await self.single_agent_service._unblock_budget_paused_work_units(task.id)
+            await self.session_runner._unblock_budget_paused_work_units(task.id)
 
         task.status = TaskStatus.QUEUED
         task.error_message = None
@@ -645,7 +645,7 @@ class SessionScheduler:
         return task
 
     async def cancel_session(self, task_id: str) -> Task:
-        task = await self.single_agent_service.resolve_session(task_id)
+        task = await self.session_runner.resolve_session(task_id)
         self._cancel_requested.add(task.id)
         self._pause_requested.discard(task.id)
 
@@ -741,9 +741,9 @@ class SessionScheduler:
     async def grant_budget_and_maybe_resume(
         self, task_id: str, extra_usd: float, *, auto_resume: bool = True
     ) -> Task:
-        before = await self.single_agent_service.resolve_session(task_id)
+        before = await self.session_runner.resolve_session(task_id)
         was_paused_budget = before.status == TaskStatus.PAUSED_BUDGET
-        task = await self.single_agent_service.grant_task_budget(before.id, extra_usd)
+        task = await self.session_runner.grant_task_budget(before.id, extra_usd)
         if auto_resume and was_paused_budget:
             verdict = await self.cost_controller.check_budget(task)
             if verdict.allowed:
@@ -753,7 +753,7 @@ class SessionScheduler:
     async def update_daily_budget_and_maybe_resume(
         self, amount: float, *, additive: bool = False, auto_resume: bool = True
     ) -> tuple[float, list[str]]:
-        new_limit, _ = await self.single_agent_service.update_daily_budget(
+        new_limit, _ = await self.session_runner.update_daily_budget(
             amount, additive=additive
         )
         resumed_ids: list[str] = []
@@ -806,7 +806,7 @@ class SessionScheduler:
         interaction_cb = self._make_interaction_callback(job.task_id)
         try:
             if job.kind == "work_unit" and job.work_unit_id:
-                await self.single_agent_service.resume_work_unit(
+                await self.session_runner.resume_work_unit(
                     job.work_unit_id,
                     from_start=job.from_start,
                     prompt=job.prompt or None,
@@ -816,7 +816,7 @@ class SessionScheduler:
                     interaction_callback=interaction_cb,
                 )
             else:
-                await self.single_agent_service.execute_prompt(
+                await self.session_runner.execute_prompt(
                     job.prompt,
                     task_id=job.task_id,
                     domain=job.domain,

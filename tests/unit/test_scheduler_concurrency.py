@@ -207,7 +207,7 @@ async def test_parallel_work_unit_fanout_serialized_commits_and_atomic_costs(tmp
     )
     await container.initialize(sync_pricing=False)
 
-    res = await container.single_agent_service.execute_prompt(
+    res = await container.session_runner.execute_prompt(
         "Update zlib, curl, and openssl in packages",
         mode="multi",
     )
@@ -224,7 +224,7 @@ async def test_parallel_work_unit_fanout_serialized_commits_and_atomic_costs(tmp
     assert db_task_usd > 0.0
 
     # Verify Request Changes still records feedback on the session
-    await container.single_agent_service.request_changes(res.task.id, "Looks good, finalize.")
+    await container.session_runner.request_changes(res.task.id, "Looks good, finalize.")
 
 
 @pytest.mark.asyncio

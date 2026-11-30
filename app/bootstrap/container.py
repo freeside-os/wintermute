@@ -14,13 +14,15 @@ from app.adapters.outbound.just_synthesizer import (
 from app.adapters.outbound.network_client import NetworkEgressClient
 from app.adapters.outbound.pricing_catalog import FeedFetcher, PricingCatalogAdapter
 from app.adapters.outbound.sqlite_storage import SQLiteStorageAdapter
+from app.adapters.outbound.upstream_checker import HttpGetter, UpstreamCheckerAdapter
 from app.adapters.outbound.worktree_manager import WorktreeManagerAdapter
 from app.application.cost_service import CostController
 from app.application.event_bus import EventBus
 from app.application.knowledge_service import KnowledgeService
+from app.application.package_watch_service import PackageWatchService
 from app.application.pipeline import WorkUnitPipelineEngine
 from app.application.scheduler import SessionScheduler
-from app.application.single_agent_service import SingleAgentService
+from app.application.session_runner_service import SessionRunnerService
 from app.application.workspace_service import WorkspaceService
 from app.bootstrap.config import WintermuteConfig, load_config
 from app.bootstrap.telemetry import TelemetryRuntime, initialize_telemetry
@@ -40,10 +42,12 @@ class AppContainer:
     just_tools: JustToolSynthesizer
     harness: AntigravityHarnessAdapter
     pipeline_engine: WorkUnitPipelineEngine
-    single_agent_service: SingleAgentService
+    session_runner: SessionRunnerService
     event_bus: EventBus
     scheduler: SessionScheduler
     workspace_service: WorkspaceService
+    upstream_checker: UpstreamCheckerAdapter | None = None
+    package_watch: PackageWatchService | None = None
     network_client: NetworkEgressClient | None = None
     telemetry: TelemetryRuntime | None = None
     _initialized: bool = False
@@ -75,6 +79,7 @@ def build_container(
     command_runner: CommandRunner | None = None,
     dump_provider: DumpProvider | None = None,
     feed_fetcher: FeedFetcher | None = None,
+    upstream_http_getter: HttpGetter | None = None,
 ) -> AppContainer:
     """Build and wire an AppContainer from config and optional test doubles."""
     resolved_config = config or load_config(
@@ -132,7 +137,7 @@ def build_container(
         cost_controller=cost_controller,
         knowledge=knowledge_service,
     )
-    single_agent_service = SingleAgentService(
+    session_runner = SessionRunnerService(
         config=resolved_config,
         storage=storage,
         cost_controller=cost_controller,
@@ -144,7 +149,7 @@ def build_container(
     scheduler = SessionScheduler(
         config=resolved_config,
         storage=storage,
-        single_agent_service=single_agent_service,
+        session_runner=session_runner,
         cost_controller=cost_controller,
         harness=harness,
         worktree=worktree_manager,
@@ -155,6 +160,17 @@ def build_container(
         config=resolved_config,
         just_tools=just_tools,
         command_runner=command_runner,
+    )
+    upstream_checker = UpstreamCheckerAdapter(
+        config=resolved_config,
+        http_getter=upstream_http_getter,
+    )
+    package_watch = PackageWatchService(
+        config=resolved_config,
+        storage=storage,
+        upstream_checker=upstream_checker,
+        scheduler=scheduler,
+        event_bus=event_bus,
     )
     return AppContainer(
         config=resolved_config,
@@ -167,10 +183,12 @@ def build_container(
         just_tools=just_tools,
         harness=harness,
         pipeline_engine=pipeline_engine,
-        single_agent_service=single_agent_service,
+        session_runner=session_runner,
         event_bus=event_bus,
         scheduler=scheduler,
         workspace_service=workspace_service,
+        upstream_checker=upstream_checker,
+        package_watch=package_watch,
         network_client=network_client,
     )
 

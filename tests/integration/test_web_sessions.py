@@ -593,7 +593,7 @@ async def test_web_event_wu_labels_distinct_logs_and_clear_report_on_resume(tmp_
             TaskEvent(
                 id="evt_orch",
                 task_id=t.id,
-                source="single_agent_service",
+                source="session_runner",
                 event_type="TASK_BLOCKED",
                 content="Blocked by gate",
                 metadata={},

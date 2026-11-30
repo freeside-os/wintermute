@@ -91,7 +91,7 @@
         {% set cat = ev.event_type | event_cat %}
         {% set ev_meta = ev.metadata or {} %}
         {% set ev_wu_id = ev_meta.get("work_unit_id") %}
-        {% set ev_wu_label = wu_labels.get(ev_wu_id, ev_meta.get("work_unit_target") or ev_wu_id) if ev_wu_id else ("orchestrator" if ev.source == "single_agent_service" or ev_meta.get("role") == "orchestrator" else "") %}
+        {% set ev_wu_label = wu_labels.get(ev_wu_id, ev_meta.get("work_unit_target") or ev_wu_id) if ev_wu_id else ("orchestrator" if ev.source in ["session_runner", "single_agent_service"] or ev_meta.get("role") == "orchestrator" else "") %}
         {% set ev_wu_key = ev_wu_id or ("orchestrator" if ev_wu_label == "orchestrator" else "") %}
         <div class="wm-event-line wm-ev-{{ cat }}" data-cat="{{ cat }}" data-wu="{{ ev_wu_key }}">
           <span class="wm-faint" title="{{ ev.timestamp }}" data-local-time="{{ ev.timestamp }}">{{ (ev.timestamp | ts)[11:] }}</span>

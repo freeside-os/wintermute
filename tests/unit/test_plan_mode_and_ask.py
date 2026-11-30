@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from app.application.ports import StageTurnResult
-from app.application.single_agent_service import _is_read_only_query
+from app.application.session_runner_service import _is_read_only_query
 from app.bootstrap.config import load_config
 from app.bootstrap.container import AppContainer, build_container
 from app.domain.cost import TokenUsage
@@ -87,7 +87,7 @@ async def test_plan_mode_blocks_dispatch_until_user_approves(tmp_path: Path) -> 
     async def _interact(_questions: list[dict[str, Any]]) -> list[str]:
         return next(answers_iter)
 
-    res = await container.single_agent_service.execute_prompt(
+    res = await container.session_runner.execute_prompt(
         "Update docs with examples",
         mode="multi",
         plan_mode=True,
@@ -119,7 +119,7 @@ async def test_ask_mode_runs_researcher_hydrogen_low_without_work_units(tmp_path
         )
 
     container = await _build_container(tmp_path, turn_runner)
-    res = await container.single_agent_service.execute_prompt(
+    res = await container.session_runner.execute_prompt(
         "How does Freeside configure /etc with OverlayFS?",
         mode="ask",
         use_worktree=False,

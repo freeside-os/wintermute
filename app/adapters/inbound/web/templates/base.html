@@ -25,6 +25,7 @@
   </script>
   {% set nav = [
     ("/workspace", "Workspace", "folder", current_path.startswith("/workspace")),
+    ("/packages", "Packages", "package", current_path.startswith("/packages")),
     ("/sessions", "Sessions", "sessions", current_path.startswith("/sessions")),
     ("/admin/memory", "Memory", "memory", current_path.startswith("/admin/memory")),
   ] %}

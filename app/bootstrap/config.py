@@ -420,6 +420,24 @@ class NetworkConfig:
     denied_domains: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class PackageWatchConfig:
+    enabled: bool = True
+    interval_hours: float = 24.0
+    max_concurrency: int = 6
+    request_timeout_seconds: float = 12.0
+    include_prereleases: bool = False
+    anitya_base_url: str = "https://release-monitoring.org"
+    github_token_env: str = "GITHUB_TOKEN"
+    auto_trigger_upgrades: bool = False
+    ignored_packages: tuple[str, ...] = (
+        "base-files",
+        "base-initramfs",
+        "fstools",
+        "fspack.py",
+    )
+
+
 @dataclass(slots=True)
 class WintermuteConfig:
     workspace: WorkspaceConfig
@@ -432,6 +450,7 @@ class WintermuteConfig:
     server: ServerConfig
     telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
     network: NetworkConfig = field(default_factory=NetworkConfig)
+    package_watch: PackageWatchConfig = field(default_factory=PackageWatchConfig)
     retry: RetrySettings = field(default_factory=RetrySettings)
     tool_output_max_tokens: int | None = 16_000
     skills: dict[str, SkillDefinition] = field(default_factory=dict)
@@ -930,6 +949,39 @@ def load_config(
         model_output_max_retries=int(retry_raw.get("model_output_max_retries", 4)),
     )
 
+    pw_raw = data.get("package_watch", {})
+    pw_enabled_env = os.environ.get("WINTERMUTE_PACKAGE_WATCH_ENABLED")
+    if pw_enabled_env is not None:
+        pw_enabled = pw_enabled_env.strip().lower() in {"1", "true", "yes"}
+    else:
+        pw_enabled = bool(pw_raw.get("enabled", True))
+    pw_interval_env = os.environ.get("WINTERMUTE_PACKAGE_WATCH_INTERVAL_HOURS")
+    pw_interval_hours = (
+        float(pw_interval_env)
+        if pw_interval_env is not None
+        else float(pw_raw.get("interval_hours", 24.0))
+    )
+    pw_ignored_raw = pw_raw.get(
+        "ignored_packages",
+        ("base-files", "base-initramfs", "fstools", "fspack.py"),
+    )
+    package_watch = PackageWatchConfig(
+        enabled=pw_enabled,
+        interval_hours=max(0.1, pw_interval_hours),
+        max_concurrency=max(1, int(pw_raw.get("max_concurrency", 6))),
+        request_timeout_seconds=max(1.0, float(pw_raw.get("request_timeout_seconds", 12.0))),
+        include_prereleases=bool(pw_raw.get("include_prereleases", False)),
+        anitya_base_url=str(
+            pw_raw.get("anitya_base_url", "https://release-monitoring.org")
+        ).rstrip("/"),
+        github_token_env=str(pw_raw.get("github_token_env", "GITHUB_TOKEN")).strip()
+        or "GITHUB_TOKEN",
+        auto_trigger_upgrades=bool(pw_raw.get("auto_trigger_upgrades", False)),
+        ignored_packages=tuple(
+            str(x).strip() for x in pw_ignored_raw if str(x).strip()
+        ),
+    )
+
     skills = _load_skills(workspace.skills_dirs)
 
     sessions_raw = data.get("sessions", {})
@@ -999,6 +1051,7 @@ def load_config(
         server=server,
         telemetry=telemetry,
         network=network,
+        package_watch=package_watch,
         retry=retry,
         tool_output_max_tokens=tool_output_max_tokens,
         skills=skills,

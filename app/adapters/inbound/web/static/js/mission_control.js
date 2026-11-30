@@ -334,7 +334,7 @@
       } catch (_e) { /* ignore */ }
       const wuEl = document.querySelector('[data-wu-id="' + CSS.escape(wuId) + '"] .wm-wu-name');
       wuLabel = meta.work_unit_target || labels[wuId] || (wuEl ? wuEl.textContent.trim() : "") || wuId;
-    } else if (meta.role === "orchestrator" || parsed.source === "single_agent_service") {
+    } else if (meta.role === "orchestrator" || parsed.source === "session_runner" || parsed.source === "single_agent_service") {
       wuLabel = "orchestrator";
     }
 
@@ -510,7 +510,8 @@
   // ---------------------------------------------------------------------------
   const STATIC_COMMANDS = [
     { label: "Home — Quick guide", href: "/", group: "Go to" },
-    { label: "Workspace — repos, packages & just", href: "/workspace", group: "Go to" },
+    { label: "Workspace — repos, PRs & just", href: "/workspace", group: "Go to" },
+    { label: "Packages — build state & upstream watch", href: "/packages", group: "Go to" },
     { label: "Sessions", href: "/sessions", group: "Go to" },
     { label: "Sessions needing attention", href: "/sessions?group=attention", group: "Go to" },
     { label: "Operations — locks & worktrees", href: "/admin/operations", group: "Go to" },

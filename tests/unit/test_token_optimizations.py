@@ -314,7 +314,7 @@ async def test_coordinator_escalate_and_pipeline_escalation_thinking_levels(tmp_
     )
     await container.initialize()
 
-    res = await container.single_agent_service.execute_prompt(
+    res = await container.session_runner.execute_prompt(
         "Update zlib across packages", use_worktree=False
     )
     assert "orchestrator_turn" in res.stage_history
@@ -416,7 +416,7 @@ async def test_tech_lead_resolve_work_unit_confirms_noop_and_coordinator_ledger(
     )
     await container.initialize()
 
-    res = await container.single_agent_service.execute_prompt(
+    res = await container.session_runner.execute_prompt(
         "Update linux group packages", use_worktree=False
     )
     assert res.completed is True
@@ -435,7 +435,7 @@ async def test_resolve_work_unit_guardrails_and_dirty_worktree_ledger(
     tmp_path: Path,
 ) -> None:
     from app.adapters.outbound.sqlite_storage import SQLiteStorageAdapter
-    from app.application.single_agent_service import format_work_unit_ledger
+    from app.application.session_runner_service import format_work_unit_ledger
     from app.bootstrap.container import build_container
     from app.domain.models import WorkUnit
 
@@ -446,7 +446,7 @@ async def test_resolve_work_unit_guardrails_and_dirty_worktree_ledger(
     )
     container = build_container(config=cfg, feed_fetcher=lambda _u: {})
     await container.initialize()
-    svc = container.single_agent_service
+    svc = container.session_runner
     storage: SQLiteStorageAdapter = container.storage
 
     task = Task(id="session_guard1", title="Guardrails", prompt="Update packages")

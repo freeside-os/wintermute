@@ -109,7 +109,7 @@ class RequestRoute:
 
 
 @dataclass(slots=True)
-class SingleAgentRunResult:
+class SessionRunResult:
     """Aggregated outcome of executing a prompt in single-agent mode."""
 
     task: Task
@@ -385,7 +385,7 @@ def _format_execution_error(exc: Exception) -> str:
     return f"{type(exc).__name__}: {msg}"
 
 
-class SingleAgentService:
+class SessionRunnerService:
     """Routes prompts via Fast-Path or Swarm-Path and drives stage-gate execution."""
 
     def __init__(
@@ -503,7 +503,7 @@ class SingleAgentService:
         use_worktree: bool | None = None,
         event_callback: EventCallback | None = None,
         interaction_callback: InteractionCallback | None = None,
-    ) -> SingleAgentRunResult:
+    ) -> SessionRunResult:
         """Execute a new turn within a session Task or resume an existing task."""
         if model_override and model_override not in self._config.models:
             raise KeyError(
@@ -695,7 +695,7 @@ class SingleAgentService:
                 TaskEvent(
                     id=new_id("evt"),
                     task_id=task.id,
-                    source="single_agent_service",
+                    source="session_runner",
                     event_type="TASK_WAITING_FOR_INPUT",
                     content=summary_q or "Agent requested user input.",
                     metadata={"questions": questions},
@@ -726,7 +726,7 @@ class SingleAgentService:
         exc: Exception,
         *,
         event_callback: EventCallback | None,
-    ) -> SingleAgentRunResult:
+    ) -> SessionRunResult:
         formatted_error = _format_execution_error(exc)
         task.status = TaskStatus.FAILED
         task.error_message = formatted_error
@@ -736,7 +736,7 @@ class SingleAgentService:
             TaskEvent(
                 id=new_id("evt"),
                 task_id=task.id,
-                source="single_agent_service",
+                source="session_runner",
                 event_type="TASK_FAILED",
                 content=formatted_error,
                 metadata={"error_type": type(exc).__name__},
@@ -764,7 +764,7 @@ class SingleAgentService:
         completed: bool,
         summary: str,
         record_message: bool = True,
-    ) -> SingleAgentRunResult:
+    ) -> SessionRunResult:
         if record_message and summary.strip():
             await self._storage.append_task_message(
                 TaskMessage(
@@ -776,7 +776,7 @@ class SingleAgentService:
             )
         total_usd = await self._storage.get_task_usd_spent(task.id)
         usage = await self._storage.get_task_token_usage(task.id)
-        return SingleAgentRunResult(
+        return SessionRunResult(
             task=task,
             work_units=work_units,
             route=route,
@@ -797,7 +797,7 @@ class SingleAgentService:
         use_worktree: bool | None = None,
         event_callback: EventCallback | None = None,
         interaction_callback: InteractionCallback | None = None,
-    ) -> SingleAgentRunResult:
+    ) -> SessionRunResult:
         """Resume an incomplete WorkUnit from its current stage or retry it from stage 0."""
         if model_override and model_override not in self._config.models:
             raise KeyError(
@@ -1662,7 +1662,7 @@ class SingleAgentService:
                 TaskEvent(
                     id=new_id("evt"),
                     task_id=task.id,
-                    source="single_agent_service",
+                    source="session_runner",
                     event_type="WORK_UNIT_RESOLVED",
                     content=f"[{target_wu.id}] Resolved as COMPLETED (no changes required): {clean_summary}",
                     metadata={
@@ -1817,7 +1817,7 @@ class SingleAgentService:
                 TaskEvent(
                     id=new_id("evt"),
                     task_id=task.id,
-                    source="single_agent_service",
+                    source="session_runner",
                     event_type="WORK_UNIT_COMMITTED",
                     content=f"[{target_wu.id}] Validated and committed ({sha})",
                     metadata={"work_unit_id": target_wu.id, "commit_sha": sha},
@@ -2631,7 +2631,7 @@ class SingleAgentService:
             TaskEvent(
                 id=new_id("evt"),
                 task_id=task.id,
-                source="single_agent_service",
+                source="session_runner",
                 event_type=f"TASK_{task.status.value}",
                 content=summary[:500],
                 metadata={
@@ -2652,7 +2652,7 @@ class SingleAgentService:
             TaskEvent(
                 id=new_id("evt"),
                 task_id=task.id,
-                source="single_agent_service",
+                source="session_runner",
                 event_type="REVIEW_CHANGES_REQUESTED",
                 content=clean_feedback[:500],
                 metadata={"feedback": clean_feedback},

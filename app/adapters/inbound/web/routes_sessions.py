@@ -309,7 +309,7 @@ async def _load_shell_context(container: AppContainer) -> dict[str, Any]:
 async def _load_session_detail_context(
     container: AppContainer, task_id: str
 ) -> dict[str, Any]:
-    task = await container.single_agent_service.resolve_session(task_id)
+    task = await container.session_runner.resolve_session(task_id)
     work_units = await container.storage.list_work_units(task.id)
     messages = await container.storage.list_task_messages(task.id, limit=300)
     events_with_seq = await container.storage.list_events_since(
@@ -322,7 +322,7 @@ async def _load_session_detail_context(
         per_role_usd,
         per_wu_costs,
         orch_cost,
-    ) = await container.single_agent_service.get_task_detailed_cost_breakdown(task.id)
+    ) = await container.session_runner.get_task_detailed_cost_breakdown(task.id)
 
     policy = container.config.cost.policy
     base_limit = task.max_usd if task.max_usd is not None else policy.max_task_usd
@@ -933,7 +933,7 @@ def register_session_routes(
         title = str(body.get("title") or "").strip()
         try:
             validate_safe_id(task_id, label="session_id")
-            task = await container.single_agent_service.rename_session(task_id, title)
+            task = await container.session_runner.rename_session(task_id, title)
         except ValueError as exc:
             return json_response({"error": str(exc)}, status=400)
         except KeyError as exc:
@@ -1070,14 +1070,14 @@ def register_session_routes(
         )
         try:
             validate_safe_id(task_id, label="session_id")
-            existing = await container.single_agent_service.resolve_session(task_id)
+            existing = await container.session_runner.resolve_session(task_id)
             sched = container.scheduler.get_status()
             if (
                 existing.id in sched["running_task_ids"]
                 or existing.id in sched["queued_task_ids"]
             ):
                 await container.scheduler.cancel_session(existing.id)
-            deleted = await container.single_agent_service.delete_session(
+            deleted = await container.session_runner.delete_session(
                 existing.id, cleanup_worktree=cleanup_wt
             )
         except ValueError as exc:
@@ -1135,7 +1135,7 @@ def register_session_routes(
     async def api_work_unit_logs(_request: Request, wu_id: str) -> Response:
         try:
             validate_safe_id(wu_id, label="work_unit_id")
-            logs = await container.single_agent_service.get_work_unit_logs(wu_id)
+            logs = await container.session_runner.get_work_unit_logs(wu_id)
         except ValueError as exc:
             return json_response({"error": str(exc)}, status=400)
         except KeyError as exc:
@@ -1153,7 +1153,7 @@ def register_session_routes(
                 if repo not in container.config.workspace.sub_repos:
                     return json_response({"error": f"Unknown sub-repo '{repo}'."}, status=400)
                 sub_repos = [repo]
-            task = await container.single_agent_service.resolve_session(task_id)
+            task = await container.session_runner.resolve_session(task_id)
             diffs = await container.worktree_manager.get_structured_diff(
                 task.id, sub_repos=sub_repos
             )

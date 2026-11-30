@@ -7,12 +7,12 @@
   <div class="wm-page-head">
     <div>
       <h1>Platform</h1>
-      <p>Read-only view of configured models, agent roles, pipelines, tools, and skills</p>
+      <p>Read-only view of configured models, agent roles, pipelines, tools, skills, and package watch</p>
     </div>
   </div>
 
   <div class="wm-tabs" role="tablist">
-    {% for id, label, n in [("roles", "Agent roles", agents | length), ("models", "Models", models | length), ("pipelines", "Pipelines", pipelines | length), ("tools", "Tools", tools | length), ("skills", "Skills", skills | length)] %}
+    {% for id, label, n in [("roles", "Agent roles", agents | length), ("models", "Models", models | length), ("pipelines", "Pipelines", pipelines | length), ("tools", "Tools", tools | length), ("skills", "Skills", skills | length), ("package_watch", "Package watch", "on" if package_watch.enabled else "off")] %}
     <button type="button" class="wm-tab" role="tab" x-bind:aria-selected="tab === '{{ id }}'" x-on:click="tab = '{{ id }}'">{{ label }} <span class="wm-count">{{ n }}</span></button>
     {% endfor %}
   </div>
@@ -118,6 +118,58 @@
           {% for s in skills %}<tr><td class="wm-mono wm-nowrap">{{ s.name }}</td><td class="wm-muted">{{ s.description }}</td></tr>{% endfor %}
         </tbody>
       </table>
+    </div>
+  </section>
+
+  <section x-show="tab === 'package_watch'" x-cloak>
+    <div class="wm-card">
+      <div class="wm-card-head">
+        <h2>Package Watch</h2>
+        <div class="wm-row" style="gap: 0.5rem; align-items: center;">
+          <span class="wm-status {% if package_watch.enabled %}wm-tone-ok{% else %}wm-tone-muted{% endif %}"><span class="wm-dot"></span>{% if package_watch.enabled %}enabled{% else %}disabled{% endif %}</span>
+          {% if package_watch.is_running %}
+          <span class="wm-status wm-tone-run"><span class="wm-dot"></span>running</span>
+          {% endif %}
+          <a class="wm-btn-ghost wm-btn-sm" href="/packages">Open Packages</a>
+        </div>
+      </div>
+      <div class="table-wrapper">
+        <table>
+          <thead><tr><th>Setting</th><th>Value</th></tr></thead>
+          <tbody>
+            <tr><td class="wm-mono">enabled</td><td>{{ "true" if package_watch.enabled else "false" }}</td></tr>
+            <tr><td class="wm-mono">interval_hours</td><td class="wm-mono">{{ package_watch.interval_hours }}h</td></tr>
+            <tr><td class="wm-mono">max_concurrency</td><td class="wm-mono">{{ package_watch.max_concurrency }}</td></tr>
+            <tr><td class="wm-mono">request_timeout_seconds</td><td class="wm-mono">{{ package_watch.request_timeout_seconds }}s</td></tr>
+            <tr><td class="wm-mono">include_prereleases</td><td>{{ "true" if package_watch.include_prereleases else "false" }}</td></tr>
+            <tr><td class="wm-mono">auto_trigger_upgrades</td><td>{{ "true" if package_watch.auto_trigger_upgrades else "false" }}</td></tr>
+            <tr><td class="wm-mono">anitya_base_url</td><td class="wm-mono">{{ package_watch.anitya_base_url }}</td></tr>
+            <tr>
+              <td class="wm-mono">github_token_env</td>
+              <td>
+                <span class="wm-mono">{{ package_watch.github_token_env }}</span>
+                {% if package_watch.github_token_configured %}
+                <span class="wm-chip wm-tone-ok">configured</span>
+                {% else %}
+                <span class="wm-chip">not set</span>
+                {% endif %}
+              </td>
+            </tr>
+            <tr>
+              <td class="wm-mono">ignored_packages</td>
+              <td>
+                {% if package_watch.ignored_packages %}
+                <div class="wm-chips">
+                  {% for pkg in package_watch.ignored_packages %}<span class="wm-chip wm-mono">{{ pkg }}</span>{% endfor %}
+                </div>
+                {% else %}
+                <span class="wm-faint">–</span>
+                {% endif %}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
   </section>
 </div>

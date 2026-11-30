@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import time
 from pathlib import Path
@@ -345,6 +346,25 @@ def _load_platform_context(
             }
         )
 
+    pw = cfg.package_watch
+    package_watch = {
+        "enabled": pw.enabled,
+        "interval_hours": pw.interval_hours,
+        "max_concurrency": pw.max_concurrency,
+        "request_timeout_seconds": pw.request_timeout_seconds,
+        "include_prereleases": pw.include_prereleases,
+        "anitya_base_url": pw.anitya_base_url,
+        "github_token_env": pw.github_token_env,
+        "github_token_configured": bool(
+            pw.github_token_env and os.environ.get(pw.github_token_env, "").strip()
+        ),
+        "auto_trigger_upgrades": pw.auto_trigger_upgrades,
+        "ignored_packages": list(pw.ignored_packages),
+        "is_running": bool(
+            container.package_watch is not None and container.package_watch.is_running
+        ),
+    }
+
     return {
         "models": models,
         "agents": agents,
@@ -353,6 +373,7 @@ def _load_platform_context(
         "domain_test_targets": {k: list(v) for k, v in cfg.pipeline.domain_test_targets.items()},
         "skills": skills,
         "tools": tools,
+        "package_watch": package_watch,
         "selected_role": role_enum.value,
         "selected_domain": dom or "",
         "roles": [r.value for r in AgentRole],
@@ -426,7 +447,7 @@ def register_admin_routes(
     async def api_reset_monthly_budget(request: Request) -> Response:
         body = await _parse_body(request)
         month_prefix = str(body.get("month") or "").strip() or None
-        summary, _ = await container.single_agent_service.reset_current_month_budget(
+        summary, _ = await container.session_runner.reset_current_month_budget(
             month_prefix=month_prefix
         )
         if is_htmx(request):

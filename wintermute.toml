@@ -67,6 +67,17 @@ max_response_bytes = 262144
 allowed_domains = []
 denied_domains = []
 
+[package_watch]
+enabled = true
+interval_hours = 24
+max_concurrency = 6
+request_timeout_seconds = 12.0
+include_prereleases = false
+anitya_base_url = "https://release-monitoring.org"
+github_token_env = "GITHUB_TOKEN"
+auto_trigger_upgrades = false
+ignored_packages = ["base-files", "base-initramfs", "fstools", "fspack.py"]
+
 [retry]
 api_max_retries = 6
 api_initial_sleep_ms = 1000
@@ -232,6 +243,31 @@ thinking_level = "low"
 max_model_calls = 15
 max_tool_calls = 30
 max_total_tokens = 100_000
+
+[sessions.templates.upgrade_package]
+title = "Upgrade {package_name} to {target_version}"
+description = "Upgrade a single Freeside package to a newer upstream version."
+prompt = "Upgrade package {package_name} from {current_version} to {target_version} (upstream reference: {source_url})"
+domain = "packages"
+mode = "multi"
+
+[sessions.templates.upgrade_package.args.package_name]
+label = "Package name"
+placeholder = "curl"
+
+[sessions.templates.upgrade_package.args.current_version]
+label = "Current version"
+placeholder = "8.23.0"
+
+[sessions.templates.upgrade_package.args.target_version]
+label = "Target version"
+placeholder = "8.24.0"
+
+[sessions.templates.upgrade_package.args.source_url]
+label = "Upstream reference"
+placeholder = "https://..."
+default = "upstream"
+required = false
 
 [sessions.templates.upgrade_package_group]
 title = "Upgrade package group ({package_group})"

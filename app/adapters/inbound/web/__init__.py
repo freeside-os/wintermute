@@ -14,6 +14,7 @@ from blacksheep.server.routing import Router
 
 from app.adapters.inbound.web.rendering import STATIC_DIR, build_jinja_env
 from app.adapters.inbound.web.routes_admin import register_admin_routes
+from app.adapters.inbound.web.routes_packages import register_packages_routes
 from app.adapters.inbound.web.routes_sessions import register_session_routes
 from app.adapters.inbound.web.routes_workspace import register_workspace_routes
 from app.adapters.inbound.web.security import (
@@ -36,6 +37,7 @@ def create_app(
     sync_pricing: bool = True,
     enable_telemetry_middleware: bool = True,
     start_scheduler: bool = True,
+    start_package_watch: bool = True,
 ) -> Any:
     """Create and wire the BlackSheep Web Mission Control & Admin ASGI application."""
     resolved_container = container or build_container()
@@ -69,6 +71,7 @@ def create_app(
     )
     register_admin_routes(bs_app, resolved_container, jinja_env)
     register_workspace_routes(bs_app, resolved_container, jinja_env)
+    register_packages_routes(bs_app, resolved_container, jinja_env)
 
     pricing_sync_task: asyncio.Task[Any] | None = None
 
@@ -86,6 +89,12 @@ def create_app(
         await resolved_container.initialize(sync_pricing=False)
         if start_scheduler:
             await resolved_container.scheduler.start()
+        if (
+            start_package_watch
+            and resolved_container.package_watch is not None
+            and resolved_container.config.package_watch.enabled
+        ):
+            await resolved_container.package_watch.start_periodic_loop()
         if sync_pricing:
             pricing_sync_task = asyncio.create_task(
                 _background_pricing_sync(),
@@ -99,6 +108,8 @@ def create_app(
             pricing_sync_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await pricing_sync_task
+        if resolved_container.package_watch is not None:
+            await resolved_container.package_watch.stop_periodic_loop()
         if start_scheduler:
             await resolved_container.scheduler.shutdown()
         resolved_container.shutdown()

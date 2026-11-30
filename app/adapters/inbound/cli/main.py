@@ -33,7 +33,7 @@ from app.adapters.inbound.cli.ui import (
     split_summary_and_question,
 )
 from app.application.ports import EventCallback, InteractionCallback
-from app.application.single_agent_service import SingleAgentRunResult
+from app.application.session_runner_service import SessionRunResult
 from app.bootstrap.container import AppContainer, build_container
 from app.domain.cost import TokenUsage
 from app.domain.models import AgentRole, Task, TaskStatus, WorkUnit, utcnow_iso
@@ -205,7 +205,7 @@ class CliThinkingProgress:
 
 
 def _render_run_result(
-    console: Console, container: AppContainer, result: SingleAgentRunResult
+    console: Console, container: AppContainer, result: SessionRunResult
 ) -> str | None:
     tpl = container.config.resolve_template_for_domain(
         result.route.domain, override=result.route.pipeline_template
@@ -283,7 +283,7 @@ async def _render_task_cost(
         if trailing_question:
             console.print(render_agent_question_panel(trailing_question))
         return
-    total_usd, usage, per_role = await container.single_agent_service.get_task_cost_breakdown(
+    total_usd, usage, per_role = await container.session_runner.get_task_cost_breakdown(
         task.id
     )
     refreshed = await container.storage.get_task(task.id) or task
@@ -426,7 +426,7 @@ async def _maybe_interactive_budget_top_up(
     *,
     console: Console,
     container: AppContainer,
-    result: SingleAgentRunResult,
+    result: SessionRunResult,
     domain: str | None,
     target: str | None,
     pipeline: str | None,
@@ -437,7 +437,7 @@ async def _maybe_interactive_budget_top_up(
     interaction_cb: InteractionCallback,
     complexity: str | None = None,
     fast_path: bool = False,
-) -> SingleAgentRunResult:
+) -> SessionRunResult:
     if result.task.status != TaskStatus.PAUSED_BUDGET or not sys.stdin.isatty():
         return result
     if not click.confirm(
@@ -448,9 +448,9 @@ async def _maybe_interactive_budget_top_up(
     extra_usd = float(click.prompt("Additional USD budget", type=float, default=5.0))
     if extra_usd <= 0:
         return result
-    await container.single_agent_service.grant_task_budget(result.task.id, extra_usd)
+    await container.session_runner.grant_task_budget(result.task.id, extra_usd)
     console.print(f"[cyan]Granted +${extra_usd:.2f} USD. Resuming session {result.task.id}...[/cyan]")
-    return await container.single_agent_service.execute_prompt(
+    return await container.session_runner.execute_prompt(
         result.task.prompt,
         task_id=result.task.id,
         domain=domain or result.task.domain,
@@ -546,7 +546,7 @@ async def _load_and_render_session(
     max_work_units: int | None = 5,
 ) -> Task:
     task, work_units, messages, _ = (
-        await container.single_agent_service.get_session_overview(selector, message_limit=200)
+        await container.session_runner.get_session_overview(selector, message_limit=200)
     )
     (
         total_usd,
@@ -554,7 +554,7 @@ async def _load_and_render_session(
         per_role,
         per_wu_costs,
         orch_cost,
-    ) = await container.single_agent_service.get_task_detailed_cost_breakdown(task.id)
+    ) = await container.session_runner.get_task_detailed_cost_breakdown(task.id)
     lease = await _get_active_server_lease(container)
     owner_label = _owned_task_map(lease).get(task.id)
     console.print(
@@ -584,7 +584,7 @@ async def _print_sessions_list(
     limit: int = 20,
     active_task_id: str | None = None,
 ) -> None:
-    sessions = await container.single_agent_service.list_sessions(status=status, limit=limit)
+    sessions = await container.session_runner.list_sessions(status=status, limit=limit)
     if not sessions:
         console.print("[dim]No stored sessions found.[/dim]")
         return
@@ -665,7 +665,7 @@ def chat_cmd(
         container = runner.run(_init_chat())
         console = _console()
         active_task: Task | None = None
-        last_result: SingleAgentRunResult | None = None
+        last_result: SessionRunResult | None = None
         fast_path_mode = fast_path
 
         if resume_task_id:
@@ -687,7 +687,7 @@ def chat_cmd(
             nonlocal active_task, last_result
             history.record(text)
             with progress:
-                result = await container.single_agent_service.execute_prompt(
+                result = await container.session_runner.execute_prompt(
                     text,
                     task_id=active_task.id if active_task else None,
                     domain=domain,
@@ -750,7 +750,7 @@ def chat_cmd(
             console.print(f"[medium_purple1]{action_word} WorkUnit {wu_id}...[/medium_purple1]")
             try:
                 with progress:
-                    result = await container.single_agent_service.resume_work_unit(
+                    result = await container.session_runner.resume_work_unit(
                         wu_id,
                         from_start=from_start,
                         prompt=hint_text,
@@ -796,7 +796,7 @@ def chat_cmd(
             first = args[0].lower()
             if first in {"reset", "reset-month", "--reset"}:
                 summary, refreshed = (
-                    await container.single_agent_service.reset_current_month_budget(
+                    await container.session_runner.reset_current_month_budget(
                         task_id=active_task.id if active_task else None
                     )
                 )
@@ -842,7 +842,7 @@ def chat_cmd(
                     and active_task.status == TaskStatus.PAUSED_BUDGET
                 )
                 new_limit, updated_task = (
-                    await container.single_agent_service.update_daily_budget(
+                    await container.session_runner.update_daily_budget(
                         amount,
                         additive=additive,
                         task_id=active_task.id if active_task else None,
@@ -872,7 +872,7 @@ def chat_cmd(
                 )
                 return
             was_paused = active_task.status == TaskStatus.PAUSED_BUDGET
-            active_task = await container.single_agent_service.grant_task_budget(
+            active_task = await container.session_runner.grant_task_budget(
                 active_task.id, amount
             )
             console.print(
@@ -1016,7 +1016,7 @@ def chat_cmd(
                             continue
                         try:
                             deleted = runner.run(
-                                container.single_agent_service.delete_session(
+                                container.session_runner.delete_session(
                                     rest[0], cleanup_worktree=not keep_wt
                                 )
                             )
@@ -1049,7 +1049,7 @@ def chat_cmd(
                             continue
                         try:
                             renamed = runner.run(
-                                container.single_agent_service.rename_session(
+                                container.session_runner.rename_session(
                                     args[1], " ".join(args[2:])
                                 )
                             )
@@ -1116,7 +1116,7 @@ def chat_cmd(
                         console.print("[red]Usage: /rename <new title>[/red]")
                         continue
                     active_task = runner.run(
-                        container.single_agent_service.rename_session(
+                        container.session_runner.rename_session(
                             active_task.id, new_title
                         )
                     )
@@ -1130,7 +1130,7 @@ def chat_cmd(
                     if args:
                         try:
                             target_task = runner.run(
-                                container.single_agent_service.resolve_session(args[0])
+                                container.session_runner.resolve_session(args[0])
                             )
                         except KeyError as exc:
                             console.print(f"[red]{exc}[/red]")
@@ -1181,7 +1181,7 @@ def chat_cmd(
                     if args:
                         try:
                             target_task = runner.run(
-                                container.single_agent_service.resolve_session(args[0])
+                                container.session_runner.resolve_session(args[0])
                             )
                         except KeyError as exc:
                             console.print(f"[red]{exc}[/red]")
@@ -1313,7 +1313,7 @@ def exec_cmd(
             "Missing argument 'PROMPT' (required unless '--resume' or '--work-unit' is given)."
         )
 
-    async def _run() -> SingleAgentRunResult:
+    async def _run() -> SessionRunResult:
         container = await _ensure_container(ctx)
         console = _console()
         progress = CliThinkingProgress(console)
@@ -1327,12 +1327,12 @@ def exec_cmd(
             if budget_top_up is not None:
                 if budget_top_up <= 0:
                     raise click.BadParameter("must be positive", param_hint="--budget-top-up")
-                await container.single_agent_service.grant_task_budget(wu.task_id, budget_top_up)
+                await container.session_runner.grant_task_budget(wu.task_id, budget_top_up)
                 console.print(
                     f"[green]Granted +${budget_top_up:.2f} USD to session {wu.task_id}.[/green]"
                 )
             with progress:
-                result = await container.single_agent_service.resume_work_unit(
+                result = await container.session_runner.resume_work_unit(
                     work_unit_id,
                     from_start=from_start,
                     prompt=prompt.strip() or None,
@@ -1351,7 +1351,7 @@ def exec_cmd(
         resolved_task_id: str | None = None
         if resume_task_id:
             try:
-                existing = await container.single_agent_service.resolve_session(
+                existing = await container.session_runner.resolve_session(
                     resume_task_id
                 )
             except KeyError as exc:
@@ -1362,7 +1362,7 @@ def exec_cmd(
             if budget_top_up is not None:
                 if budget_top_up <= 0:
                     raise click.BadParameter("must be positive", param_hint="--budget-top-up")
-                await container.single_agent_service.grant_task_budget(
+                await container.session_runner.grant_task_budget(
                     resolved_task_id, budget_top_up
                 )
                 console.print(
@@ -1370,7 +1370,7 @@ def exec_cmd(
                 )
 
         with progress:
-            result = await container.single_agent_service.execute_prompt(
+            result = await container.session_runner.execute_prompt(
                 effective_prompt,
                 task_id=resolved_task_id,
                 domain=domain,
@@ -1678,7 +1678,7 @@ def sessions_rename_cmd(
     async def _run() -> None:
         container = await _ensure_container(ctx)
         try:
-            task = await container.single_agent_service.rename_session(
+            task = await container.session_runner.rename_session(
                 session_id, " ".join(title)
             )
         except (KeyError, ValueError) as exc:
@@ -1707,7 +1707,7 @@ def sessions_delete_cmd(
     async def _run() -> None:
         container = await _ensure_container(ctx)
         try:
-            deleted = await container.single_agent_service.delete_session(
+            deleted = await container.session_runner.delete_session(
                 session_id, cleanup_worktree=not keep_worktree
             )
         except KeyError as exc:
@@ -1799,7 +1799,7 @@ def budget_reset_cmd(ctx: click.Context, month_prefix: str | None) -> None:
     async def _run() -> None:
         container = await _ensure_container(ctx)
         console = _console()
-        summary, _ = await container.single_agent_service.reset_current_month_budget(
+        summary, _ = await container.session_runner.reset_current_month_budget(
             month_prefix=month_prefix
         )
         console.print(
@@ -1811,6 +1811,144 @@ def budget_reset_cmd(ctx: click.Context, month_prefix: str | None) -> None:
         await _render_task_cost(console, container, None)
 
     asyncio.run(_run())
+
+
+@cli.group("packages", invoke_without_command=True)
+@click.pass_context
+def packages_group(ctx: click.Context) -> None:
+    """Zero-LLM upstream package version watch and upgrade triggers."""
+    if ctx.invoked_subcommand is not None:
+        return
+    ctx.invoke(packages_status_cmd)
+
+
+@packages_group.command("check")
+@click.option("--pkg", "pkg_names", multiple=True, help="Optional package name(s) to check.")
+@click.option("--json", "as_json", is_flag=True, help="Emit JSON output.")
+@click.pass_context
+def packages_check_cmd(
+    ctx: click.Context,
+    pkg_names: tuple[str, ...],
+    as_json: bool,
+) -> None:
+    """Run a deterministic upstream version check across packages."""
+
+    async def _run() -> None:
+        container = await _ensure_container(ctx)
+        assert container.package_watch is not None
+        run = await container.package_watch.run_check(
+            trigger="cli",
+            packages=list(pkg_names) if pkg_names else None,
+        )
+        data = await container.package_watch.get_dashboard_data()
+        if as_json:
+            click.echo(json.dumps({"run": run.to_dict(), "summary": data["summary"]}, indent=2))
+            return
+
+        from rich.table import Table
+
+        console = _console()
+        console.print(f"[bold]{run.summary}[/bold]")
+        updates = [r for r in data["packages"] if r["status"] in {"update_available", "error"}]
+        if updates:
+            table = Table(title="Actionable Packages")
+            table.add_column("Package")
+            table.add_column("Group")
+            table.add_column("Current")
+            table.add_column("Upstream")
+            table.add_column("Provider")
+            table.add_column("Status")
+            for row in updates:
+                table.add_row(
+                    row["package_name"],
+                    row["group_name"] or "-",
+                    row["current_version"] or "-",
+                    row["latest_version"] or "-",
+                    row["provider"] or "-",
+                    row["status"],
+                )
+            console.print(table)
+
+    asyncio.run(_run())
+
+
+@packages_group.command("status")
+@click.option("--status", "status_filter", default=None, help="Filter by check status.")
+@click.option("--group", "group_filter", default=None, help="Filter by package group.")
+@click.option("--json", "as_json", is_flag=True, help="Emit JSON output.")
+@click.pass_context
+def packages_status_cmd(
+    ctx: click.Context,
+    status_filter: str | None,
+    group_filter: str | None,
+    as_json: bool,
+) -> None:
+    """Show stored upstream update status for Freeside packages."""
+
+    async def _run() -> None:
+        container = await _ensure_container(ctx)
+        assert container.package_watch is not None
+        data = await container.package_watch.get_dashboard_data(
+            status=status_filter,
+            group=group_filter,
+        )
+        if as_json:
+            click.echo(json.dumps(data, indent=2))
+            return
+
+        from rich.table import Table
+
+        console = _console()
+        s = data["summary"]
+        console.print(
+            f"Total: {s['total']} | Updates: {s['update_available']} | "
+            f"Upgrading: {s['session_launched']} | Current: {s['up_to_date']} | "
+            f"Errors: {s['error']} | Ignored: {s['ignored']}"
+        )
+        table = Table(title="Package Upstream Status")
+        table.add_column("Package")
+        table.add_column("Group")
+        table.add_column("Current")
+        table.add_column("Upstream")
+        table.add_column("Status")
+        for row in data["packages"][:50]:
+            table.add_row(
+                row["package_name"],
+                row["group_name"] or "-",
+                row["current_version"] or "-",
+                row["latest_version"] or "-",
+                row["status"],
+            )
+        console.print(table)
+
+    asyncio.run(_run())
+
+
+@packages_group.command("upgrade")
+@click.argument("package_name")
+@click.option("--version", "target_version", default=None, help="Optional target upstream version.")
+@click.pass_context
+def packages_upgrade_cmd(
+    ctx: click.Context,
+    package_name: str,
+    target_version: str | None,
+) -> None:
+    """Trigger an upgrade session for a package."""
+
+    async def _run() -> None:
+        container = await _ensure_container(ctx)
+        assert container.package_watch is not None
+        task = await container.package_watch.trigger_upgrade_session(
+            package_name,
+            target_version=target_version,
+        )
+        _console().print(
+            f"[green]Queued upgrade session {task.id} for {package_name} "
+            f"(title: {task.title}).[/green]"
+        )
+
+    asyncio.run(_run())
+
 
 
 

@@ -156,8 +156,8 @@ async def test_workspace_view_repos_packages_and_direct_just(
         nav_html = html[html.index('<nav aria-label="Main navigation">') :]
         assert nav_html.index('href="/workspace"') < nav_html.index('href="/sessions"')
         assert html.index('id="workspace-jobs"') < html.index('id="workspace-job-detail"')
-        assert "zlib" in html
-        assert "<th>Modified</th>" in html
+        assert html.index("Repositories") < html.index("Open PRs") < html.index("Just runner")
+        assert 'id="workspace-packages"' not in html
         assert "pkg::build-group" in html
 
         # 2. Git repo statuses

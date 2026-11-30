@@ -1,0 +1,189 @@
+"""Integration tests for the `/packages` Mission Control page and `/api/packages/*` endpoints."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+from blacksheep.contents import JSONContent
+from blacksheep.testing import TestClient
+
+from app.adapters.inbound.web import create_app
+from app.bootstrap.container import build_container
+
+
+def _seed_packages_workspace(tmp_path: Path) -> None:
+    (tmp_path / ".wintermute").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wintermute.toml").write_text(
+        """
+[workspace]
+sub_repos = ["packages"]
+
+[pipeline]
+default_template = "standard_change"
+
+[pipeline.templates.standard_change]
+description = "Standard change"
+stages = [
+    { name = "implement", kind = "agent", role = "coder" },
+]
+
+[package_watch]
+enabled = false
+interval_hours = 24
+ignored_packages = ["base-files"]
+
+[sessions.templates.upgrade_package]
+title = "Upgrade {package_name} to {target_version}"
+prompt = "Upgrade package {package_name} from {current_version} to {target_version} ({source_url})"
+domain = "packages"
+mode = "multi"
+""",
+        encoding="utf-8",
+    )
+
+    for name, ver, group, url in [
+        ("curl", "8.23.0", "base", "https://github.com/curl/curl/archive/v8.23.0.tar.gz"),
+        ("zlib", "1.3.1", "base", "https://github.com/madler/zlib/archive/v1.3.1.tar.gz"),
+        ("base-files", "1.0", "base", ""),
+    ]:
+        pkg_dir = tmp_path / "packages" / name
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        lines = [
+            "[package]",
+            f'name = "{name}"',
+            f'version = "{ver}"',
+            f'group = "{group}"',
+            f'description = "{name} description"',
+        ]
+        if url:
+            lines.extend(["", "[[sources]]", f'url = "{url}"'])
+        (pkg_dir / "package.manifest").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_web_packages_page_check_ignore_and_upgrade(tmp_path: Path) -> None:
+    _seed_packages_workspace(tmp_path)
+
+    # Seed a built tarball for zlib so build status & artifact columns are populated
+    out_dir = tmp_path / "build" / "packages"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "zlib-1.3.1-1.tar.gz").write_bytes(b"zlib-tar")
+
+    async def fake_http(url: str, _headers: dict[str, str]) -> tuple[int, Any]:
+        if "curl/curl/releases/latest" in url:
+            return 200, {"tag_name": "v8.24.0", "html_url": "https://github.com/curl/curl/releases/tag/v8.24.0"}
+        if "madler/zlib/releases/latest" in url:
+            return 200, {"tag_name": "v1.3.1", "html_url": "https://github.com/madler/zlib/releases/tag/v1.3.1"}
+        return 404, None
+
+    container = build_container(
+        workspace_root=tmp_path,
+        config_path=tmp_path / "wintermute.toml",
+        upstream_http_getter=fake_http,
+    )
+    app = create_app(
+        container=container,
+        sync_pricing=False,
+        enable_telemetry_middleware=False,
+        start_scheduler=False,
+        start_package_watch=False,
+    )
+    await app.start()
+    try:
+        client = TestClient(app)
+
+        # 1. GET /packages renders page, nav, build columns, and pkg::build action
+        resp = await client.get("/packages")
+        assert resp.status == 200
+        html = await resp.text()
+        assert "Packages" in html
+        assert "<th>Built</th>" in html
+        assert "<th>Modified</th>" in html
+        assert "pkg::build" in html
+        assert "curl" in html
+        assert "zlib" in html
+        assert "/packages" in html
+
+        # Obtain CSRF cookie
+        csrf_token = resp.cookies["wintermute_csrf"].value
+        headers = {
+            "X-CSRF-Token": csrf_token,
+            "Cookie": f"wintermute_csrf={csrf_token}",
+        }
+
+        # 2. POST /api/packages/check for single package
+        check_resp = await client.post(
+            "/api/packages/check",
+            content=JSONContent({"package": "curl"}),
+            headers=headers,
+        )
+        assert check_resp.status == 200
+        check_json = await check_resp.json()
+        assert check_json["started"] is True
+        assert check_json["run"]["updates_available"] == 1
+
+        # 3. GET /api/packages/updates filtering (upstream status + build_status)
+        upd_resp = await client.get("/api/packages/updates?status=update_available&q=cur")
+        assert upd_resp.status == 200
+        upd_json = await upd_resp.json()
+        assert len(upd_json["packages"]) == 1
+        assert upd_json["packages"][0]["package_name"] == "curl"
+        assert upd_json["packages"][0]["latest_version"] == "8.24.0"
+        assert upd_json["packages"][0]["build_status"] == "not_built"
+
+        built_resp = await client.get("/api/packages/updates?build_status=built")
+        assert built_resp.status == 200
+        built_json = await built_resp.json()
+        assert [p["package_name"] for p in built_json["packages"]] == ["zlib"]
+        assert built_json["packages"][0]["built_version"] == "1.3.1"
+        assert built_json["summary"]["built"] == 1
+        assert built_json["summary"]["not_built"] == 2
+
+        # 4. POST /api/packages/curl/ignore toggles ignore on and off
+        ign_resp = await client.post("/api/packages/curl/ignore", headers=headers)
+        assert ign_resp.status == 200
+        assert (await ign_resp.json())["package"]["status"] == "ignored"
+
+        unign_resp = await client.post("/api/packages/curl/ignore", headers=headers)
+        assert unign_resp.status == 200
+        assert (await unign_resp.json())["package"]["status"] == "update_available"
+
+        # 5. POST /api/packages/curl/upgrade creates a queued session and links it
+        upg_resp = await client.post(
+            "/api/packages/curl/upgrade",
+            content=JSONContent({"target_version": "8.24.0"}),
+            headers=headers,
+        )
+        assert upg_resp.status == 201
+        upg_json = await upg_resp.json()
+        task_id = upg_json["task_id"]
+        assert task_id.startswith("session_")
+
+        task = await container.storage.get_task(task_id)
+        assert task is not None
+        assert "curl" in task.prompt
+        assert "8.24.0" in task.prompt
+
+        # 6. GET /api/packages/runs returns recent run
+        runs_resp = await client.get("/api/packages/runs")
+        assert runs_resp.status == 200
+        runs_json = await runs_resp.json()
+        assert len(runs_json["recent_runs"]) >= 1
+
+        # 7. Platform page & API expose package_watch configuration
+        plat_resp = await client.get("/admin/platform")
+        assert plat_resp.status == 200
+        plat_html = await plat_resp.text()
+        assert "Package watch" in plat_html
+        assert "https://release-monitoring.org" in plat_html
+        assert "base-files" in plat_html
+
+        plat_api = await client.get("/api/admin/platform")
+        assert plat_api.status == 200
+        plat_json = await plat_api.json()
+        assert plat_json["package_watch"]["interval_hours"] == 24.0
+        assert plat_json["package_watch"]["ignored_packages"] == ["base-files"]
+    finally:
+        await app.stop()

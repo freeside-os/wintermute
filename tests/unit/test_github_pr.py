@@ -217,7 +217,7 @@ async def test_orchestrator_wrap_up_creates_pr_and_renders_link_in_completion_re
     )
     await container.initialize(sync_pricing=False)
 
-    res = await container.single_agent_service.execute_prompt("Update docs README", domain="docs")
+    res = await container.session_runner.execute_prompt("Update docs README", domain="docs")
     assert res.task.status == TaskStatus.COMPLETED
     assert orchestrator_calls["count"] == 2
     rep = res.task.completion_report

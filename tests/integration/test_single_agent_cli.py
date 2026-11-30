@@ -1,4 +1,4 @@
-"""End-to-end integration tests for M1 SingleAgentService and Click CLI."""
+"""End-to-end integration tests for M1 SessionRunnerService and Click CLI."""
 
 from __future__ import annotations
 
@@ -164,18 +164,18 @@ def _make_test_container(
 
 
 @pytest.mark.asyncio
-async def test_single_agent_service_fast_path_and_skill_routing(tmp_path: Path) -> None:
+async def test_session_runner_fast_path_and_skill_routing(tmp_path: Path) -> None:
     container, turns = _make_test_container(tmp_path)
     await container.initialize()
 
     # Without fast_path opt-in, even a single-domain CVE task starts with Tech Lead
-    default_route = container.single_agent_service.classify_request(
+    default_route = container.session_runner.classify_request(
         "Patch CVE-2025-1234 vulnerability in zlib"
     )
     assert default_route.is_fast_path is False
 
     # Opt-in via `fast_path:` prompt prefix runs fast_path directly
-    result = await container.single_agent_service.execute_prompt(
+    result = await container.session_runner.execute_prompt(
         "fast_path: Patch CVE-2025-1234 vulnerability in zlib"
     )
 
@@ -192,11 +192,11 @@ async def test_single_agent_service_fast_path_and_skill_routing(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
-async def test_single_agent_service_swarm_path_multi_domain(tmp_path: Path) -> None:
+async def test_session_runner_swarm_path_multi_domain(tmp_path: Path) -> None:
     container, turns = _make_test_container(tmp_path)
     await container.initialize()
 
-    result = await container.single_agent_service.execute_prompt(
+    result = await container.session_runner.execute_prompt(
         "Coordinate straylight daemon change and fstools CLI update"
     )
 
@@ -209,7 +209,7 @@ async def test_single_agent_service_swarm_path_multi_domain(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
-async def test_single_agent_service_budget_pause_and_top_up_resume(
+async def test_session_runner_budget_pause_and_top_up_resume(
     tmp_path: Path,
 ) -> None:
     # Make each turn cost > $0.10 while budget ceiling is $0.05
@@ -227,20 +227,20 @@ async def test_single_agent_service_budget_pause_and_top_up_resume(
     )
     await container.initialize()
 
-    paused_result = await container.single_agent_service.execute_prompt(
+    paused_result = await container.session_runner.execute_prompt(
         "Update straylight state sync"
     )
     assert paused_result.completed is False
     assert paused_result.task.status == TaskStatus.PAUSED_BUDGET
 
     # Grant enough budget to finish remaining pipeline stages
-    top_up_task = await container.single_agent_service.grant_task_budget(
+    top_up_task = await container.session_runner.grant_task_budget(
         paused_result.task.id, 10.00
     )
     assert top_up_task.status == TaskStatus.RUNNING
     assert top_up_task.extra_usd_granted == pytest.approx(10.00)
 
-    resumed_result = await container.single_agent_service.execute_prompt(
+    resumed_result = await container.session_runner.execute_prompt(
         paused_result.task.prompt,
         task_id=paused_result.task.id,
         domain="straylight",
@@ -350,7 +350,7 @@ async def test_no_worktree_direct_mode_events_and_conversation_id(tmp_path: Path
     await container.initialize()
 
     events: list[tuple[str, dict[str, Any]]] = []
-    result = await container.single_agent_service.execute_prompt(
+    result = await container.session_runner.execute_prompt(
         "Update README guide in docs",
         domain="docs",
         use_worktree=False,
@@ -475,13 +475,13 @@ def test_chat_repl_and_exec_handle_api_key_error_gracefully(tmp_path: Path) -> N
 
 def test_read_only_package_query_routes_to_investigation_audit(tmp_path: Path) -> None:
     container, _ = _make_test_container(tmp_path)
-    route = container.single_agent_service.classify_request(
+    route = container.session_runner.classify_request(
         "check what freeside packages can be updated"
     )
     assert route.domain == "packages"
     assert route.pipeline_template == "investigation_audit"
 
-    mut_route = container.single_agent_service.classify_request(
+    mut_route = container.session_runner.classify_request(
         "update zlib package to latest version"
     )
     assert mut_route.domain == "packages"
@@ -523,14 +523,14 @@ def test_tech_lead_default_welcome_banner_and_fast_path_opt_in(
 
     # 1. Default routing always starts with Tech Lead (even for single-domain asks),
     # and plural package-group prompts leave target=None.
-    group_route = container.single_agent_service.classify_request(
+    group_route = container.session_runner.classify_request(
         "update the packages in the base, builder and linux package groups"
     )
     assert group_route.domain == "packages"
     assert group_route.target is None
     assert group_route.is_fast_path is False
 
-    fp_prefix_route = container.single_agent_service.classify_request(
+    fp_prefix_route = container.session_runner.classify_request(
         "fast_path: Update guide doc"
     )
     assert fp_prefix_route.is_fast_path is True
@@ -625,7 +625,7 @@ async def test_session_as_task_conversational_tech_lead_and_fast_path_delegation
 
     # Turn 1: Conversational Coordinator reply rests cleanly in IDLE with 0 WorkUnits
     events: list[tuple[str, dict[str, Any]]] = []
-    res1 = await container.single_agent_service.execute_prompt(
+    res1 = await container.session_runner.execute_prompt(
         "Which packages should we inspect first?",
         use_worktree=False,
         event_callback=lambda kind, payload: events.append((kind, payload)),
@@ -636,7 +636,7 @@ async def test_session_as_task_conversational_tech_lead_and_fast_path_delegation
     assert "Let's focus on zlib first" in res1.summary
 
     # Turn 2 in SAME session Task: passes clean follow-up + Tech Lead delegates via fast_path=True
-    res2 = await container.single_agent_service.execute_prompt(
+    res2 = await container.session_runner.execute_prompt(
         "Go ahead with docs guide",
         task_id=res1.task.id,
         use_worktree=False,
@@ -705,7 +705,7 @@ async def test_tech_lead_escalation_executes_dispatched_recovery_units(
     )
     await container.initialize()
 
-    result = await container.single_agent_service.execute_prompt(
+    result = await container.session_runner.execute_prompt(
         "Update zlib",
         domain="packages",
         target="zlib",
@@ -801,7 +801,7 @@ def test_resume_and_retry_work_unit_service_repl_and_cli(tmp_path: Path) -> None
 
     # 1. Resume from stage 2 (skips stage 0 write_tests & stage 1 implement)
     res_resume = asyncio.run(
-        container.single_agent_service.resume_work_unit(
+        container.session_runner.resume_work_unit(
             wu.id,
             prompt="Re-run validation now",
             use_worktree=False,
@@ -887,13 +887,13 @@ def test_chat_cost_command_shows_limits_and_remaining(tmp_path: Path) -> None:
 
     # 2. After running a turn and granting a top-up: `/cost` shows task + daily spent, limits, left, and top-up
     run_res = asyncio.run(
-        container.single_agent_service.execute_prompt(
+        container.session_runner.execute_prompt(
             "Check packages status", domain="packages"
         )
     )
-    asyncio.run(container.single_agent_service.grant_task_budget(run_res.task.id, 1.50))
+    asyncio.run(container.session_runner.grant_task_budget(run_res.task.id, 1.50))
     total_usd, _, _ = asyncio.run(
-        container.single_agent_service.get_task_cost_breakdown(run_res.task.id)
+        container.session_runner.get_task_cost_breakdown(run_res.task.id)
     )
     daily_spent = asyncio.run(container.storage.get_daily_usd_spent())
     assert total_usd > 0.0
@@ -928,14 +928,14 @@ def test_cross_process_session_management_list_continue_resume_rename_delete(
     container1, seen1 = _make_test_container(tmp_path)
     asyncio.run(container1.initialize())
     res_s1 = asyncio.run(
-        container1.single_agent_service.execute_prompt(
+        container1.session_runner.execute_prompt(
             "Check zlib upgrade options",
             domain="packages",
             use_worktree=False,
         )
     )
     res_s2 = asyncio.run(
-        container1.single_agent_service.execute_prompt(
+        container1.session_runner.execute_prompt(
             "Inspect docs index",
             domain="docs",
             use_worktree=False,
@@ -967,7 +967,7 @@ def test_cross_process_session_management_list_continue_resume_rename_delete(
 
     # Bare hex prefix also resolves cleanly
     resolved_hex = asyncio.run(
-        container2.single_agent_service.resolve_session(
+        container2.session_runner.resolve_session(
             res_s1.task.id.removeprefix("session_")[:6]
         )
     )
@@ -1063,7 +1063,7 @@ def test_budget_command_updates_and_persists_daily_limit(tmp_path: Path) -> None
 
     # 3. Task paused on daily budget can be unpaused & resumed via `/budget daily +<amount>`
     paused = asyncio.run(
-        container2.single_agent_service.execute_prompt(
+        container2.session_runner.execute_prompt(
             "Check docs", domain="docs", use_worktree=False
         )
     )
@@ -1260,10 +1260,10 @@ def test_repl_sessions_id_commands_and_monthly_spend_after_delete(tmp_path: Path
     container, _ = _make_test_container(tmp_path)
     asyncio.run(container.initialize())
     res_s1 = asyncio.run(
-        container.single_agent_service.execute_prompt("Check zlib recipe", domain="packages")
+        container.session_runner.execute_prompt("Check zlib recipe", domain="packages")
     )
     res_s2 = asyncio.run(
-        container.single_agent_service.execute_prompt("Check kernel config", domain="kernel")
+        container.session_runner.execute_prompt("Check kernel config", domain="kernel")
     )
 
     monthly_before = asyncio.run(container.storage.get_monthly_usd_spent())
@@ -1297,7 +1297,7 @@ def test_repl_sessions_id_commands_and_monthly_spend_after_delete(tmp_path: Path
 
 
 def test_format_execution_error_avoids_false_positive_auth_hints() -> None:
-    from app.application.single_agent_service import _format_execution_error
+    from app.application.session_runner_service import _format_execution_error
 
     sigint_err = RuntimeError(
         "Harness process exited with code -2.\n"
@@ -1338,12 +1338,12 @@ def test_budget_reset_command_in_repl_and_cli(tmp_path: Path) -> None:
 
     # Run a task, grant extra task budget, and increase daily budget
     res_run = asyncio.run(
-        container.single_agent_service.execute_prompt(
+        container.session_runner.execute_prompt(
             "Check packages", domain="packages", use_worktree=False
         )
     )
-    asyncio.run(container.single_agent_service.grant_task_budget(res_run.task.id, 10.0))
-    asyncio.run(container.single_agent_service.update_daily_budget(200.0))
+    asyncio.run(container.session_runner.grant_task_budget(res_run.task.id, 10.0))
+    asyncio.run(container.session_runner.update_daily_budget(200.0))
     assert asyncio.run(container.storage.get_monthly_usd_spent()) > 0.0
     assert asyncio.run(container.storage.get_task_usd_spent(res_run.task.id)) > 0.0
 
@@ -1368,7 +1368,7 @@ def test_budget_reset_command_in_repl_and_cli(tmp_path: Path) -> None:
 
     # 2. Run another turn and reset via non-interactive `wintermute budget reset` CLI
     asyncio.run(
-        container.single_agent_service.execute_prompt(
+        container.session_runner.execute_prompt(
             "Check docs", domain="docs", use_worktree=False
         )
     )

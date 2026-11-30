@@ -217,7 +217,7 @@ async def test_pipeline_kb_just_and_system_metrics_emit_otel_telemetry(
         resolution="pass DESTDIR=$DESTDIR",
     )
 
-    result = await container.single_agent_service.execute_prompt(
+    result = await container.session_runner.execute_prompt(
         "Upgrade zlib package",
         domain="packages",
         target="zlib",
