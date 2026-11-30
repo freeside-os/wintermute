@@ -2,10 +2,12 @@
 {% import "partials/_diff.html" as d %}
 <div id="diff-review-panel" data-diff-review="{{ task.id }}">
   <div class="wm-row-between" style="margin-block-end: 0.75rem;">
-    <p class="wm-section-label" style="margin: 0;">Worktree changes <span class="wm-faint" style="text-transform: none; letter-spacing: 0;">· click + on any line to comment</span></p>
+    <p class="wm-section-label" style="margin: 0;">Review &amp; report <span class="wm-faint" style="text-transform: none; letter-spacing: 0;">· click + on any diff line to comment</span></p>
     <button type="button" class="wm-btn-ghost wm-btn-sm"
             hx-get="/api/sessions/{{ task.id }}/diff" hx-target="#diff-review-panel" hx-swap="outerHTML">{{ ui.icon("refresh", 13) }} Refresh</button>
   </div>
+
+  {% include "partials/completion_report.html" %}
 
   <div id="wm-diff-review-bar" class="wm-diff-review-bar" hidden>
     <div class="wm-row-between" style="gap: 0.5rem;">
@@ -19,7 +21,7 @@
     <div id="wm-dc-orphans" class="wm-dc-orphans" hidden></div>
   </div>
 
-  {% if task.review_summary %}
+  {% if not completion_report and task.review_summary %}
   <div class="wm-summary wm-md">{{ task.review_summary | md }}</div>
   {% endif %}
 

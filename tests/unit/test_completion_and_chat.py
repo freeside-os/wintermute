@@ -288,14 +288,16 @@ async def test_web_report_partial_ledger_stripping_and_chat_fingerprint_204(tmp_
     await app.start()
     try:
         client = TestClient(app)
-        # Detail page includes completion report dialog + View completion report button (no raw table in chat)
+        # Detail page includes consolidated Review & report drawer (no separate dialog, no raw table in chat)
         resp = await client.get(f"/sessions/{task.id}")
         assert resp.status == 200
         html = await resp.text()
-        assert 'id="completion-report-dialog"' in html
+        assert 'id="completion-report-dialog"' not in html
+        assert 'id="wm-diff-drawer"' in html
+        assert 'id="completion-report-body"' in html
         assert "abcdef1" in html
         assert "All docs updated cleanly." in html
-        assert "View completion report" in html
+        assert "Review &amp; report" in html
         assert "### WorkUnit Status Ledger" not in html
 
         # Report partial renders cleanly

@@ -527,7 +527,17 @@ class SessionRunnerService:
             task = await self._storage.get_task(task_id)
             if task is None:
                 raise KeyError(f"Session '{task_id}' not found")
-            is_follow_up = True
+            prior_wus = await self._storage.list_work_units(task.id)
+            prior_msgs = await self._storage.list_task_messages(task.id)
+            has_prior_turn = (
+                bool(prior_wus)
+                or bool(task.review_summary)
+                or bool(task.completion_report)
+                or any(m.sender != "user" for m in prior_msgs)
+                or sum(1 for m in prior_msgs if m.sender == "user") > 1
+                or (bool(effective_prompt) and effective_prompt != task.prompt)
+            )
+            is_follow_up = has_prior_turn
             if effective_prompt and effective_prompt != task.prompt:
                 task.prompt = f"{task.prompt}\n\nFollow-up: {effective_prompt}"
             if mode in {"single", "multi", "ask"}:
@@ -1124,9 +1134,24 @@ class SessionRunnerService:
                         escalated_to_tech_lead=False,
                         stage_history=outcome.stage_history,
                     )
+                    noop_msg = f"[{label}] {wu.summary or lead_note or 'Completed (no changes required)'}"
+                    if recovery_units:
+                        rec_outcomes, rec_summary = await self._execute_recovery_units(
+                            task,
+                            recovery_units,
+                            stage_history=local_history,
+                            model_override=model_override,
+                            use_worktree=use_worktree,
+                            event_callback=event_callback,
+                            interaction_callback=interaction_callback,
+                        )
+                        combined_msgs = [noop_msg]
+                        if rec_summary:
+                            combined_msgs.append(rec_summary)
+                        return [resolved_outcome, *rec_outcomes], combined_msgs, local_history
                     return (
                         [resolved_outcome],
-                        [f"[{label}] {wu.summary or lead_note or 'Completed (no changes required)'}"],
+                        [noop_msg],
                         local_history,
                     )
                 if recovery_units:
@@ -1568,9 +1593,16 @@ class SessionRunnerService:
         elif not prs and task.completion_report and task.completion_report.get("pull_requests"):
             prs = list(task.completion_report["pull_requests"])
 
+        awaiting_plan_approval = bool(
+            task.plan_mode
+            and task.status in {TaskStatus.WAITING_FOR_INPUT, TaskStatus.BLOCKED}
+            and not any(wu.status == "COMPLETED" for wu in work_units)
+        )
         return {
             "generated_at": utcnow_iso(),
             "status": task.status.value,
+            "plan_mode": bool(task.plan_mode),
+            "awaiting_plan_approval": awaiting_plan_approval,
             "summary": narrative,
             "highlights": list(coordinator_report.get("highlights") or [])
             if coordinator_report
@@ -1964,7 +1996,15 @@ class SessionRunnerService:
         # Orchestrator converse, research, plan, and dispatch single or batched WorkUnits.
         if not queued_units or is_follow_up:
             dispatched_this_turn: list[WorkUnit] = []
-            require_plan_approval = bool(task.plan_mode) and not existing and not is_follow_up
+            lower_turn = (turn_prompt or "").strip().lower()
+            is_plan_revision_followup = bool(
+                is_follow_up and "revise" in lower_turn and "approve" not in lower_turn
+            )
+            require_plan_approval = (
+                bool(task.plan_mode)
+                and not existing
+                and (not is_follow_up or is_plan_revision_followup)
+            )
             plan_state: dict[str, bool] | None = (
                 {"approved": False} if require_plan_approval else None
             )
@@ -2038,6 +2078,48 @@ class SessionRunnerService:
                     )
                     return refreshed, stage_history, all_ok, summary
                 # Conversational / planning turn without WorkUnit execution (or halted before dispatch).
+                if (
+                    plan_state is not None
+                    and not plan_state.get("approved", False)
+                    and not halted_reasons
+                    and task.status not in {TaskStatus.PAUSED_BUDGET, TaskStatus.PAUSED, TaskStatus.CANCELLED}
+                ):
+                    plan_q_text = (
+                        "Review the proposed plan above. Approve to start implementation, "
+                        "or reply with requested changes."
+                    )
+                    plan_questions = [
+                        {
+                            "question": plan_q_text,
+                            "options": [
+                                {"id": "approve", "text": "Approve plan and start implementation"},
+                                {"id": "revise", "text": "Revise plan"},
+                            ],
+                            "is_multi_select": False,
+                        }
+                    ]
+                    task.status = TaskStatus.WAITING_FOR_INPUT
+                    task.pending_question = plan_q_text
+                    task.review_summary = summary[:1000]
+                    task.error_message = None
+                    task.updated_at = utcnow_iso()
+                    await self._storage.upsert_task(task)
+                    await self._storage.append_event(
+                        TaskEvent(
+                            id=new_id("evt"),
+                            task_id=task.id,
+                            source="session_runner",
+                            event_type="TASK_WAITING_FOR_INPUT",
+                            content=plan_q_text,
+                            metadata={"questions": plan_questions, "plan_approval": True},
+                        )
+                    )
+                    if event_callback is not None:
+                        event_callback(
+                            "TASK_WAITING_FOR_INPUT",
+                            {"content": plan_q_text, "questions": plan_questions},
+                        )
+                    return refreshed, stage_history, True, summary
                 await self._finalize_task_status(
                     task,
                     [],
@@ -2370,8 +2452,16 @@ class SessionRunnerService:
             else ""
         )
         if is_follow_up:
+            plan_followup_block = ""
+            if task.plan_mode and not existing_work_units:
+                plan_followup_block = (
+                    "\n\nPLAN MODE IS ACTIVE:\n"
+                    "- If the user approved the plan, dispatch the planned `WorkUnit`s immediately.\n"
+                    "- If the user requested changes or a revision, update the plan and call "
+                    "`ask_question` to get explicit approval before dispatching any `WorkUnit`s."
+                )
             prompt = (
-                f"User follow-up in this session:\n{msg}{ledger_context}\n\n"
+                f"User follow-up in this session:\n{msg}{ledger_context}{plan_followup_block}\n\n"
                 f"Respond directly if this is Q&A/clarification or status reporting, call "
                 f"`resolve_work_unit(summary=..., work_unit_id=...)` if confirming an escalated WorkUnit requires no changes, "
                 f"call `commit_verified_work_unit(summary=..., work_unit_id=..., commit_message=...)` if valid uncommitted edits "

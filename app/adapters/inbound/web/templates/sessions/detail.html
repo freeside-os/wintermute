@@ -7,6 +7,7 @@
 <div class="wm-session" style="display: contents;"
      data-session-id="{{ task.id }}"
      x-data="wmSession({ taskId: '{{ task.id }}', defaultWu: '{{ default_wu }}', defaultDiffOpen: {{ 'true' if default_diff_open else 'false' }}, waitingForInput: {{ 'true' if task.status.value == 'WAITING_FOR_INPUT' else 'false' }} })"
+     x-on:wm:open-review.window="diffOpen = true"
      x-on:keydown.escape.window="if (diffOpen && !['TEXTAREA', 'INPUT'].includes(document.activeElement?.tagName)) diffOpen = false">
 
   {% include "partials/session_header.html" %}
@@ -47,15 +48,15 @@
 
     <div class="wm-diff-backdrop" x-show="diffOpen" {% if not default_diff_open %}x-cloak{% endif %}
          x-on:click="diffOpen = false" aria-hidden="true"></div>
-    <aside id="wm-diff-drawer" class="wm-diff-drawer" aria-label="Diff and review"
+    <aside id="wm-diff-drawer" class="wm-diff-drawer" aria-label="Review and report"
            x-show="diffOpen" {% if not default_diff_open %}x-cloak{% endif %}>
       <div class="wm-pane-head wm-diff-drawer-head">
         <h2>
-          {{ ui.icon("git", 13) }} Diff &amp; review
+          {{ ui.icon("git", 13) }} Review &amp; report
           {% if diff_changes %}<span class="wm-count wm-tone-warn">{{ diff_changes }}</span>{% endif %}
         </h2>
         <button type="button" class="wm-btn-ghost wm-btn-icon wm-btn-sm"
-                x-on:click="diffOpen = false" aria-label="Close diff panel" title="Close (Esc)">{{ ui.icon("x", 14) }}</button>
+                x-on:click="diffOpen = false" aria-label="Close review panel" title="Close (Esc)">{{ ui.icon("x", 14) }}</button>
       </div>
       <div class="wm-pane-body">
         {% include "partials/diff_panel.html" %}
@@ -104,23 +105,6 @@
     </div>
   </details>
 </div>
-
-<dialog id="completion-report-dialog" class="wm-report-dialog" closedby="any" aria-labelledby="completion-report-title">
-  <article>
-    <header>
-      <h2 id="completion-report-title">{{ ui.icon("activity", 15) }} Completion report</h2>
-      <div class="wm-row" style="gap: 0.4rem;">
-        <button type="button" class="wm-btn-ghost wm-btn-sm"
-                hx-get="/sessions/{{ task.id }}?partial=report" hx-target="#completion-report-body" hx-swap="outerHTML">{{ ui.icon("refresh", 13) }} Refresh</button>
-        <button type="button" class="wm-btn-ghost wm-btn-icon wm-btn-sm" command="close" commandfor="completion-report-dialog" aria-label="Close" title="Close (Esc)">{{ ui.icon("x", 14) }}</button>
-      </div>
-    </header>
-    {% include "partials/completion_report.html" %}
-    <footer>
-      <button type="button" class="wm-btn-ghost" command="close" commandfor="completion-report-dialog">Close</button>
-    </footer>
-  </article>
-</dialog>
 
 <dialog id="rename-session-dialog" aria-labelledby="rename-session-title">
   <article>

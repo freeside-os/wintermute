@@ -763,5 +763,56 @@ async def test_web_collapsible_sidebar_plan_mode_and_ask_mode(tmp_path: Path) ->
         assert msg_r.status == 200
         msg_html = await msg_r.text()
         assert "Show me my message immediately" in msg_html
+
+        # 7. Plan-mode WAITING_FOR_INPUT & BLOCKED sessions clearly surface plan approval in UI and report
+        plan_wait_task = Task(
+            id="session_plan_wait_report",
+            title="Plan awaiting approval",
+            prompt="Fix luks setup",
+            status=TaskStatus.WAITING_FOR_INPUT,
+            mode="multi",
+            plan_mode=True,
+            pending_question="Review the proposed plan above. Approve to start implementation, or reply with requested changes.",
+            review_summary="Proposed plan:\n1. Inspect cryptsetup\n2. Rebuild against openssl 4",
+        )
+        await container.storage.upsert_task(plan_wait_task)
+        wait_html = await (await client.get(f"/sessions/{plan_wait_task.id}")).text()
+        assert "Plan mode: waiting for your approval or requested changes" in wait_html
+        assert "Plan approval required" in wait_html
+        assert "Waiting for your plan approval or requested changes" in wait_html
+
+        plan_blocked_task = Task(
+            id="session_plan_blocked_report",
+            title="Plan blocked session",
+            prompt="Fix luks setup",
+            status=TaskStatus.BLOCKED,
+            mode="multi",
+            plan_mode=True,
+            error_message="Completion blocked until plan is approved.",
+            completion_report={
+                "generated_at": "2026-11-30T19:33:12+00:00",
+                "status": "BLOCKED",
+                "summary": "Proposed plan ready.",
+                "blockers": ["Waiting for plan approval"],
+                "total_usd": 0.1,
+                "total_tokens": 100,
+            },
+        )
+        await container.storage.upsert_task(plan_blocked_task)
+        blocked_html = await (await client.get(f"/sessions/{plan_blocked_task.id}")).text()
+        assert "Plan mode: session is blocked waiting for your approval or requested changes." in blocked_html
+        assert "Waiting for your plan approval or requested changes" in blocked_html
+        assert "Plan approval required before execution" in blocked_html
+        assert 'id="completion-report-dialog"' not in blocked_html
+
+        diff_r = await client.get(
+            f"/api/sessions/{plan_blocked_task.id}/diff",
+            headers={"HX-Request": "true"},
+        )
+        assert diff_r.status == 200
+        diff_html = await diff_r.text()
+        assert "Waiting for your plan approval or requested changes" in diff_html
+        assert "Worktree changes" not in diff_html
+        assert "Review &amp; report" in diff_html
     finally:
         await app.stop()

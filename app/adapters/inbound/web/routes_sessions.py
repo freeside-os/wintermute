@@ -386,11 +386,54 @@ async def _load_session_detail_context(
 
     is_running = task.id in sched["running_task_ids"]
     is_queued = task.id in sched["queued_task_ids"]
+    has_completed_wu = any(str(w["status"]).upper() == "COMPLETED" for w in wu_items)
     completion_report = (
         None
-        if (is_running or is_queued or task.status in {TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.WAITING_FOR_INPUT})
+        if (
+            is_running
+            or is_queued
+            or task.status in {TaskStatus.QUEUED, TaskStatus.RUNNING}
+            or (task.status == TaskStatus.WAITING_FOR_INPUT and not task.plan_mode)
+        )
         else task.completion_report
     )
+    if (
+        completion_report is None
+        and not is_running
+        and not is_queued
+        and task.status == TaskStatus.WAITING_FOR_INPUT
+        and task.plan_mode
+    ):
+        latest_assistant = next(
+            (m.content for m in reversed(messages) if m.sender != "user" and m.content.strip()),
+            "",
+        )
+        plan_summary = (
+            latest_assistant.split("### WorkUnit Status Ledger", 1)[0].strip()
+            or (task.review_summary or "").split("### WorkUnit Status Ledger", 1)[0].strip()
+            or task.pending_question
+            or "Plan is ready for your review."
+        )
+        completion_report = {
+            "generated_at": task.updated_at,
+            "status": task.status.value,
+            "plan_mode": True,
+            "awaiting_plan_approval": True,
+            "summary": plan_summary,
+            "highlights": [],
+            "follow_ups": [],
+            "branch": task.branch_name or f"wintermute/{task.id}",
+            "pull_requests": [],
+            "pr_url": "",
+            "git": {"ok": True, "has_changes": False, "repos": [], "blockers": []},
+            "push_results": [],
+            "work_units": [],
+            "blockers": [
+                "Waiting for your plan approval or requested changes before dispatching work."
+            ],
+            "total_usd": total_usd,
+            "total_tokens": usage.total_tokens,
+        }
     if (
         completion_report is None
         and not is_running
@@ -422,6 +465,10 @@ async def _load_session_detail_context(
         completion_report = {
             "generated_at": task.updated_at,
             "status": task.status.value,
+            "plan_mode": bool(task.plan_mode),
+            "awaiting_plan_approval": bool(
+                task.plan_mode and task.status == TaskStatus.BLOCKED and not has_completed_wu
+            ),
             "summary": (task.review_summary or "").split("### WorkUnit Status Ledger", 1)[0].strip()
             or task.error_message
             or f"Session status: {task.status.value}.",
@@ -456,6 +503,19 @@ async def _load_session_detail_context(
             "blockers": [],
             "total_usd": total_usd,
             "total_tokens": usage.total_tokens,
+        }
+    elif isinstance(completion_report, dict):
+        completion_report = {
+            **completion_report,
+            "plan_mode": bool(completion_report.get("plan_mode", task.plan_mode)),
+            "awaiting_plan_approval": bool(
+                completion_report.get(
+                    "awaiting_plan_approval",
+                    task.plan_mode
+                    and task.status in {TaskStatus.WAITING_FOR_INPUT, TaskStatus.BLOCKED}
+                    and not has_completed_wu,
+                )
+            ),
         }
 
     is_running = task.id in sched["running_task_ids"]
@@ -1165,11 +1225,17 @@ def register_session_routes(
             return json_response({"error": str(exc)}, status=404)
 
         if is_htmx(request):
+            ctx = await _load_session_detail_context(container, task.id)
             return render_template(
                 jinja_env,
                 request,
                 "partials/diff_panel.html",
-                {"task": task, "diffs": diffs},
+                {
+                    "task": task,
+                    "diffs": diffs,
+                    "completion_report": ctx.get("completion_report"),
+                    "has_completion_report": ctx.get("has_completion_report", False),
+                },
             )
         return json_response({"task_id": task.id, "diffs": diffs})
 

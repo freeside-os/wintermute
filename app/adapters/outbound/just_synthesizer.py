@@ -905,12 +905,20 @@ class JustToolSynthesizer(JustToolProviderPort):
             a PR for every sub-repository with commits on the session branch.
             """
             if create_pr_callback is not None:
-                return await create_pr_callback(
-                    title=title,
-                    body=body,
-                    base=base,
-                    repo=repo,
-                )
+                from opentelemetry import trace
+
+                try:
+                    return await create_pr_callback(
+                        title=title,
+                        body=body,
+                        base=base,
+                        repo=repo,
+                    )
+                except Exception as exc:
+                    cur_span = trace.get_current_span()
+                    if cur_span.is_recording():
+                        record_span_exception(cur_span, exc)
+                    raise
             return "Pull request tool unavailable outside an active session."
 
         return create_pull_request

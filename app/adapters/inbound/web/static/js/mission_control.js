@@ -132,9 +132,8 @@
 
   function maybeAutoOpenReport() {
     const body = document.getElementById("completion-report-body");
-    const dlg = document.getElementById("completion-report-dialog");
     const id = sessionId();
-    if (!body || !dlg || !id || dlg.open) return;
+    if (!body || !id) return;
     const status = (body.dataset.reportStatus || "").toUpperCase();
     const ts = body.dataset.reportTs || "";
     if (!ts || (status !== "COMPLETED" && status !== "READY_FOR_REVIEW")) return;
@@ -143,7 +142,7 @@
       if (sessionStorage.getItem(seenKey) === ts) return;
       sessionStorage.setItem(seenKey, ts);
     } catch (_e) { /* storage disabled */ }
-    if (typeof dlg.showModal === "function") dlg.showModal();
+    window.dispatchEvent(new CustomEvent("wm:open-review"));
   }
 
   document.addEventListener("htmx:afterSwap", function (event) {

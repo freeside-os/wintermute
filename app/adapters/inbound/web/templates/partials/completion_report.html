@@ -1,41 +1,58 @@
 {% import "partials/_ui.html" as ui %}
 {% set rep = completion_report %}
-<div id="completion-report-body"
-     class="wm-report-body"
-     data-report-ts="{{ rep.generated_at if rep else '' }}"
-     data-report-status="{{ rep.status if rep else '' }}">
+<div id="completion-report-body" class="wm-report-body" data-report-ts="{{ rep.generated_at if rep else '' }}"
+  data-report-status="{{ rep.status if rep else '' }}">
   {% if not rep %}
-  <div class="wm-empty">{{ ui.icon("activity", 22) }}<span>No completion report available yet.</span></div>
+  <div class="wm-faint wm-small" style="margin-block-end: 0.75rem;">No completion report available yet.</div>
   {% else %}
   <div class="wm-report-meta">
     {{ ui.status(rep.status) }}
     {% if rep.branch %}
-    <span class="wm-chip wm-mono" data-copy="{{ rep.branch }}" title="Click to copy branch">{{ ui.icon("branch", 12) }} {{ rep.branch }}</span>
+    <span class="wm-chip wm-mono" data-copy="{{ rep.branch }}" title="Click to copy branch">{{ ui.icon("branch", 12) }}
+      {{ rep.branch }}</span>
     {% endif %}
     {% if rep.pull_requests %}
-      {% for pr in rep.pull_requests %}
-      <a class="wm-chip wm-tone-ok" href="{{ pr.url }}" target="_blank" rel="noopener noreferrer" title="Open Pull Request">
-        {{ ui.icon("branch", 12) }} PR{% if pr.number %} #{{ pr.number }}{% endif %}{% if pr.repo %} ({{ pr.repo }}){% endif %}
-      </a>
-      {% endfor %}
+    {% for pr in rep.pull_requests %}
+    <a class="wm-chip wm-tone-ok" href="{{ pr.url }}" target="_blank" rel="noopener noreferrer"
+      title="Open Pull Request">
+      {{ ui.icon("branch", 12) }} PR{% if pr.number %} #{{ pr.number }}{% endif %}{% if pr.repo %} ({{ pr.repo }}){%
+      endif %}
+    </a>
+    {% endfor %}
     {% elif rep.pr_url %}
-    <a class="wm-chip wm-tone-ok" href="{{ rep.pr_url }}" target="_blank" rel="noopener noreferrer" title="Open Pull Request">
+    <a class="wm-chip wm-tone-ok" href="{{ rep.pr_url }}" target="_blank" rel="noopener noreferrer"
+      title="Open Pull Request">
       {{ ui.icon("branch", 12) }} Pull Request
     </a>
     {% elif rep.git and rep.git.ok and rep.git.has_changes %}
     <span class="wm-chip wm-tone-ok"><span class="wm-dot"></span>Pushed to session branch</span>
     {% elif rep.blockers %}
-    <span class="wm-chip wm-tone-warn"><span class="wm-dot"></span>{{ rep.blockers | length }} blocker{{ "s" if rep.blockers | length != 1 }}</span>
+    <span class="wm-chip wm-tone-warn"><span class="wm-dot"></span>{{ rep.blockers | length }} blocker{{ "s" if
+      rep.blockers | length != 1 }}</span>
     {% endif %}
     <span class="wm-grow"></span>
     <span class="wm-mono wm-small">{{ rep.total_usd | usd2 }} · {{ rep.total_tokens | tokens_short }} tok</span>
   </div>
 
+  {% if rep.plan_mode and (rep.awaiting_plan_approval or rep.status == "WAITING_FOR_INPUT") %}
+  <div class="wm-banner wm-tone-warn" role="status" style="margin-block: 0.75rem;">
+    {{ ui.icon("message") }}
+    <div class="wm-grow">
+      <strong>Waiting for your plan approval or requested changes</strong>
+      <p class="wm-small" style="margin: 0.25rem 0 0;">
+        Plan mode is active. Review the proposed plan below (or in the conversation panel), then approve it to start
+        implementation or reply with the changes you want.
+      </p>
+    </div>
+  </div>
+  {% endif %}
+
   {% if rep.blockers %}
   <div class="wm-banner wm-tone-warn" role="alert" style="margin-block: 0.75rem;">
     {{ ui.icon("alert") }}
     <div class="wm-grow">
-      <strong>Completion requirements not yet met</strong>
+      <strong>{{ "Plan approval required before execution" if rep.awaiting_plan_approval else "Completion requirements
+        not yet met" }}</strong>
       <ul class="wm-report-list">
         {% for b in rep.blockers %}
         <li>{{ b }}</li>
@@ -63,7 +80,7 @@
   </section>
   {% endif %}
 
-  {% if rep.git and rep.git.repos %}
+  {% if not diffs and rep.git and rep.git.repos %}
   <section class="wm-report-section">
     <p class="wm-section-label">Repositories &amp; Commits</p>
     <div class="wm-report-repos">
@@ -92,14 +109,16 @@
         <ul class="wm-commits">
           {% for c in r.commits %}
           <li>
-            <button type="button" class="wm-sha wm-sha-btn" data-copy="{{ c.sha }}" title="Copy full commit SHA">{{ c.short_sha or c.sha[:7] }}</button>
+            <button type="button" class="wm-sha wm-sha-btn" data-copy="{{ c.sha }}" title="Copy full commit SHA">{{
+              c.short_sha or c.sha[:7] }}</button>
             <span>{{ c.message }}</span>
           </li>
           {% endfor %}
         </ul>
         {% endif %}
         {% if r.dirty_files %}
-        <p class="wm-small wm-faint" style="margin: 0.35rem 0 0;">Uncommitted: <span class="wm-mono">{{ r.dirty_files[:8] | join(", ") }}</span></p>
+        <p class="wm-small wm-faint" style="margin: 0.35rem 0 0;">Uncommitted: <span class="wm-mono">{{
+            r.dirty_files[:8] | join(", ") }}</span></p>
         {% endif %}
       </div>
       {% endif %}
@@ -131,7 +150,8 @@
             <td class="wm-mono wm-faint">{{ wu.stage }}</td>
             <td>
               {% if wu.commit_sha %}
-              <button type="button" class="wm-sha wm-sha-btn" data-copy="{{ wu.commit_sha }}" title="Copy commit SHA">{{ wu.short_sha or wu.commit_sha[:7] }}</button>
+              <button type="button" class="wm-sha wm-sha-btn" data-copy="{{ wu.commit_sha }}" title="Copy commit SHA">{{
+                wu.short_sha or wu.commit_sha[:7] }}</button>
               {% else %}
               <span class="wm-faint">-</span>
               {% endif %}

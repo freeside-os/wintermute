@@ -169,3 +169,133 @@ async def test_resume_session_sends_continue_prompt_when_prior_messages_exist(
     assert job is not None
     assert job.prompt != "Original initial prompt"
     assert "Continue and resume" in job.prompt
+
+
+@pytest.mark.asyncio
+async def test_scheduled_plan_mode_initial_turn_activates_plan_gate(tmp_path: Path) -> None:
+    from app.domain.models import Task
+
+    seen_prompts: list[str] = []
+    seen_err = ""
+
+    async def turn_runner(ctx: dict[str, Any]) -> StageTurnResult:
+        nonlocal seen_err
+        role: AgentRole = ctx["role"]
+        usage = TokenUsage(prompt_tokens=100, candidate_tokens=50, total_tokens=150)
+        if role == AgentRole.ORCHESTRATOR and "PLAN MODE IS ACTIVE" in ctx.get("prompt", ""):
+            seen_prompts.append(ctx.get("prompt", ""))
+            tools = {t.__name__: t for t in ctx.get("tools", ())}
+            dispatch = tools["dispatch_work_unit"]
+            icb = ctx["interaction_callback"]
+            seen_err = await dispatch(domain="docs", target="", prompt="Update docs")
+            assert "PLAN MODE" in seen_err
+            ans = await icb([{"question": "Approve plan?", "options": []}])
+            assert ans == ["Approve plan and start implementation"]
+            msg = await dispatch(domain="docs", target="", prompt="Update docs")
+            assert msg.startswith("Dispatched wu_")
+            return StageTurnResult(response_text="Plan approved and dispatched.", usage=usage)
+        if role == AgentRole.REVIEWER:
+            return StageTurnResult(response_text="LGTM", usage=usage, files_modified=False)
+        return StageTurnResult(response_text="Done", usage=usage, files_modified=False)
+
+    container = await _build_container(tmp_path, turn_runner)
+    task = Task(
+        id="session_sched_plan_1",
+        title="Scheduled plan session",
+        prompt="Update docs",
+        status=TaskStatus.QUEUED,
+        mode="multi",
+        plan_mode=True,
+    )
+    await container.storage.upsert_task(task)
+
+    async def _approve(_questions: list[dict[str, Any]]) -> list[str]:
+        return ["Approve plan and start implementation"]
+
+    res = await container.session_runner.execute_prompt(
+        "Update docs",
+        task_id=task.id,
+        mode="multi",
+        plan_mode=True,
+        use_worktree=False,
+        interaction_callback=_approve,
+    )
+    assert any("PLAN MODE IS ACTIVE" in p for p in seen_prompts)
+    assert "PLAN MODE" in seen_err
+    assert len(res.work_units) == 1
+
+
+@pytest.mark.asyncio
+async def test_plan_mode_without_ask_question_transitions_to_waiting_for_input(
+    tmp_path: Path,
+) -> None:
+    async def turn_runner(ctx: dict[str, Any]) -> StageTurnResult:
+        usage = TokenUsage(prompt_tokens=100, candidate_tokens=50, total_tokens=150)
+        return StageTurnResult(
+            response_text="Proposed plan:\n1. Inspect fstools\n2. Update pkg.py",
+            usage=usage,
+        )
+
+    container = await _build_container(tmp_path, turn_runner)
+    res = await container.session_runner.execute_prompt(
+        "Fix pkg staleness",
+        mode="multi",
+        plan_mode=True,
+        use_worktree=False,
+    )
+    assert res.task.status == TaskStatus.WAITING_FOR_INPUT
+    assert res.task.pending_question is not None
+    assert "Approve" in res.task.pending_question
+    events = await container.storage.list_events(res.task.id)
+    assert any(ev.event_type == "TASK_WAITING_FOR_INPUT" for ev in events)
+
+
+@pytest.mark.asyncio
+async def test_escalation_resolved_noop_still_executes_recovery_units(tmp_path: Path) -> None:
+    from app.domain.models import WorkUnit
+
+    async def turn_runner(ctx: dict[str, Any]) -> StageTurnResult:
+        role: AgentRole = ctx["role"]
+        wu: WorkUnit | None = ctx.get("work_unit")
+        usage = TokenUsage(prompt_tokens=50, candidate_tokens=25, total_tokens=75)
+        tools = {t.__name__: t for t in ctx.get("tools", ())}
+        if role == AgentRole.ORCHESTRATOR and wu is None and "dispatch_work_unit" in tools:
+            await tools["dispatch_work_unit"](
+                domain="packages",
+                target="cryptsetup",
+                pipeline_template="standard_change",
+                prompt="Investigate cryptsetup",
+            )
+            return StageTurnResult(response_text="Dispatched.", usage=usage)
+        if role == AgentRole.ORCHESTRATOR and wu is not None and "resolve_work_unit" in tools:
+            await tools["resolve_work_unit"](
+                summary="No changes needed in cryptsetup.",
+                work_unit_id=wu.id,
+            )
+            await tools["dispatch_work_unit"](
+                domain="docs",
+                target="",
+                prompt="Fix docs follow-up",
+            )
+            return StageTurnResult(response_text="Resolved and dispatched follow-up.", usage=usage)
+        if wu is not None and wu.domain == "packages" and role == AgentRole.SENIOR_CODER:
+            return StageTurnResult(
+                response_text="Needs fstools change instead.",
+                usage=usage,
+                escalated=True,
+                escalation_reason="Root cause is elsewhere",
+            )
+        if role == AgentRole.REVIEWER:
+            return StageTurnResult(response_text="LGTM", usage=usage, files_modified=False)
+        return StageTurnResult(response_text="Done", usage=usage, files_modified=False)
+
+    container = await _build_container(tmp_path, turn_runner)
+    res = await container.session_runner.execute_prompt(
+        "Investigate cryptsetup",
+        mode="multi",
+        use_worktree=False,
+    )
+    assert len(res.work_units) == 2
+    by_domain = {w.domain: w for w in res.work_units}
+    assert by_domain["packages"].status == "COMPLETED"
+    assert by_domain["docs"].status != "PENDING"

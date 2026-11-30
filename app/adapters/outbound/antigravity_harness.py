@@ -54,6 +54,39 @@ _logger = logging.getLogger(__name__)
 _LOOP_EXEMPT_TOOLS = frozenset({"get_work_unit_status", "list_directory"})
 
 
+def _build_otel_hooks(agent_name: str) -> list[Any]:
+    """Return SDK OTel hooks with a PostStep cleanup guard for client-tool spans."""
+    from google.antigravity import types  # type: ignore[import-not-found]
+    from google.antigravity.hooks import hooks as hooks_base  # type: ignore[import-not-found]
+    from google.antigravity.utils.otel import (  # type: ignore[import-not-found]
+        OTelPostStepHook,
+        get_otel_hooks,
+    )
+
+    class _ToolSpanCleanupPostStepHook(hooks_base._PostStepHook):  # pylint: disable=protected-access
+        async def run(self, context: hooks_base.HookContext, data: types.Step) -> None:
+            tool_span = context.get_state("active_tool_span")
+            if tool_span:
+                if tool_span.is_recording():
+                    if getattr(data, "status", None) == types.StepStatus.ERROR:
+                        err_msg = getattr(data, "error", None) or "Tool execution failed"
+                        tool_span.set_status(trace.StatusCode.ERROR, str(err_msg))
+                    tool_span.end()
+                context.set_state("active_tool_span", None)
+
+    sdk_hooks = get_otel_hooks(agent_name=agent_name)
+    out: list[Any] = []
+    inserted = False
+    for h in sdk_hooks:
+        if isinstance(h, OTelPostStepHook) and not inserted:
+            out.append(_ToolSpanCleanupPostStepHook())
+            inserted = True
+        out.append(h)
+    if not inserted:
+        out.append(_ToolSpanCleanupPostStepHook())
+    return out
+
+
 class ToolLoopDetector:
     """Detect stuck agent tool-call loops without blocking legitimate multi-item fan-out."""
 
@@ -1115,11 +1148,7 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
 
             agent_hooks.append(_on_compaction)
             try:
-                from google.antigravity.utils.otel import (  # type: ignore[import-not-found]
-                    get_otel_hooks,
-                )
-
-                agent_hooks.extend(get_otel_hooks(agent_name=role.value))
+                agent_hooks.extend(_build_otel_hooks(agent_name=role.value))
             except Exception:
                 pass
 

@@ -13,8 +13,8 @@
     <div class="wm-msg-body wm-md">{{ (msg.content | strip_ledger) | md }}</div>
     {% if has_ledger %}
     <div style="margin-block-start: 0.45rem;">
-      <button type="button" class="wm-btn-ghost wm-btn-sm" command="show-modal" commandfor="completion-report-dialog">
-        {{ ui.icon("activity", 13) }} View completion report
+      <button type="button" class="wm-btn-ghost wm-btn-sm" x-on:click="diffOpen = true">
+        {{ ui.icon("activity", 13) }} Review &amp; report
       </button>
     </div>
     {% endif %}
@@ -23,8 +23,8 @@
   {% endif %}
 
   {% if task.status.value == "WAITING_FOR_INPUT" and questions %}
-  <div class="wm-hitl-box" role="region" aria-label="Agent clarification required">
-    <h3>{{ ui.icon("message", 14) }} Wintermute needs your input</h3>
+  <div class="wm-hitl-box" role="region" aria-label="{{ 'Plan approval required' if task.plan_mode else 'Agent clarification required' }}">
+    <h3>{{ ui.icon("message", 14) }} {{ "Plan approval required" if task.plan_mode else "Wintermute needs your input" }}</h3>
     <form method="POST" action="/api/sessions/{{ task.id }}/answer"
           hx-post="/api/sessions/{{ task.id }}/answer" hx-target="#session-chat" hx-swap="outerHTML">
       <input type="hidden" name="_csrf" value="{{ csrf_token }}">
@@ -46,7 +46,7 @@
       {% endif %}
       {% endfor %}
       <label for="hitl-answer" class="visually-hidden">Custom reply</label>
-      <input id="hitl-answer" name="answer" type="text" placeholder="…or type a custom reply">
+      <input id="hitl-answer" name="answer" type="text" placeholder="{{ '…or describe requested changes to the plan' if task.plan_mode else '…or type a custom reply' }}">
       <button type="submit" class="wm-btn-sm">Submit answer</button>
     </form>
   </div>
