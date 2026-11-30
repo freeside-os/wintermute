@@ -435,3 +435,106 @@ mode = "multi"
     assert resolved.status == CveStatus.RESOLVED
     assert resolved.session_id is None
     container.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_anitya_patch_disambiguation_by_source_url(tmp_path: Path) -> None:
+    """GNU patch must not match the unrelated OCaml patch library on Anitya."""
+    (tmp_path / "wintermute.toml").write_text("[workspace]\nsub_repos = ['packages']\n", encoding="utf-8")
+
+    anitya_items = [
+        {
+            "id": 379286,
+            "name": "patch",
+            "backend": "GitHub",
+            "ecosystem": "https://hannesm.github.io/patch/",
+            "homepage": "https://hannesm.github.io/patch/",
+            "version": "3.1.2",
+            "version_url": "hannesm/patch",
+            "stable_versions": ["3.1.2", "3.1.1"],
+        },
+        {
+            "id": 2597,
+            "name": "patch",
+            "backend": "GNU project",
+            "ecosystem": "https://www.gnu.org/software/patch/",
+            "homepage": "https://www.gnu.org/software/patch/",
+            "version": "2.8.1",
+            "version_url": "https://ftp.gnu.org/gnu/patch/",
+            "stable_versions": ["2.8.1", "2.8"],
+        },
+    ]
+
+    async def fake_http(url: str, _headers: dict[str, str]) -> tuple[int, Any]:
+        if "release-monitoring.org/api/v2/projects/?name=patch" in url:
+            return 200, {"items": anitya_items}
+        return 404, None
+
+    container = build_container(
+        workspace_root=tmp_path,
+        config_path=tmp_path / "wintermute.toml",
+        upstream_http_getter=fake_http,
+    )
+    checker = container.upstream_checker
+    assert checker is not None
+
+    res = await checker.check_package(
+        PackageManifestInfo(
+            name="patch",
+            version="2.8.1",
+            source_urls=("https://ftp.gnu.org/gnu/patch/patch-2.8.1.tar.xz",),
+        )
+    )
+    assert res.provider == "anitya"
+    assert res.latest_version == "2.8.1"
+    assert res.source_url == "https://www.gnu.org/software/patch/"
+    assert "hannesm.github.io" not in res.source_url
+
+
+@pytest.mark.asyncio
+async def test_wintermute_toml_pins_patch_to_gnu_patch(tmp_path: Path) -> None:
+    """Default wintermute.toml pins `patch` to Anitya project ID 2597 (GNU patch)."""
+    repo_root = Path(__file__).resolve().parents[3]
+    seen_urls: list[str] = []
+
+    async def fake_http(url: str, _headers: dict[str, str]) -> tuple[int, Any]:
+        seen_urls.append(url)
+        if "release-monitoring.org/api/v2/projects/?id=2597" in url:
+            return 200, {
+                "items": [
+                    {
+                        "id": 2597,
+                        "name": "patch",
+                        "backend": "GNU project",
+                        "ecosystem": "https://www.gnu.org/software/patch/",
+                        "homepage": "https://www.gnu.org/software/patch/",
+                        "version": "2.8.1",
+                        "version_url": "https://ftp.gnu.org/gnu/patch/",
+                        "stable_versions": ["2.8.1", "2.8"],
+                    }
+                ]
+            }
+        return 404, None
+
+    container = build_container(
+        workspace_root=tmp_path,
+        config_path=repo_root / "wintermute" / "wintermute.toml",
+        upstream_http_getter=fake_http,
+    )
+    assert container.config.package_watch.overrides.get("patch") == {"anitya_id": 2597}
+    checker = container.upstream_checker
+    assert checker is not None
+
+    res = await checker.check_package(
+        PackageManifestInfo(
+            name="patch",
+            version="2.8.1",
+            source_urls=("https://ftp.gnu.org/gnu/patch/patch-2.8.1.tar.xz",),
+        )
+    )
+    assert any("?id=2597" in u for u in seen_urls)
+    assert res.provider == "anitya"
+    assert res.latest_version == "2.8.1"
+    assert res.source_url == "https://www.gnu.org/software/patch/"
+    assert "hannesm.github.io" not in res.source_url
+

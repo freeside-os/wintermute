@@ -284,12 +284,84 @@ class UpstreamCheckerAdapter:
             error_message=f"GitLab returned no usable releases/tags for {project_path} (HTTP {status}).",
         )
 
+    @staticmethod
+    def _select_anitya_project(
+        items: list[Any],
+        *,
+        target_name: str,
+        source_urls: tuple[str, ...] = (),
+    ) -> dict[str, Any] | None:
+        dict_items = [item for item in items if isinstance(item, dict)]
+        if not dict_items:
+            return None
+        exact = [
+            item
+            for item in dict_items
+            if str(item.get("name") or "").strip().lower() == target_name
+        ]
+        pool = exact or dict_items
+        if len(pool) == 1 or not source_urls:
+            return pool[0]
+
+        parsed_sources: list[tuple[str, str, str]] = []
+        for raw_url in source_urls:
+            src_lower = raw_url.strip().lower()
+            if not src_lower:
+                continue
+            src_host = (urlparse(src_lower).hostname or "").lower()
+            parts = src_host.split(".")
+            src_base = ".".join(parts[-2:]) if len(parts) >= 2 else src_host
+            parsed_sources.append((src_lower, src_host, src_base))
+
+        if not parsed_sources:
+            return pool[0]
+
+        def _score(item: dict[str, Any]) -> int:
+            score = 0
+            version_url = str(item.get("version_url") or "").strip().lower()
+            homepage = str(item.get("homepage") or "").strip().lower()
+            ecosystem = str(item.get("ecosystem") or "").strip().lower()
+            backend = str(item.get("backend") or "").strip().lower()
+
+            for src_lower, src_host, src_base in parsed_sources:
+                if version_url.startswith(("http://", "https://", "ftp://")):
+                    v_prefix = version_url.rstrip("/") + "/"
+                    if src_lower.startswith(v_prefix) or src_lower == version_url:
+                        score += 100
+                    elif src_host and (urlparse(version_url).hostname or "").lower() == src_host:
+                        score += 40
+                elif version_url and backend == "github" and src_host == "github.com":
+                    if f"github.com/{version_url}" in src_lower:
+                        score += 80
+
+                for ref_url in (homepage, ecosystem):
+                    if not ref_url.startswith(("http://", "https://", "ftp://")):
+                        continue
+                    ref_host = (urlparse(ref_url).hostname or "").lower()
+                    if not ref_host:
+                        continue
+                    if src_host and ref_host == src_host:
+                        score += 30
+                    else:
+                        ref_parts = ref_host.split(".")
+                        ref_base = ".".join(ref_parts[-2:]) if len(ref_parts) >= 2 else ref_host
+                        if src_base and ref_base == src_base:
+                            score += 20
+
+                if src_host.endswith("gnu.org") and backend == "gnu project":
+                    score += 25
+
+            return score
+
+        return max(pool, key=_score)
+
     async def _check_anitya(
         self,
         *,
         package_name: str,
         anitya_id: int | None = None,
         anitya_project: str | None = None,
+        source_urls: tuple[str, ...] = (),
         include_prereleases: bool,
     ) -> UpstreamCheckResult:
         base = self.config.package_watch.anitya_base_url.rstrip("/")
@@ -318,15 +390,12 @@ class UpstreamCheckerAdapter:
             )
 
         target_name = (anitya_project or package_name).strip().lower()
-        chosen = next(
-            (
-                item
-                for item in items
-                if isinstance(item, dict) and str(item.get("name") or "").strip().lower() == target_name
-            ),
-            items[0],
+        chosen = self._select_anitya_project(
+            items,
+            target_name=target_name,
+            source_urls=source_urls,
         )
-        if not isinstance(chosen, dict):
+        if chosen is None:
             return UpstreamCheckResult(
                 latest_version=None,
                 provider="anitya",
@@ -383,7 +452,8 @@ class UpstreamCheckerAdapter:
     async def check_package(self, pkg: PackageManifestInfo) -> UpstreamCheckResult:
         """Query upstream for the latest version of `pkg`. Never raises on network errors."""
         include_pre = self.config.package_watch.include_prereleases
-        upstream_cfg = pkg.upstream_config or {}
+        config_override = self.config.package_watch.overrides.get(pkg.name, {})
+        upstream_cfg = {**config_override, **(pkg.upstream_config or {})}
         try:
             # 1. Explicit [upstream] overrides
             if upstream_cfg.get("github"):
@@ -418,12 +488,14 @@ class UpstreamCheckerAdapter:
                 return await self._check_anitya(
                     package_name=pkg.name,
                     anitya_id=int(upstream_cfg["anitya_id"]),
+                    source_urls=pkg.source_urls,
                     include_prereleases=include_pre,
                 )
             if upstream_cfg.get("anitya_project"):
                 return await self._check_anitya(
                     package_name=pkg.name,
                     anitya_project=str(upstream_cfg["anitya_project"]),
+                    source_urls=pkg.source_urls,
                     include_prereleases=include_pre,
                 )
 
@@ -460,6 +532,7 @@ class UpstreamCheckerAdapter:
             # 3. Anitya fallback
             return await self._check_anitya(
                 package_name=pkg.name,
+                source_urls=pkg.source_urls,
                 include_prereleases=include_pre,
             )
         except Exception as exc:

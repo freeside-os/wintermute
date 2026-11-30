@@ -81,6 +81,10 @@ anitya_base_url = "https://release-monitoring.org"
 github_token_env = "GITHUB_TOKEN"
 auto_trigger = false
 
+[package_watch.upgrade.overrides.patch]
+# Pin GNU patch (id=2597) so name collisions do not match OCaml patch (id=379286).
+anitya_id = 2597
+
 [package_watch.cve]
 enabled = true
 min_severity = "high"

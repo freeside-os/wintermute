@@ -116,7 +116,15 @@ def test_harness_thinking_override_compaction_and_conversation_isolation(tmp_pat
         conversation_id=None,
     )
     assert getattr(coder_cfg, "conversation_id", None) is None
-    assert coder_cfg.models[0].endpoint.options.thinking_level == types.ThinkingLevel.LOW
+    assert coder_cfg.models[0].endpoint.options.thinking_level == types.ThinkingLevel.MEDIUM
+
+    researcher_cfg = harness.build_sdk_agent_config(
+        role=AgentRole.RESEARCHER,
+        tools=[],
+        worktree_path=str(tmp_path),
+        conversation_id=None,
+    )
+    assert researcher_cfg.models[0].endpoint.options.thinking_level == types.ThinkingLevel.LOW
 
     assert not hasattr(cfg.models["neon"], "thinking_level")
     # Explicit thinking_level_override overrides role config
