@@ -149,6 +149,9 @@ async def test_reset_current_month_budget_clears_expenses_and_extra_budgets(tmp_
     pricing = PricingCatalogAdapter(config=cfg, storage=storage)
     controller = CostController(config=cfg, storage=storage, pricing_catalog=pricing)
 
+    default_daily = cfg.cost.policy.max_daily_usd
+    assert default_daily != pytest.approx(250.0)
+
     # Set a custom daily limit and grant extra task budget
     await controller.set_daily_limit(250.0)
     assert cfg.cost.policy.max_daily_usd == pytest.approx(250.0)
@@ -222,7 +225,7 @@ async def test_reset_current_month_budget_clears_expenses_and_extra_budgets(tmp_
     assert refreshed_task.status == TaskStatus.RUNNING
     assert refreshed_task.error_message is None
     assert await storage.get_setting("max_daily_usd") is None
-    assert cfg.cost.policy.max_daily_usd == pytest.approx(100.0)
+    assert cfg.cost.policy.max_daily_usd == pytest.approx(default_daily)
 
     # Re-initializing DB does NOT resurrect 2026-11 spend from cost_ledger
     await storage.initialize()
