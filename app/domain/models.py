@@ -135,6 +135,18 @@ class WorkUnit:
 
 
 @dataclass(slots=True)
+class Attachment:
+    id: str
+    task_id: str
+    message_id: str | None
+    filename: str
+    mime_type: str
+    size_bytes: int
+    storage_relpath: str
+    created_at: str = field(default_factory=utcnow_iso)
+
+
+@dataclass(slots=True)
 class Task:
     id: str
     title: str
@@ -158,6 +170,7 @@ class Task:
     error_message: str | None = None
     created_at: str = field(default_factory=utcnow_iso)
     updated_at: str = field(default_factory=utcnow_iso)
+    attachments: list[Attachment] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -199,6 +212,7 @@ class TaskMessage:
     sender: str
     content: str
     created_at: str = field(default_factory=utcnow_iso)
+    attachments: list[Attachment] = field(default_factory=list)
 
 
 @dataclass(slots=True)

@@ -7,9 +7,10 @@ import contextlib
 import hmac
 import json
 from collections.abc import AsyncIterable
+from pathlib import Path
 from typing import Any
 
-from blacksheep import Application, Cookie, CookieSameSiteMode, Request, Response, redirect
+from blacksheep import Application, Content, Cookie, CookieSameSiteMode, Request, Response, redirect
 from blacksheep import json as json_response
 from blacksheep.server.sse import ServerSentEvent, ServerSentEventsResponse
 from jinja2 import Environment
@@ -17,8 +18,14 @@ from jinja2 import Environment
 from app.adapters.inbound.web.rendering import is_htmx, render_template
 from app.adapters.inbound.web.security import (
     AUTH_COOKIE_NAME,
+    safe_resolve_under,
     sign_auth_cookie,
     validate_safe_id,
+)
+from app.application.attachments import (
+    AttachmentValidationError,
+    ValidatedUpload,
+    validate_image_uploads,
 )
 from app.bootstrap.container import AppContainer
 from app.domain.models import AgentRole, StageKind, TaskStatus, utcnow_iso
@@ -38,6 +45,50 @@ async def _parse_body(request: Request) -> dict[str, Any]:
                 out[k] = v
         return out
     return {}
+
+
+async def _parse_body_and_uploads(
+    request: Request,
+) -> tuple[dict[str, Any], list[ValidatedUpload]]:
+    ct = request.content_type() or b""
+    if b"multipart/form-data" in ct.lower():
+        parts = await request.multipart()
+        body: dict[str, Any] = {}
+        raw_uploads: list[tuple[str | None, str | None, bytes]] = []
+        for part in parts or []:
+            name = (
+                part.name.decode("utf-8", errors="replace")
+                if isinstance(part.name, bytes)
+                else (part.name or "")
+            )
+            file_name = (
+                part.file_name.decode("utf-8", errors="replace")
+                if isinstance(part.file_name, bytes)
+                else part.file_name
+            )
+            part_ct = (
+                part.content_type.decode("utf-8", errors="replace")
+                if isinstance(part.content_type, bytes)
+                else part.content_type
+            )
+            data = part.data if isinstance(part.data, bytes) else bytes(part.data or b"")
+            if file_name is not None:
+                if not file_name and not data:
+                    continue
+                raw_uploads.append((file_name or None, part_ct, data))
+            elif name:
+                val = data.decode("utf-8", errors="replace")
+                if name in body:
+                    existing = body[name]
+                    if isinstance(existing, list):
+                        existing.append(val)
+                    else:
+                        body[name] = [existing, val]
+                else:
+                    body[name] = val
+        uploads = validate_image_uploads(raw_uploads) if raw_uploads else []
+        return body, uploads
+    return await _parse_body(request), []
 
 
 def _as_bool(val: Any, default: bool = False) -> bool:
@@ -94,6 +145,19 @@ def _extract_task_prs(task: Any) -> list[dict[str, Any]]:
     return prs
 
 
+def _attachment_to_dict(att: Any) -> dict[str, Any]:
+    return {
+        "id": att.id,
+        "task_id": att.task_id,
+        "message_id": att.message_id,
+        "filename": att.filename,
+        "mime_type": att.mime_type,
+        "size_bytes": att.size_bytes,
+        "created_at": att.created_at,
+        "url": f"/api/sessions/{att.task_id}/attachments/{att.id}",
+    }
+
+
 def _task_to_dict(task: Any, *, msg_count: int = 0, wu_count: int = 0, total_usd: float = 0.0) -> dict[str, Any]:
     return {
         "id": task.id,
@@ -122,6 +186,9 @@ def _task_to_dict(task: Any, *, msg_count: int = 0, wu_count: int = 0, total_usd
         "message_count": msg_count,
         "work_unit_count": wu_count,
         "total_usd": total_usd,
+        "attachments": [
+            _attachment_to_dict(a) for a in (getattr(task, "attachments", None) or ())
+        ],
     }
 
 
@@ -312,6 +379,14 @@ async def _load_session_detail_context(
     task = await container.session_runner.resolve_session(task_id)
     work_units = await container.storage.list_work_units(task.id)
     messages = await container.storage.list_task_messages(task.id, limit=300)
+    all_attachments = await container.storage.list_attachments(task.id)
+    task.attachments = [a for a in all_attachments if a.message_id is None]
+    attachments_by_msg: dict[str, list[Any]] = {}
+    for att in all_attachments:
+        if att.message_id:
+            attachments_by_msg.setdefault(att.message_id, []).append(att)
+    for msg in messages:
+        msg.attachments = attachments_by_msg.get(msg.id, [])
     events_with_seq = await container.storage.list_events_since(
         task.id, after_seq=0, limit=200
     )
@@ -382,7 +457,11 @@ async def _load_session_detail_context(
         1 for d in diffs if d.get("has_changes") or d.get("commits") or d.get("status_lines")
     )
     last_msg_id = messages[-1].id if messages else ""
-    chat_fingerprint = f"{len(messages)}:{last_msg_id}:{task.status.value}:{len(questions)}"
+    chat_fingerprint = (
+        f"{len(messages)}:{last_msg_id}:{task.status.value}:{len(questions)}:{len(all_attachments)}"
+        if all_attachments
+        else f"{len(messages)}:{last_msg_id}:{task.status.value}:{len(questions)}"
+    )
 
     is_running = task.id in sched["running_task_ids"]
     is_queued = task.id in sched["queued_task_ids"]
@@ -809,7 +888,10 @@ def register_session_routes(
 
     @app.router.post("/api/sessions")
     async def api_create_session(request: Request) -> Response:
-        body = await _parse_body(request)
+        try:
+            body, uploads = await _parse_body_and_uploads(request)
+        except AttachmentValidationError as exc:
+            return json_response({"error": str(exc)}, status=400)
         session_template_name = str(body.get("session_template") or "").strip()
         sess_tpl = None
         tpl_args: dict[str, Any] = {}
@@ -840,7 +922,7 @@ def register_session_routes(
         else:
             prompt = str(body.get("prompt") or "").strip()
 
-        if not prompt:
+        if not prompt and not uploads:
             return json_response({"error": "Prompt is required."}, status=400)
         title = str(body.get("title") or "").strip() or (
             sess_tpl.render_optional(sess_tpl.title, tpl_args) if sess_tpl else None
@@ -905,6 +987,7 @@ def register_session_routes(
                 plan_mode=plan_mode,
                 model_override=model_override,
                 max_usd=max_usd,
+                attachments=uploads,
             )
         except (ValueError, KeyError) as exc:
             return json_response({"error": str(exc)}, status=400)
@@ -964,6 +1047,10 @@ def register_session_routes(
                         "sender": m.sender,
                         "content": m.content,
                         "created_at": m.created_at,
+                        "attachments": [
+                            _attachment_to_dict(a)
+                            for a in (getattr(m, "attachments", None) or ())
+                        ],
                     }
                     for m in ctx["messages"]
                 ],
@@ -1013,8 +1100,13 @@ def register_session_routes(
 
     @app.router.post("/api/sessions/{task_id}/messages")
     async def api_send_message(request: Request, task_id: str) -> Response:
-        body = await _parse_body(request)
-        content = str(body.get("content") or body.get("prompt") or "").strip()
+        try:
+            body, uploads = await _parse_body_and_uploads(request)
+        except AttachmentValidationError as exc:
+            return json_response({"error": str(exc)}, status=400)
+        content = str(
+            body.get("content") or body.get("prompt") or body.get("message") or ""
+        ).strip()
         fast_path_raw = body.get("fast_path")
         fast_path = (
             _as_bool(fast_path_raw)
@@ -1025,7 +1117,11 @@ def register_session_routes(
         try:
             validate_safe_id(task_id, label="session_id")
             task = await container.scheduler.send_message(
-                task_id, content, fast_path=fast_path, model_override=model_override
+                task_id,
+                content,
+                fast_path=fast_path,
+                model_override=model_override,
+                attachments=uploads,
             )
         except ValueError as exc:
             return json_response({"error": str(exc)}, status=400)
@@ -1038,6 +1134,50 @@ def register_session_routes(
             ctx = await _load_session_detail_context(container, task.id)
             return render_template(jinja_env, request, "partials/session_chat.html", ctx)
         return json_response({"session": _task_to_dict(task)}, status=202)
+
+    @app.router.get("/api/sessions/{task_id}/attachments/{attachment_id}")
+    async def api_get_attachment(
+        _request: Request, task_id: str, attachment_id: str
+    ) -> Response:
+        try:
+            validate_safe_id(task_id, label="session_id")
+            validate_safe_id(attachment_id, label="attachment_id")
+        except ValueError:
+            return json_response({"error": "Attachment not found."}, status=404)
+
+        attachment = await container.storage.get_attachment(task_id, attachment_id)
+        if attachment is None:
+            return json_response({"error": "Attachment not found."}, status=404)
+
+        rel_parts = [
+            p for p in Path(attachment.storage_relpath).parts if p and p != "."
+        ]
+        if not rel_parts:
+            return json_response({"error": "Attachment not found."}, status=404)
+        try:
+            file_path = safe_resolve_under(
+                container.config.workspace.app_data_dir, *rel_parts
+            )
+        except (ValueError, PermissionError):
+            return json_response({"error": "Attachment not found."}, status=404)
+
+        if not file_path.is_file():
+            return json_response({"error": "Attachment not found."}, status=404)
+
+        data = file_path.read_bytes()
+        safe_filename = attachment.filename.replace('"', "")
+        return Response(
+            200,
+            headers=[
+                (b"X-Content-Type-Options", b"nosniff"),
+                (
+                    b"Content-Disposition",
+                    f'inline; filename="{safe_filename}"'.encode(),
+                ),
+                (b"Cache-Control", b"private, max-age=3600"),
+            ],
+            content=Content(attachment.mime_type.encode("utf-8"), data),
+        )
 
     @app.router.post("/api/sessions/{task_id}/answer")
     async def api_answer_interaction(request: Request, task_id: str) -> Response:

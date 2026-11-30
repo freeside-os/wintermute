@@ -27,6 +27,7 @@ from app.domain.cost import (
 )
 from app.domain.models import (
     AgentRole,
+    Attachment,
     KnowledgeEntry,
     SubagentRun,
     Task,
@@ -234,6 +235,24 @@ class SQLiteStorageAdapter(StoragePort):
                     created_at TEXT NOT NULL,
                     FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
                 );
+
+                CREATE TABLE IF NOT EXISTS task_attachments (
+                    id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL,
+                    message_id TEXT,
+                    filename TEXT NOT NULL,
+                    mime_type TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    storage_relpath TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_task_attachments_task_id
+                    ON task_attachments(task_id);
+
+                CREATE INDEX IF NOT EXISTS idx_task_attachments_message_id
+                    ON task_attachments(message_id);
 
                 CREATE TABLE IF NOT EXISTS cost_ledger (
                     id TEXT PRIMARY KEY,
@@ -614,6 +633,102 @@ class SQLiteStorageAdapter(StoragePort):
                 )
                 for r in rows
             ]
+
+    def _row_to_attachment(self, row: aiosqlite.Row) -> Attachment:
+        return Attachment(
+            id=row["id"],
+            task_id=row["task_id"],
+            message_id=row["message_id"],
+            filename=row["filename"],
+            mime_type=row["mime_type"],
+            size_bytes=int(row["size_bytes"]),
+            storage_relpath=row["storage_relpath"],
+            created_at=row["created_at"],
+        )
+
+    async def save_attachments(self, attachments: Sequence[Attachment]) -> None:
+        if not attachments:
+            return
+
+        async def _op(conn: aiosqlite.Connection) -> None:
+            await conn.executemany(
+                """
+                INSERT INTO task_attachments (
+                    id, task_id, message_id, filename, mime_type,
+                    size_bytes, storage_relpath, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    message_id=excluded.message_id,
+                    filename=excluded.filename,
+                    mime_type=excluded.mime_type,
+                    size_bytes=excluded.size_bytes,
+                    storage_relpath=excluded.storage_relpath
+                """,
+                [
+                    (
+                        att.id,
+                        att.task_id,
+                        att.message_id,
+                        att.filename,
+                        att.mime_type,
+                        int(att.size_bytes),
+                        att.storage_relpath,
+                        att.created_at,
+                    )
+                    for att in attachments
+                ],
+            )
+
+        await self._run_write(_op)
+
+    async def list_attachments(
+        self, task_id: str, *, message_id: str | None = None
+    ) -> list[Attachment]:
+        async with self._connect() as conn:
+            if message_id is not None:
+                cursor = await conn.execute(
+                    """
+                    SELECT * FROM task_attachments
+                    WHERE task_id = ? AND message_id = ?
+                    ORDER BY rowid ASC
+                    """,
+                    (task_id, message_id),
+                )
+            else:
+                cursor = await conn.execute(
+                    """
+                    SELECT * FROM task_attachments
+                    WHERE task_id = ?
+                    ORDER BY rowid ASC
+                    """,
+                    (task_id,),
+                )
+            rows = await cursor.fetchall()
+            return [self._row_to_attachment(r) for r in rows]
+
+    async def get_attachment(
+        self, task_id: str, attachment_id: str
+    ) -> Attachment | None:
+        async with self._connect() as conn:
+            cursor = await conn.execute(
+                """
+                SELECT * FROM task_attachments
+                WHERE task_id = ? AND id = ?
+                """,
+                (task_id, attachment_id),
+            )
+            row = await cursor.fetchone()
+            return self._row_to_attachment(row) if row else None
+
+    async def delete_attachments(self, task_id: str) -> int:
+        async def _op(conn: aiosqlite.Connection) -> int:
+            cursor = await conn.execute(
+                "DELETE FROM task_attachments WHERE task_id = ?",
+                (task_id,),
+            )
+            return int(cursor.rowcount or 0)
+
+        return await self._run_write(_op)
 
     async def get_session_stats(
         self, task_ids: Sequence[str]

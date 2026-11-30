@@ -13,6 +13,7 @@ import tempfile
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from opentelemetry import trace
@@ -34,9 +35,78 @@ from app.bootstrap.telemetry import (
     wintermute_metrics,
 )
 from app.domain.cost import TokenUsage
-from app.domain.models import AgentRole, Task, WorkUnit
+from app.domain.models import AgentRole, Attachment, Task, WorkUnit
 
 TurnRunner = Callable[[dict[str, Any]], Awaitable[StageTurnResult]]
+
+
+def build_attachment_prompt_and_media(
+    prompt: str,
+    attachments: Sequence[Attachment],
+    app_data_dir: Path,
+    *,
+    types_mod: Any | None = None,
+) -> tuple[str, list[Any]]:
+    """Build annotated prompt text and optional SDK native Image items for attached screenshots.
+
+    For MIME types natively supported by `google.antigravity.types.Image` (PNG, JPEG, WebP),
+    constructs native `types.Image` content items AND appends a concise path reference so
+    subagents and downstream stages can also inspect them. For unsupported native MIME types
+    (e.g., GIF) or when the SDK module is unavailable, appends a `view_file` hint pointing to
+    the absolute path under `app_data_dir`.
+    """
+    if not attachments:
+        return prompt, []
+
+    supported_mimes: frozenset[str] = (
+        getattr(types_mod, "SUPPORTED_IMAGE_MIMES", frozenset())
+        if types_mod is not None
+        else frozenset()
+    )
+    image_cls = getattr(types_mod, "Image", None) if types_mod is not None else None
+
+    annotations: list[str] = []
+    media_items: list[Any] = []
+    for att in attachments:
+        abs_path = (app_data_dir / att.storage_relpath).resolve()
+        attached_natively = False
+        if (
+            image_cls is not None
+            and att.mime_type in supported_mimes
+            and abs_path.is_file()
+        ):
+            try:
+                media_items.append(
+                    image_cls(
+                        data=abs_path.read_bytes(),
+                        mime_type=att.mime_type,
+                        description=att.filename,
+                    )
+                )
+                attached_natively = True
+            except Exception as exc:
+                _logger.warning(
+                    "Failed to build native SDK Image for attachment %s (%s): %s",
+                    att.id,
+                    att.filename,
+                    exc,
+                )
+
+        if attached_natively:
+            annotations.append(
+                f"[Attached screenshot: {att.filename} ({att.mime_type}, {att.size_bytes} bytes) at {abs_path}]"
+            )
+        else:
+            annotations.append(
+                f"[Attached screenshot: {att.filename} ({att.mime_type}, {att.size_bytes} bytes) at {abs_path} — use view_file to inspect this image]"
+            )
+
+    block = "\n".join(annotations)
+    if prompt and prompt.strip():
+        annotated_prompt = f"{prompt.rstrip()}\n\n{block}"
+    else:
+        annotated_prompt = block
+    return annotated_prompt, media_items
 
 _BLOCKED_RAW_COMMANDS = (
     "cargo ",
@@ -1298,6 +1368,7 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
         exclude_skills: Sequence[str] | None = None,
         env_overrides: dict[str, str] | None = None,
         response_schema: type[Any] | dict[str, Any] | None = None,
+        attachments: Sequence[Attachment] = (),
     ) -> StageTurnResult:
         if task.id in self._cancelled_tasks:
             return StageTurnResult(
@@ -1318,6 +1389,8 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
             span.set_attribute("wintermute.model.alias", model_profile.alias)
             span.set_attribute("wintermute.read_only", bool(read_only))
             span.set_attribute("wintermute.budget_scope", budget_scope.value)
+            if attachments:
+                span.set_attribute("wintermute.attachments.count", len(attachments))
             turn_t0 = time.perf_counter()
             cur_async_task = asyncio.current_task()
             if cur_async_task is not None:
@@ -1354,12 +1427,24 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                 )
 
                 if self.turn_runner is not None:
+                    sdk_types_mod: Any | None = None
+                    with contextlib.suppress(ImportError):
+                        from google.antigravity import types as sdk_types_mod  # type: ignore[import-not-found]
+
+                    annotated_prompt, media_items = build_attachment_prompt_and_media(
+                        prompt,
+                        attachments,
+                        self.config.workspace.app_data_dir,
+                        types_mod=sdk_types_mod,
+                    )
                     result = await self.turn_runner(
                         {
                             "task": task,
                             "work_unit": work_unit,
                             "role": role,
-                            "prompt": prompt,
+                            "prompt": annotated_prompt,
+                            "attachments": tuple(attachments),
+                            "media_items": media_items,
                             "tools": tools,
                             "worktree_path": worktree_path,
                             "read_only": read_only,
@@ -1395,7 +1480,17 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                     )
                     return result
 
-                from google.antigravity import Agent  # type: ignore[import-not-found]
+                from google.antigravity import Agent, types  # type: ignore[import-not-found]
+
+                annotated_prompt, media_items = build_attachment_prompt_and_media(
+                    prompt,
+                    attachments,
+                    self.config.workspace.app_data_dir,
+                    types_mod=types,
+                )
+                chat_payload: Any = (
+                    [annotated_prompt, *media_items] if media_items else annotated_prompt
+                )
 
                 async with Agent(config=sdk_cfg) as agent:
                     sb_status = getattr(agent, "sandbox_status", None)
@@ -1424,7 +1519,7 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                                     },
                                 )
 
-                    response = await agent.chat(prompt)
+                    response = await agent.chat(chat_payload)
                     self._active_responses.setdefault(task.id, set()).add(response)
                     try:
                         text = await stream_chat_response(

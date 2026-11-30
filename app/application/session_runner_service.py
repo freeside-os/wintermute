@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from app.application.attachments import delete_task_attachments_dir
 from app.application.cost_service import CostController
 from app.application.pipeline import PipelineRunResult, WorkUnitPipelineEngine
 from app.application.ports import (
@@ -31,6 +32,7 @@ from app.bootstrap.telemetry import (
 from app.domain.cost import TokenUsage
 from app.domain.models import (
     AgentRole,
+    Attachment,
     SessionSummary,
     SubagentRun,
     Task,
@@ -504,6 +506,7 @@ class SessionRunnerService:
         use_worktree: bool | None = None,
         event_callback: EventCallback | None = None,
         interaction_callback: InteractionCallback | None = None,
+        attachments: Sequence[Attachment] = (),
     ) -> SessionRunResult:
         """Execute a new turn within a session Task or resume an existing task."""
         if model_override and model_override not in self._config.models:
@@ -512,6 +515,15 @@ class SessionRunnerService:
             )
 
         effective_prompt, _ = _strip_fast_path_prefix(prompt)
+        llm_turn_prompt = (
+            effective_prompt
+            if effective_prompt.strip()
+            else (
+                "Please inspect the attached screenshot(s) and respond accordingly."
+                if attachments
+                else effective_prompt
+            )
+        )
         route = self.classify_request(
             prompt,
             domain=domain,
@@ -536,6 +548,7 @@ class SessionRunnerService:
                 or any(m.sender != "user" for m in prior_msgs)
                 or sum(1 for m in prior_msgs if m.sender == "user") > 1
                 or (bool(effective_prompt) and effective_prompt != task.prompt)
+                or bool(attachments and prior_msgs)
             )
             is_follow_up = has_prior_turn
             if effective_prompt and effective_prompt != task.prompt:
@@ -558,9 +571,11 @@ class SessionRunnerService:
             await self._storage.upsert_task(task)
         else:
             resolved_mode = mode if mode in {"single", "multi", "ask"} else "single"
+            first_line = effective_prompt.splitlines()[0][:100] if effective_prompt.strip() else ""
+            default_title = "Screenshot attachment" if attachments else "Wintermute Session"
             task = Task(
                 id=new_id("session"),
-                title=effective_prompt.splitlines()[0][:100] or "Wintermute Session",
+                title=first_line or default_title,
                 prompt=effective_prompt,
                 status=TaskStatus.RUNNING,
                 mode=resolved_mode,
@@ -622,32 +637,35 @@ class SessionRunnerService:
                         task,
                         route,
                         event_callback,
-                        turn_prompt=effective_prompt,
+                        turn_prompt=llm_turn_prompt,
                         is_follow_up=is_follow_up,
                         model_override=model_override,
                         use_worktree=use_worktree,
                         interaction_callback=wrapped_interaction,
+                        attachments=attachments,
                     )
                 elif route.is_fast_path and not task.plan_mode:
                     work_units, stage_history, completed, summary = await self._execute_fast_path(
                         task,
                         route,
                         event_callback,
-                        turn_prompt=effective_prompt,
+                        turn_prompt=llm_turn_prompt,
                         model_override=model_override,
                         use_worktree=use_worktree,
                         interaction_callback=wrapped_interaction,
+                        attachments=attachments,
                     )
                 else:
                     work_units, stage_history, completed, summary = await self._execute_swarm_path(
                         task,
                         route,
                         event_callback,
-                        turn_prompt=effective_prompt,
+                        turn_prompt=llm_turn_prompt,
                         is_follow_up=is_follow_up,
                         model_override=model_override,
                         use_worktree=use_worktree,
                         interaction_callback=wrapped_interaction,
+                        attachments=attachments,
                     )
             except asyncio.CancelledError:
                 span.set_attribute("wintermute.task.status", task.status.value)
@@ -937,6 +955,7 @@ class SessionRunnerService:
         model_override: str | None = None,
         use_worktree: bool | None = None,
         interaction_callback: InteractionCallback | None = None,
+        attachments: Sequence[Attachment] = (),
     ) -> tuple[list[WorkUnit], list[str], bool, str]:
         if event_callback:
             event_callback(
@@ -956,10 +975,13 @@ class SessionRunnerService:
         )
         if work_unit is None:
             effective = turn_prompt or task.prompt
+            if not effective.strip() and attachments:
+                effective = "Please inspect the attached screenshot(s) and respond accordingly."
+            first_line = effective.splitlines()[0][:100] if effective.strip() else ""
             work_unit = WorkUnit(
                 id=new_id("wu"),
                 task_id=task.id,
-                title=effective.splitlines()[0][:100] or task.title,
+                title=first_line or task.title,
                 domain=route.domain,
                 target=route.target,
                 pipeline_template=route.pipeline_template,
@@ -976,6 +998,7 @@ class SessionRunnerService:
             use_worktree=use_worktree,
             event_callback=event_callback,
             interaction_callback=interaction_callback,
+            attachments=attachments,
         )
 
     async def _run_work_unit_with_recovery(
@@ -987,6 +1010,7 @@ class SessionRunnerService:
         use_worktree: bool | None = None,
         event_callback: EventCallback | None = None,
         interaction_callback: InteractionCallback | None = None,
+        attachments: Sequence[Attachment] = (),
     ) -> tuple[list[WorkUnit], list[str], bool, str]:
         outcome = await self._pipeline_engine.execute_work_unit(
             task,
@@ -995,6 +1019,7 @@ class SessionRunnerService:
             use_worktree=use_worktree,
             event_callback=event_callback,
             interaction_callback=interaction_callback,
+            attachments=attachments,
         )
         stage_history = list(outcome.stage_history)
         work_units = [work_unit]
@@ -1893,6 +1918,7 @@ class SessionRunnerService:
         model_override: str | None = None,
         use_worktree: bool | None = None,
         interaction_callback: InteractionCallback | None = None,
+        attachments: Sequence[Attachment] = (),
     ) -> tuple[list[WorkUnit], list[str], bool, str]:
         """Answer project/codebase questions read-only using the Researcher agent (hydrogen/low)."""
         if event_callback:
@@ -1905,6 +1931,8 @@ class SessionRunnerService:
                 },
             )
         msg = (turn_prompt or task.prompt).strip()
+        if not msg and attachments:
+            msg = "Please inspect the attached screenshot(s) and respond accordingly."
         repos = ", ".join(self._config.workspace.sub_repos) or "bootstrap, docs, fstools, installer, packages, straylight, wintermute"
         if is_follow_up:
             prompt = (
@@ -1933,6 +1961,7 @@ class SessionRunnerService:
             use_worktree=False if use_worktree is None else use_worktree,
             interaction_callback=interaction_callback,
             event_callback=event_callback,
+            attachments=attachments,
         )
         summary = answer_text.strip() or "No answer generated."
         await self._finalize_task_status(task, [], summary)
@@ -1949,6 +1978,7 @@ class SessionRunnerService:
         model_override: str | None = None,
         use_worktree: bool | None = None,
         interaction_callback: InteractionCallback | None = None,
+        attachments: Sequence[Attachment] = (),
     ) -> tuple[list[WorkUnit], list[str], bool, str]:
         route_mode = "orchestrator"
         if event_callback:
@@ -2048,6 +2078,7 @@ class SessionRunnerService:
                 interaction_callback=turn_interaction,
                 event_callback=event_callback,
                 halted_reasons=halted_reasons,
+                attachments=attachments,
             )
 
             if task.status == TaskStatus.PAUSED_BUDGET:
@@ -2223,6 +2254,7 @@ class SessionRunnerService:
         interaction_callback: InteractionCallback | None = None,
         event_callback: EventCallback | None = None,
         halted_reasons: list[dict[str, str]] | None = None,
+        attachments: Sequence[Attachment] = (),
     ) -> str:
         """Shared orchestrator execution helper for Coordinator and Tech Lead turns."""
         role_cfg = self._config.agents[role.value]
@@ -2341,6 +2373,7 @@ class SessionRunnerService:
                 event_callback=event_callback,
                 subagent_tools=subagent_tools,
                 env_overrides=wt_env,
+                attachments=attachments,
             )
             wintermute_metrics.record_stage(
                 stage=stage_name,
@@ -2432,6 +2465,7 @@ class SessionRunnerService:
         interaction_callback: InteractionCallback | None = None,
         event_callback: EventCallback | None = None,
         halted_reasons: list[dict[str, str]] | None = None,
+        attachments: Sequence[Attachment] = (),
     ) -> str:
         verdict = await self._cost_controller.check_budget(task)
         if not verdict.allowed:
@@ -2441,6 +2475,8 @@ class SessionRunnerService:
             return verdict.reason
 
         msg = (turn_prompt or task.prompt).strip()
+        if not msg and attachments:
+            msg = "Please inspect the attached screenshot(s) and respond accordingly."
         wt_status = (
             await self._get_worktree_dirty_summary(task.id)
             if existing_work_units
@@ -2524,6 +2560,7 @@ class SessionRunnerService:
             interaction_callback=interaction_callback,
             event_callback=event_callback,
             halted_reasons=halted_reasons,
+            attachments=attachments,
         )
 
     async def _run_orchestrator_escalation(
@@ -2996,6 +3033,7 @@ class SessionRunnerService:
                 await self._worktree.cleanup_worktree(task.id)
             except Exception:
                 pass
+        delete_task_attachments_dir(self._config.workspace.app_data_dir, task.id)
         await self._storage.delete_task(task.id)
         return task
 

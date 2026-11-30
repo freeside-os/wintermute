@@ -7,6 +7,7 @@ import inspect
 import os
 import re
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,7 @@ from app.bootstrap.telemetry import (
 )
 from app.domain.models import (
     AgentRole,
+    Attachment,
     PipelineTemplate,
     StageKind,
     StageSpec,
@@ -366,6 +368,7 @@ class WorkUnitPipelineEngine:
         use_worktree: bool | None = None,
         event_callback: EventCallback | None = None,
         interaction_callback: InteractionCallback | None = None,
+        attachments: Sequence[Attachment] = (),
     ) -> PipelineRunResult:
         tracer = get_tracer()
         with telemetry_context(session_id=task.id), tracer.start_as_current_span("wintermute.work_unit") as span:
@@ -385,6 +388,7 @@ class WorkUnitPipelineEngine:
                     use_worktree=use_worktree,
                     event_callback=event_callback,
                     interaction_callback=interaction_callback,
+                    attachments=attachments,
                 )
                 span.set_attribute("wintermute.pipeline", work_unit.pipeline_template)
                 span.set_attribute("wintermute.work_unit.status", work_unit.status)
@@ -428,6 +432,7 @@ class WorkUnitPipelineEngine:
         use_worktree: bool | None = None,
         event_callback: EventCallback | None = None,
         interaction_callback: InteractionCallback | None = None,
+        attachments: Sequence[Attachment] = (),
     ) -> PipelineRunResult:
         template = self.resolve_template(work_unit)
         tracer = get_tracer()
@@ -699,6 +704,7 @@ class WorkUnitPipelineEngine:
                         exclude_skills=work_unit.skills or None,
                         env_overrides=wt_env,
                         response_schema=ReviewVerdict if use_review_schema else None,
+                        attachments=attachments,
                     )
                     stage_ms = (time.perf_counter() - stage_t0) * 1000.0
                     stage_outcome = "escalated" if escalation_state else "ok"
