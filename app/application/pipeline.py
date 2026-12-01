@@ -604,6 +604,7 @@ class WorkUnitPipelineEngine:
                         default_domain=work_unit.domain,
                         default_target=work_unit.target or work_unit.title,
                         read_only=effective_read_only,
+                        agent=role.value,
                     )
                     tools.extend(
                         tool

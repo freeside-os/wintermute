@@ -268,6 +268,16 @@ class WintermuteMetrics:
                 unit="ms",
                 description="Latency of knowledge base operations.",
             ),
+            "memory_saves": meter.create_counter(
+                "wintermute.memory.saves",
+                unit="{save}",
+                description="Memory entries saved by agents via save_memory_note.",
+            ),
+            "memory_searches": meter.create_counter(
+                "wintermute.memory.searches",
+                unit="{search}",
+                description="Memory searches performed by agents via search_memory.",
+            ),
             "worktree_ops": meter.create_counter(
                 "wintermute.worktree.ops",
                 unit="{operation}",
@@ -389,6 +399,40 @@ class WintermuteMetrics:
         )
         self._inst("agent_turns").add(1, attrs)
         self._inst("agent_turn_duration").record(max(0.0, duration_ms), attrs)
+
+    def record_memory_save(
+        self,
+        *,
+        domain: str,
+        outcome: str,
+        agent: str | None = None,
+        session_id: str | None = None,
+    ) -> None:
+        self._inst("memory_saves").add(
+            1,
+            self._with_context(
+                {"domain": domain, "outcome": outcome},
+                session_id=session_id,
+                agent=agent,
+            ),
+        )
+
+    def record_memory_search(
+        self,
+        *,
+        domain: str,
+        hit_count: int,
+        agent: str | None = None,
+        session_id: str | None = None,
+    ) -> None:
+        self._inst("memory_searches").add(
+            1,
+            self._with_context(
+                {"domain": domain, "has_hits": str(hit_count > 0).lower()},
+                session_id=session_id,
+                agent=agent,
+            ),
+        )
 
     def record_ttft(
         self,
