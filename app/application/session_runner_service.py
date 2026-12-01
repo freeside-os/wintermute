@@ -2346,6 +2346,7 @@ class SessionRunnerService:
                 default_domain=domain,
                 default_target=task.target or task.title,
                 read_only=True,
+                agent=role.value,
             )
             tools.extend(
                 mt
@@ -2378,6 +2379,7 @@ class SessionRunnerService:
                         default_domain=domain,
                         default_target=task.target or task.title,
                         read_only=sub_cfg.read_only,
+                        agent=sub_name,
                     )
                     sub_list.extend(
                         mt

@@ -354,3 +354,171 @@ def test_telemetry_context_propagates_session_id_and_agent_to_signals(
     finally:
         test_logger.removeHandler(handler)
         log_provider.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_memory_tools_record_kb_metrics(
+    otel_test_env: tuple[TelemetryRuntime, InMemorySpanExporter, InMemoryMetricReader],
+    tmp_path: Path,
+) -> None:
+    from app.adapters.outbound.sqlite_storage import SQLiteStorageAdapter
+    from app.application.knowledge_service import KnowledgeService
+    from app.bootstrap.telemetry import telemetry_context
+
+    _, _, metric_reader = otel_test_env
+    default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
+    cfg = load_config(workspace_root=tmp_path, default_toml_path=default_toml)
+    storage = SQLiteStorageAdapter(
+        db_path=tmp_path / "wm.db",
+        embedding_dimensions=cfg.memory.embedding_dimensions,
+    )
+    await storage.initialize()
+    service = KnowledgeService(config=cfg, storage=storage)
+    search_memory, save_memory_note = service.build_memory_tools(
+        default_domain="wintermute",
+        default_target="metrics-test",
+    )
+
+    with telemetry_context(session_id="session_mem_metrics", agent="junior_coder"):
+        save_msg = await save_memory_note(
+            issue="configure: missing openssl",
+            resolution="add openssl to dependencies",
+        )
+        assert "Saved knowledge entry" in save_msg
+
+        search_msg = await search_memory("missing openssl")
+        assert "add openssl to dependencies" in search_msg
+
+        miss_msg = await search_memory("nonexistent_xyz_token", domain="wintermute")
+        assert "No matching knowledge entries found." in miss_msg
+
+    # Explicit agent= on build_memory_tools overrides parent telemetry_context(agent=...)
+    res_search, res_save = service.build_memory_tools(
+        default_domain="wintermute",
+        default_target="subagent-test",
+        agent="researcher",
+    )
+    with telemetry_context(session_id="session_mem_metrics", agent="orchestrator"):
+        await res_save(
+            issue="subagent issue",
+            resolution="subagent resolution",
+        )
+        await res_search("subagent issue")
+
+    # Direct KnowledgeService calls should emit wintermute.kb.* only, not wintermute.memory.*
+    with telemetry_context(session_id="session_mem_direct", agent="system"):
+        await service.record_note(
+            domain="wintermute",
+            target="direct-test",
+            issue="direct issue",
+            resolution="direct resolution",
+            outcome="success",
+        )
+        await service.search("direct issue", domain="wintermute")
+
+    data = metric_reader.get_metrics_data()
+    assert data is not None
+
+    def _sum_counter(
+        metric_name: str,
+        *,
+        session_id: str,
+        **expected_attrs: str,
+    ) -> int:
+        total = 0
+        for rm in data.resource_metrics:
+            for sm in rm.scope_metrics:
+                for m in sm.metrics:
+                    if m.name == metric_name:
+                        for dp in m.data.data_points:
+                            if dp.attributes.get("session_id") != session_id:
+                                continue
+                            if all(
+                                dp.attributes.get(k) == v
+                                for k, v in expected_attrs.items()
+                            ):
+                                total += int(dp.value)
+        return total
+
+    assert _sum_counter("wintermute.kb.writes", session_id="session_mem_metrics") == 2
+    assert _sum_counter("wintermute.kb.queries", session_id="session_mem_metrics") == 3
+    assert _sum_counter("wintermute.kb.hits", session_id="session_mem_metrics") >= 2
+
+    assert (
+        _sum_counter(
+            "wintermute.memory.saves",
+            session_id="session_mem_metrics",
+            agent="junior_coder",
+            domain="wintermute",
+            outcome="success",
+        )
+        == 1
+    )
+    assert (
+        _sum_counter(
+            "wintermute.memory.searches",
+            session_id="session_mem_metrics",
+            agent="junior_coder",
+            domain="all",
+            has_hits="true",
+        )
+        == 1
+    )
+    assert (
+        _sum_counter(
+            "wintermute.memory.searches",
+            session_id="session_mem_metrics",
+            agent="junior_coder",
+            domain="wintermute",
+            has_hits="false",
+        )
+        == 1
+    )
+
+    # Explicit agent="researcher" overrides telemetry_context(agent="orchestrator")
+    assert (
+        _sum_counter(
+            "wintermute.memory.saves",
+            session_id="session_mem_metrics",
+            agent="researcher",
+            domain="wintermute",
+            outcome="success",
+        )
+        == 1
+    )
+    assert (
+        _sum_counter(
+            "wintermute.memory.searches",
+            session_id="session_mem_metrics",
+            agent="researcher",
+            domain="all",
+            has_hits="true",
+        )
+        == 1
+    )
+    assert (
+        _sum_counter(
+            "wintermute.memory.saves",
+            session_id="session_mem_metrics",
+            agent="orchestrator",
+        )
+        == 0
+    )
+    assert (
+        _sum_counter(
+            "wintermute.memory.searches",
+            session_id="session_mem_metrics",
+            agent="orchestrator",
+        )
+        == 0
+    )
+
+    # Direct KnowledgeService calls do not emit wintermute.memory.*
+    assert _sum_counter("wintermute.kb.writes", session_id="session_mem_direct") == 1
+    assert _sum_counter("wintermute.kb.queries", session_id="session_mem_direct") == 1
+    assert _sum_counter("wintermute.memory.saves", session_id="session_mem_direct") == 0
+    assert (
+        _sum_counter("wintermute.memory.searches", session_id="session_mem_direct")
+        == 0
+    )
+

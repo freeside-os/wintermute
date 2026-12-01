@@ -316,6 +316,7 @@ class KnowledgeService:
         default_domain: str = "packages",
         default_target: str = "general",
         read_only: bool = False,
+        agent: str | None = None,
     ) -> list[Callable[..., Any]]:
         service = self
 
@@ -331,6 +332,11 @@ class KnowledgeService:
                 domain=domain or None,
                 target=target or None,
                 limit=limit,
+            )
+            wintermute_metrics.record_memory_search(
+                domain=domain or "all",
+                hit_count=len(hits),
+                agent=agent,
             )
             if not hits:
                 return "No matching knowledge entries found."
@@ -354,6 +360,11 @@ class KnowledgeService:
                 resolution=resolution,
                 outcome=outcome,
                 capture_type="explicit",
+            )
+            wintermute_metrics.record_memory_save(
+                domain=saved.domain,
+                outcome=saved.outcome,
+                agent=agent,
             )
             return f"Saved knowledge entry {saved.id} for {saved.domain}/{saved.target}."
 
