@@ -338,3 +338,267 @@ async def test_create_pull_request_promotes_built_packages(
     assert "Created PR for docs (#101)" in out
     assert "Promoted built package(s) to host build/packages/: curl-8.24.0-1.tar.gz" in out
     assert promoted_calls == ["session_pr_promo"]
+
+
+@pytest.mark.asyncio
+async def test_complete_session_auto_creates_pr_when_committed_without_pr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.domain.models import Task
+
+    ws = tmp_path / "ws"
+    (ws / "wintermute").mkdir(parents=True)
+    docs_dir = ws / "docs"
+    docs_dir.mkdir(parents=True)
+    subprocess.run(["git", "-C", str(docs_dir), "init", "-b", "main"], check=True)
+    subprocess.run(
+        ["git", "-C", str(docs_dir), "remote", "add", "origin", "https://github.com/freeside-os/docs.git"],
+        check=True,
+    )
+
+    cfg = load_config(workspace_root=ws)
+    container = build_container(config=cfg)
+    await container.initialize(sync_pricing=False)
+
+    task = Task(
+        id="session_auto_pr",
+        title="Update docs",
+        prompt="Update docs",
+        branch_name="wintermute/session_auto_pr",
+        worktree_path=str(ws),
+    )
+
+    async def _fake_verify(_task_id: str, *, auto_push: bool = True) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        return (
+            {
+                "ok": True,
+                "has_changes": True,
+                "dirty_repos": [],
+                "unpushed_repos": [],
+                "repos": [{"repo": "docs", "branch": "wintermute/session_auto_pr", "commits": 1}],
+                "blockers": [],
+            },
+            [],
+        )
+
+    pr_calls: list[dict[str, Any]] = []
+
+    async def _fake_create_pr(**kwargs: Any) -> dict[str, Any]:
+        pr_calls.append(kwargs)
+        return {
+            "url": "https://github.com/freeside-os/docs/pull/201",
+            "number": 201,
+            "title": kwargs["title"],
+            "existing": False,
+        }
+
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp-test-token")
+    monkeypatch.setattr(container.session_runner, "_verify_and_push_worktree", _fake_verify)
+    monkeypatch.setattr("app.adapters.outbound.github_pr.create_github_pull_request", _fake_create_pr)
+
+    holder: dict[str, Any] = {}
+    on_create_pr = container.session_runner._make_create_pr_callback(task, report_holder=holder)
+    on_complete = container.session_runner._make_complete_session_callback(
+        task, report_holder=holder, create_pr_callback=on_create_pr
+    )
+    out = await on_complete(summary="docs: update guide", highlights="Updated guide")
+    assert len(pr_calls) == 1
+    assert "https://github.com/freeside-os/docs/pull/201" in out
+    assert len(holder["pull_requests"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_complete_session_does_not_duplicate_existing_pr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.domain.models import Task
+
+    ws = tmp_path / "ws"
+    (ws / "wintermute").mkdir(parents=True)
+    cfg = load_config(workspace_root=ws)
+    container = build_container(config=cfg)
+    await container.initialize(sync_pricing=False)
+
+    task = Task(
+        id="session_no_dup_pr",
+        title="Update docs",
+        prompt="Update docs",
+        branch_name="wintermute/session_no_dup_pr",
+        worktree_path=str(ws),
+    )
+
+    async def _fake_verify(_task_id: str, *, auto_push: bool = True) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        return (
+            {
+                "ok": True,
+                "has_changes": True,
+                "dirty_repos": [],
+                "unpushed_repos": [],
+                "repos": [{"repo": "docs", "branch": "wintermute/session_no_dup_pr", "commits": 1}],
+                "blockers": [],
+            },
+            [],
+        )
+
+    pr_calls: list[dict[str, Any]] = []
+
+    async def _fake_create_pr(**kwargs: Any) -> dict[str, Any]:
+        pr_calls.append(kwargs)
+        return {"url": "https://github.com/freeside-os/docs/pull/202", "number": 202, "title": "T", "existing": False}
+
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp-test-token")
+    monkeypatch.setattr(container.session_runner, "_verify_and_push_worktree", _fake_verify)
+    monkeypatch.setattr("app.adapters.outbound.github_pr.create_github_pull_request", _fake_create_pr)
+
+    holder: dict[str, Any] = {
+        "pull_requests": [
+            {
+                "repo": "docs",
+                "url": "https://github.com/freeside-os/docs/pull/202",
+                "number": 202,
+                "title": "Existing",
+            }
+        ]
+    }
+    on_create_pr = container.session_runner._make_create_pr_callback(task, report_holder=holder)
+    on_complete = container.session_runner._make_complete_session_callback(
+        task, report_holder=holder, create_pr_callback=on_create_pr
+    )
+    out = await on_complete(summary="docs: already opened PR")
+    assert len(pr_calls) == 0
+    assert "https://github.com/freeside-os/docs/pull/202" in out
+    assert len(holder["pull_requests"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_complete_session_blocks_on_uncommitted_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.domain.models import Task
+
+    ws = tmp_path / "ws"
+    (ws / "wintermute").mkdir(parents=True)
+    cfg = load_config(workspace_root=ws)
+    container = build_container(config=cfg)
+    await container.initialize(sync_pricing=False)
+
+    task = Task(
+        id="session_dirty",
+        title="Update docs",
+        prompt="Update docs",
+        branch_name="wintermute/session_dirty",
+        worktree_path=str(ws),
+    )
+
+    async def _fake_verify(_task_id: str, *, auto_push: bool = True) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        return (
+            {
+                "ok": False,
+                "has_changes": True,
+                "dirty_repos": ["docs"],
+                "unpushed_repos": [],
+                "repos": [{"repo": "docs", "branch": "wintermute/session_dirty", "commits": 0}],
+                "blockers": ["docs: uncommitted changes"],
+            },
+            [],
+        )
+
+    monkeypatch.setattr(container.session_runner, "_verify_and_push_worktree", _fake_verify)
+    holder: dict[str, Any] = {}
+    on_complete = container.session_runner._make_complete_session_callback(task, report_holder=holder)
+    out = await on_complete(summary="Attempted completion")
+    assert "blockers:" in out
+    assert "commit_verified_work_unit" in out
+
+
+@pytest.mark.asyncio
+async def test_complete_session_succeeds_without_pr_when_unmodified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.domain.models import Task
+
+    ws = tmp_path / "ws"
+    (ws / "wintermute").mkdir(parents=True)
+    cfg = load_config(workspace_root=ws)
+    container = build_container(config=cfg)
+    await container.initialize(sync_pricing=False)
+
+    task = Task(
+        id="session_noop",
+        title="Check status",
+        prompt="Check status",
+        branch_name="wintermute/session_noop",
+        worktree_path=str(ws),
+    )
+
+    async def _fake_verify(_task_id: str, *, auto_push: bool = True) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        return (
+            {
+                "ok": True,
+                "has_changes": False,
+                "dirty_repos": [],
+                "unpushed_repos": [],
+                "repos": [],
+                "blockers": [],
+            },
+            [],
+        )
+
+    monkeypatch.setattr(container.session_runner, "_verify_and_push_worktree", _fake_verify)
+    holder: dict[str, Any] = {}
+    on_create_pr = container.session_runner._make_create_pr_callback(task, report_holder=holder)
+    on_complete = container.session_runner._make_complete_session_callback(
+        task, report_holder=holder, create_pr_callback=on_create_pr
+    )
+    out = await on_complete(summary="Status checked, no changes needed.")
+    assert "Completion report recorded." in out
+    assert "Pull Request" not in out
+    assert not holder.get("pull_requests")
+
+
+@pytest.mark.asyncio
+async def test_complete_session_handles_missing_token_gracefully(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.domain.models import Task
+
+    ws = tmp_path / "ws"
+    (ws / "wintermute").mkdir(parents=True)
+    cfg = load_config(workspace_root=ws)
+    container = build_container(config=cfg)
+    await container.initialize(sync_pricing=False)
+
+    task = Task(
+        id="session_no_token",
+        title="Update docs",
+        prompt="Update docs",
+        branch_name="wintermute/session_no_token",
+        worktree_path=str(ws),
+    )
+
+    async def _fake_verify(_task_id: str, *, auto_push: bool = True) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        return (
+            {
+                "ok": True,
+                "has_changes": True,
+                "dirty_repos": [],
+                "unpushed_repos": [],
+                "repos": [{"repo": "docs", "branch": "wintermute/session_no_token", "commits": 1}],
+                "blockers": [],
+            },
+            [],
+        )
+
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_PAT", raising=False)
+    monkeypatch.setattr(container.session_runner, "_verify_and_push_worktree", _fake_verify)
+    holder: dict[str, Any] = {}
+    on_create_pr = container.session_runner._make_create_pr_callback(task, report_holder=holder)
+    on_complete = container.session_runner._make_complete_session_callback(
+        task, report_holder=holder, create_pr_callback=on_create_pr
+    )
+    out = await on_complete(summary="docs: update guide")
+    assert "did not complete" in out
+    assert "GITHUB_TOKEN" in out
+    assert not holder.get("pull_requests")
+
