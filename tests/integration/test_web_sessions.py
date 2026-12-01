@@ -1213,3 +1213,71 @@ async def test_dispatch_collector_emits_work_unit_dispatched_event(tmp_path: Pat
     assert len(dispatched_events) == 1
     assert dispatched_events[0].metadata["work_unit_id"] == wu.id
 
+
+@pytest.mark.asyncio
+async def test_web_answer_interaction_approve_revise_and_combined_choice(tmp_path: Path) -> None:
+    container, _ = _make_web_container(tmp_path)
+    app = create_app(
+        container=container,
+        sync_pricing=False,
+        enable_telemetry_middleware=False,
+        start_scheduler=False,
+    )
+    await app.start()
+    try:
+        client = TestClient(app)
+        headers = await _get_csrf_headers(client)
+
+        recorded: list[list[str]] = []
+
+        async def _fake_answer(_self: Any, task_id: str, answers: list[str]) -> Any:
+            recorded.append(answers)
+            t = await container.storage.get_task(task_id)
+            assert t is not None
+            return t
+
+        from unittest.mock import patch
+
+        t = await container.scheduler.create_and_enqueue_session(
+            "Answer test", domain="docs", mode="plan", use_worktree=False
+        )
+
+        with patch.object(type(container.scheduler), "answer_interaction", _fake_answer):
+            # 1. action=approve
+            r_app = await client.post(
+                f"/api/sessions/{t.id}/answer",
+                content=JSONContent({"action": "approve", "approve_choice": "Approve plan and start implementation"}),
+                headers=headers,
+            )
+            assert r_app.status == 200
+            assert recorded[-1] == ["Approve plan and start implementation"]
+
+            # 2. action=revise with empty answer -> 400
+            r_empty = await client.post(
+                f"/api/sessions/{t.id}/answer",
+                content=JSONContent({"action": "revise", "answer": "   "}),
+                headers=headers,
+            )
+            assert r_empty.status == 400
+
+            # 3. action=revise with feedback
+            r_rev = await client.post(
+                f"/api/sessions/{t.id}/answer",
+                content=JSONContent({"action": "revise", "answer": "Split into two WorkUnits"}),
+                headers=headers,
+            )
+            assert r_rev.status == 200
+            assert recorded[-1] == ["Revise plan: Split into two WorkUnits"]
+
+            # 4. generic choice + answer combined
+            r_combo = await client.post(
+                f"/api/sessions/{t.id}/answer",
+                content=JSONContent({"choice": "README.md", "answer": "also update changelog"}),
+                headers=headers,
+            )
+            assert r_combo.status == 200
+            assert recorded[-1] == ["README.md: also update changelog"]
+    finally:
+        await app.stop()
+
+

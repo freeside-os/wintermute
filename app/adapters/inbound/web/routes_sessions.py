@@ -432,6 +432,21 @@ async def _load_session_detail_context(
         if not questions and task.pending_question:
             questions = [{"question": task.pending_question, "options": [], "is_multi_select": False}]
 
+    is_plan_approval_prompt = False
+    plan_approve_choice = "Approve plan and start implementation"
+    if task.plan_mode and len(questions) == 1:
+        opts = questions[0].get("options") or []
+        opt_texts = [
+            str(o.get("text") or o.get("id") or "").strip()
+            for o in opts
+            if isinstance(o, dict)
+        ]
+        approve_opt = next((t for t in opt_texts if "approve" in t.lower()), None)
+        revise_opt = next((t for t in opt_texts if "revise" in t.lower()), None)
+        if approve_opt and revise_opt:
+            is_plan_approval_prompt = True
+            plan_approve_choice = approve_opt
+
     diffs: list[dict[str, Any]] = []
     if task.worktree_path or task.status in {
         TaskStatus.READY_FOR_REVIEW,
@@ -710,6 +725,8 @@ async def _load_session_detail_context(
         "orch_usd": orch_cost[0],
         "orch_tokens": orch_cost[1],
         "questions": questions,
+        "is_plan_approval_prompt": is_plan_approval_prompt,
+        "plan_approve_choice": plan_approve_choice,
         "diffs": diffs,
         "is_running": is_running,
         "is_queued": is_queued,
@@ -1200,21 +1217,44 @@ def register_session_routes(
     @app.router.post("/api/sessions/{task_id}/answer")
     async def api_answer_interaction(request: Request, task_id: str) -> Response:
         body = await _parse_body(request)
+        action = str(body.get("action") or "").strip().lower()
         raw_answers = body.get("answers")
         answers: list[str]
-        if isinstance(raw_answers, list):
+        if action == "approve":
+            approve_choice = (
+                str(body.get("approve_choice") or "").strip()
+                or "Approve plan and start implementation"
+            )
+            answers = [approve_choice]
+        elif action == "revise":
+            ans = str(body.get("answer") or "").strip()
+            if not ans:
+                return json_response(
+                    {"error": "Revision feedback is required."}, status=400
+                )
+            formatted = ans if ans.lower().startswith("revise") else f"Revise plan: {ans}"
+            answers = [formatted]
+        elif isinstance(raw_answers, list):
             answers = [str(x).strip() for x in raw_answers if str(x).strip()]
         elif isinstance(raw_answers, str) and raw_answers.strip():
             answers = [raw_answers.strip()]
         else:
             choices = body.get("choice")
             if isinstance(choices, list):
-                answers = [", ".join(str(c).strip() for c in choices if str(c).strip())]
-            elif isinstance(choices, str) and choices.strip():
-                answers = [choices.strip()]
+                choice_str = ", ".join(str(c).strip() for c in choices if str(c).strip())
+            elif isinstance(choices, str):
+                choice_str = choices.strip()
             else:
-                ans = str(body.get("answer") or "").strip()
-                answers = [ans] if ans else []
+                choice_str = ""
+            ans = str(body.get("answer") or "").strip()
+            if choice_str and ans:
+                answers = [f"{choice_str}: {ans}"]
+            elif choice_str:
+                answers = [choice_str]
+            elif ans:
+                answers = [ans]
+            else:
+                answers = []
 
         try:
             validate_safe_id(task_id, label="session_id")

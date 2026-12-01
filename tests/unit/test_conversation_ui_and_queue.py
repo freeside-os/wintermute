@@ -396,3 +396,99 @@ async def test_web_routes_busy_message_queue_hitl_answer_and_chat_fingerprint(tm
         release.set()
         hitl_release.set()
         await app.stop()
+
+
+@pytest.mark.asyncio
+async def test_plan_review_ui_renders_dedicated_approve_and_revise_actions(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path)
+    container = build_container(config=cfg, dump_provider=_fake_dump)
+    app = create_app(
+        container=container,
+        sync_pricing=False,
+        enable_telemetry_middleware=False,
+        start_scheduler=False,
+    )
+    await app.start()
+    try:
+        from app.adapters.inbound.web.rendering import build_jinja_env
+        from app.adapters.inbound.web.routes_sessions import (
+            _load_session_detail_context,
+        )
+        from app.domain.models import Task, TaskEvent
+
+        t = Task(
+            id="session_plan_ui_test",
+            title="Plan UI",
+            prompt="Plan UI",
+            domain="docs",
+            plan_mode=True,
+            status=TaskStatus.WAITING_FOR_INPUT,
+        )
+        await container.storage.upsert_task(t)
+
+        env = build_jinja_env()
+        env.filters["ago"] = lambda v: "now"
+
+        await container.storage.append_event(
+            TaskEvent(
+                id="evt_plan_q",
+                task_id=t.id,
+                source="test",
+                event_type="TASK_WAITING_FOR_INPUT",
+                content="Approve plan?",
+                metadata={
+                    "questions": [
+                        {
+                            "question": "## Proposed Plan\n1. Step A",
+                            "options": [
+                                {"id": "approve", "text": "Approve plan and start implementation"},
+                                {"id": "revise", "text": "Revise plan"},
+                            ],
+                            "is_multi_select": False,
+                        }
+                    ]
+                },
+            )
+        )
+        ctx = await _load_session_detail_context(container, t.id)
+        assert ctx["is_plan_approval_prompt"] is True
+        html = env.get_template("partials/chat_log.html").render(
+            **ctx, csrf_token="tok", chat_log_partial=True
+        )
+        assert "Approve &amp; start implementation" in html
+        assert "Request revision" in html
+        assert "<textarea" in html
+        assert 'type="radio"' not in html
+
+        # Non-approval clarification question in Plan Mode still renders radio buttons
+        await container.storage.append_event(
+            TaskEvent(
+                id="evt_clarify_q",
+                task_id=t.id,
+                source="test",
+                event_type="TASK_WAITING_FOR_INPUT",
+                content="Which target?",
+                metadata={
+                    "questions": [
+                        {
+                            "question": "Which target should we update?",
+                            "options": [
+                                {"id": "a", "text": "README.md"},
+                                {"id": "b", "text": "docs/index.md"},
+                            ],
+                            "is_multi_select": False,
+                        }
+                    ]
+                },
+            )
+        )
+        ctx2 = await _load_session_detail_context(container, t.id)
+        assert ctx2["is_plan_approval_prompt"] is False
+        html2 = env.get_template("partials/chat_log.html").render(
+            **ctx2, csrf_token="tok", chat_log_partial=True
+        )
+        assert 'type="radio"' in html2
+        assert "Approve &amp; start implementation" not in html2
+    finally:
+        await app.stop()
+

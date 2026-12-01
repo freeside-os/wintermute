@@ -2927,6 +2927,69 @@ pre.wm-pre {
   margin-block-end: 0.5rem;
 }
 
+.wm-plan-review-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  margin-block-start: 0.65rem;
+}
+
+.wm-plan-review-actions form {
+  margin: 0;
+}
+
+.wm-btn-approve {
+  background: var(--wm-ok);
+  color: #0b0e14;
+  border: 1px solid color-mix(in srgb, var(--wm-ok) 80%, #000);
+  border-radius: var(--wm-radius);
+  padding: 0.45rem 0.9rem;
+  font-weight: 600;
+  font-size: 0.84rem;
+  cursor: pointer;
+}
+
+.wm-btn-approve:hover {
+  filter: brightness(1.06);
+}
+
+.wm-plan-review-divider {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  color: var(--wm-muted);
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.wm-plan-review-divider::before,
+.wm-plan-review-divider::after {
+  content: "";
+  flex: 1;
+  border-block-start: 1px solid var(--wm-border);
+}
+
+.wm-plan-revise-form {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.45rem;
+}
+
+.wm-plan-revise-form textarea {
+  width: 100%;
+  resize: vertical;
+  min-block-size: 4.2rem;
+  font-size: 0.84rem;
+}
+
+.wm-btn-revise {
+  background: color-mix(in srgb, var(--wm-warn) 16%, var(--wm-surface));
+  color: var(--wm-warn);
+  border: 1px solid color-mix(in srgb, var(--wm-warn) 45%, transparent);
+}
+
 .wm-composer {
   padding: 0.75rem 0.95rem 0.9rem;
   border-block-start: 1px solid var(--wm-border);

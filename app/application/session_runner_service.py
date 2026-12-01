@@ -2078,14 +2078,24 @@ class SessionRunnerService:
         # Orchestrator converse, research, plan, and dispatch single or batched WorkUnits.
         if not queued_units or is_follow_up:
             dispatched_this_turn: list[WorkUnit] = []
-            lower_turn = (turn_prompt or "").strip().lower()
-            is_plan_revision_followup = bool(
-                is_follow_up and "revise" in lower_turn and "approve" not in lower_turn
+            def _is_explicit_plan_approval(text: str) -> bool:
+                norm = " ".join((text or "").strip().lower().split())
+                if not norm or "revise" in norm:
+                    return False
+                if norm.startswith("approve"):
+                    return True
+                return norm in {"yes", "lgtm", "proceed", "go ahead", "looks good"}
+
+            turn_answer_text = (turn_prompt or "").strip()
+            if turn_answer_text.lower().startswith("user answered your question") and "):" in turn_answer_text:
+                turn_answer_text = turn_answer_text.split("):", 1)[1].strip()
+            is_explicit_approval_followup = bool(
+                is_follow_up and _is_explicit_plan_approval(turn_answer_text)
             )
             require_plan_approval = (
                 bool(task.plan_mode)
                 and not existing
-                and (not is_follow_up or is_plan_revision_followup)
+                and (not is_follow_up or not is_explicit_approval_followup)
             )
             plan_state: dict[str, bool] | None = (
                 {"approved": False} if require_plan_approval else None
@@ -2094,8 +2104,10 @@ class SessionRunnerService:
             if plan_state is not None and interaction_callback is not None:
                 async def _plan_aware_interaction(questions: list[dict[str, Any]]) -> list[str]:
                     answers = await interaction_callback(questions)
-                    if answers and not any(
-                        str(a).strip().lower().startswith("revise") for a in answers
+                    if (
+                        answers
+                        and any(_is_explicit_plan_approval(str(a)) for a in answers)
+                        and not any("revise" in str(a).lower() for a in answers)
                     ):
                         plan_state["approved"] = True
                     return answers

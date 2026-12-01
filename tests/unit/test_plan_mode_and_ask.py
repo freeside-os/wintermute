@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -299,3 +300,98 @@ async def test_escalation_resolved_noop_still_executes_recovery_units(tmp_path: 
     by_domain = {w.domain: w for w in res.work_units}
     assert by_domain["packages"].status == "COMPLETED"
     assert by_domain["docs"].status != "PENDING"
+
+
+@pytest.mark.asyncio
+async def test_plan_mode_requires_explicit_approval_for_freeform_feedback(tmp_path: Path) -> None:
+    dispatched_during_feedback: list[bool] = []
+    turn_count = 0
+
+    async def turn_runner(ctx: dict[str, Any]) -> StageTurnResult:
+        nonlocal turn_count
+        turn_count += 1
+        if ctx.get("role") == AgentRole.ORCHESTRATOR:
+            tools = {t.__name__: t for t in ctx.get("tools", ())}
+            icb = ctx["interaction_callback"]
+            dispatch_fn = tools["dispatch_work_unit"]
+            if turn_count == 1:
+                await icb(
+                    [
+                        {
+                            "question": "## Plan\n1. Do X",
+                            "options": [
+                                {"id": "approve", "text": "Approve plan and start implementation"},
+                                {"id": "revise", "text": "Revise plan"},
+                            ],
+                        }
+                    ]
+                )
+                # Attempt dispatch after freeform feedback (not explicit approval)
+                res = await dispatch_fn(
+                    prompt="Do X",
+                    domain="docs",
+                    target="docs",
+                )
+                dispatched_during_feedback.append("PLAN MODE" not in str(res))
+
+                await icb(
+                    [
+                        {
+                            "question": "## Revised Plan\n1. Split into two",
+                            "options": [
+                                {"id": "approve", "text": "Approve plan and start implementation"},
+                                {"id": "revise", "text": "Revise plan"},
+                            ],
+                        }
+                    ]
+                )
+                res2 = await dispatch_fn(
+                    prompt="Do X",
+                    domain="docs",
+                    target="docs",
+                )
+                dispatched_during_feedback.append("PLAN MODE" not in str(res2))
+                return StageTurnResult(
+                    response_text="Dispatched.",
+                    usage=TokenUsage(prompt_tokens=10, candidate_tokens=5, total_tokens=15),
+                )
+        return StageTurnResult(
+            response_text="Stage done",
+            usage=TokenUsage(prompt_tokens=5, candidate_tokens=2, total_tokens=7),
+        )
+
+    container = await _build_container(tmp_path, turn_runner)
+    await container.scheduler.start(enqueue_existing_queued=False)
+    try:
+        task = await container.scheduler.create_and_enqueue_session(
+            "Plan something", domain="docs", mode="multi", plan_mode=True, use_worktree=False
+        )
+        # Wait for first WAITING_FOR_INPUT
+        for _ in range(100):
+            t = await container.storage.get_task(task.id)
+            if t and t.status == TaskStatus.WAITING_FOR_INPUT:
+                break
+            await asyncio.sleep(0.02)
+        # Answer with freeform feedback without the word "revise"
+        await container.scheduler.answer_interaction(
+            task.id, ["Please split this into two WorkUnits"]
+        )
+        # Wait for second WAITING_FOR_INPUT
+        for _ in range(100):
+            t = await container.storage.get_task(task.id)
+            if t and t.status == TaskStatus.WAITING_FOR_INPUT:
+                break
+            await asyncio.sleep(0.02)
+        # Now explicitly approve
+        await container.scheduler.answer_interaction(
+            task.id, ["Approve plan and start implementation"]
+        )
+        for _ in range(100):
+            t = await container.storage.get_task(task.id)
+            if t and t.status == TaskStatus.COMPLETED:
+                break
+            await asyncio.sleep(0.02)
+        assert dispatched_during_feedback == [False, True]
+    finally:
+        await container.scheduler.shutdown()
+
