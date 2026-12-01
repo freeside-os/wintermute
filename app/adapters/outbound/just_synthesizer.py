@@ -43,6 +43,7 @@ _READ_ONLY_TARGETS = frozenset(
         "status",
         "diff",
         "checksum",
+        "inspect",
     }
 )
 

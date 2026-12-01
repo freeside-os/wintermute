@@ -332,7 +332,7 @@ async def test_sdk_policy_evaluation_and_hooks(tmp_path: Path):
     )
     assert (
         senior_cfg.models[0].endpoint.options.thinking_level
-        == types.ThinkingLevel.MEDIUM
+        == types.ThinkingLevel.HIGH
     )
     decide_hook = _PolicyDecideHook(senior_cfg.policies)
     ctx = HookContext()
@@ -483,5 +483,38 @@ async def test_bootstrap_and_sandbox_recipes_and_raw_commands_are_strictly_block
     assert should_block_raw_command({"CommandLine": "just sandbox::build"}) is True
     assert should_block_raw_command({"CommandLine": "just build-sandbox"}) is True
     assert should_block_raw_command({"CommandLine": "docker build -t bootstrap ."}) is True
+
+
+def test_live_inspect_read_only_and_role_scoping(tmp_path: Path):
+    default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
+    cfg = load_config(workspace_root=tmp_path, default_toml_path=default_toml)
+    dump = {
+        "recipes": {},
+        "modules": {
+            "live": {
+                "recipes": {
+                    "inspect": {
+                        "name": "inspect",
+                        "doc": "Inspect a built disk image without root",
+                        "parameters": [{"name": "image", "default": None}],
+                    }
+                }
+            }
+        },
+    }
+    synth = JustToolSynthesizer(config=cfg, dump_provider=lambda _: dump)
+
+    recipes = synth.discover_recipes()
+    assert "live::inspect" in recipes
+    assert recipes["live::inspect"].read_only is True
+
+    for role, domain in (
+        (AgentRole.ORCHESTRATOR, None),
+        (AgentRole.RESEARCHER, None),
+        (AgentRole.JUNIOR_CODER, "installer"),
+        (AgentRole.TROUBLESHOOTER, "installer"),
+    ):
+        names = {t.__name__ for t in synth.get_tools_for(role, domain=domain)}
+        assert "just_live_inspect" in names, f"just_live_inspect missing for {role} (domain={domain})"
 
 

@@ -58,7 +58,7 @@ def test_hierarchical_override_merges_and_saves(tmp_path: Path):
         override_toml_path=override_toml,
     )
     assert cfg.agents["junior_coder"].model == "local_coder"
-    assert cfg.agents["senior_coder"].model == "neon"
+    assert cfg.agents["senior_coder"].model == "hydrogen"
     assert cfg.cost.policy.max_task_usd == 12.5
     assert cfg.models["local_coder"].is_local is True
 
