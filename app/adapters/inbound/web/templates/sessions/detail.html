@@ -8,6 +8,8 @@
      data-session-id="{{ task.id }}"
      x-data="wmSession({ taskId: '{{ task.id }}', defaultWu: '{{ default_wu }}', defaultDiffOpen: {{ 'true' if default_diff_open else 'false' }}, waitingForInput: {{ 'true' if task.status.value == 'WAITING_FOR_INPUT' else 'false' }} })"
      x-on:wm:open-review.window="diffOpen = true"
+     x-on:wm:toggle-chat.window="toggleChat()"
+     x-on:wm:toggle-review.window="diffOpen = !diffOpen"
      x-on:keydown.escape.window="if (diffOpen && !['TEXTAREA', 'INPUT'].includes(document.activeElement?.tagName)) diffOpen = false">
 
   {% include "partials/session_header.html" %}
@@ -37,7 +39,7 @@
            x-on:pointerdown="startChatResize($event)"
            x-on:dblclick="resetChatWidth()"></div>
       <button type="button" class="wm-chat-rail" x-show="!chatOpen" x-cloak
-              x-on:click="toggleChat()" aria-label="Expand conversation" title="Expand conversation">
+              x-on:click="toggleChat()" aria-label="Expand conversation" title="Expand conversation (])" aria-keyshortcuts="]">
         {{ ui.icon("chevron-left", 14) }}
         {{ ui.icon("message", 14) }}
         <span class="wm-chat-rail-label">Conversation</span>
@@ -45,7 +47,7 @@
       <div class="wm-pane-head wm-pane-chat-head" style="background: var(--wm-surface);" x-show="chatOpen">
         <h2>{{ ui.icon("message", 13) }} Conversation</h2>
         <button type="button" class="wm-btn-ghost wm-btn-icon wm-btn-sm"
-                x-on:click="toggleChat()" aria-label="Collapse conversation" title="Collapse conversation">{{ ui.icon("chevron-right", 14) }}</button>
+                x-on:click="toggleChat()" aria-label="Collapse conversation" title="Collapse conversation (])" aria-keyshortcuts="]">{{ ui.icon("chevron-right", 14) }}</button>
       </div>
       <div class="wm-chat-body" x-show="chatOpen">
         {% include "partials/session_chat.html" %}
