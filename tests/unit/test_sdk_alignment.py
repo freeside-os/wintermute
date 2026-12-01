@@ -63,7 +63,7 @@ def test_build_sdk_config_upfront_model_target_templated_instructions_retry_and_
     # Upfront ModelTarget with thinking_level + service_tier
     target = sdk_cfg.models[0]
     assert target.name == "gemini-4-neon"
-    assert target.endpoint.options.thinking_level == types.ThinkingLevel.MEDIUM
+    assert target.endpoint.options.thinking_level == types.ThinkingLevel.HIGH
     assert target.endpoint.options.service_tier == types.ServiceTier.PRIORITY
 
     # TemplatedSystemInstructions preserves identity + role_guidelines section

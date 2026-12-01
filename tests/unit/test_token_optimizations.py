@@ -116,7 +116,7 @@ def test_harness_thinking_override_compaction_and_conversation_isolation(tmp_pat
         conversation_id=None,
     )
     assert getattr(coder_cfg, "conversation_id", None) is None
-    assert coder_cfg.models[0].endpoint.options.thinking_level == types.ThinkingLevel.MEDIUM
+    assert coder_cfg.models[0].endpoint.options.thinking_level == types.ThinkingLevel.LOW
 
     researcher_cfg = harness.build_sdk_agent_config(
         role=AgentRole.RESEARCHER,
