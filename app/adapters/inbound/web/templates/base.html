@@ -41,7 +41,7 @@
         <span class="wm-brand-mark" aria-hidden="true"></span>
         <span class="wm-brand-text">Wintermute</span>
       </a>
-      <button type="button" class="wm-sidebar-toggle" data-sidebar-toggle title="Collapse / expand sidebar" aria-label="Toggle sidebar" aria-expanded="true">
+      <button type="button" class="wm-sidebar-toggle" data-sidebar-toggle title="Collapse / expand sidebar ([)" aria-label="Toggle sidebar" aria-expanded="true" aria-keyshortcuts="[">
         {{ ui.icon("chevron-left", 14, "wm-sb-collapse-icon") }}
         {{ ui.icon("chevron-right", 14, "wm-sb-expand-icon") }}
       </button>
@@ -83,6 +83,39 @@
         <kbd>Esc</kbd>
       </div>
       <ul class="wm-palette-list" role="listbox"></ul>
+    </div>
+  </dialog>
+
+  <dialog id="wm-shortcuts-dialog" class="wm-shortcuts-dialog" aria-label="Keyboard shortcuts">
+    <div class="wm-shortcuts-box">
+      <div class="wm-shortcuts-head">
+        <h2>Keyboard shortcuts</h2>
+        <button type="button" class="wm-btn-ghost wm-btn-icon wm-btn-sm" data-shortcuts-close aria-label="Close shortcuts dialog" title="Close (Esc)">{{ ui.icon("x", 14) }}</button>
+      </div>
+      <div class="wm-shortcuts-body">
+        <section class="wm-shortcuts-group">
+          <h3>Global (all views)</h3>
+          <dl class="wm-shortcuts-list">
+            <div class="wm-shortcut-row"><dt><kbd>[</kbd></dt><dd>Toggle left sidebar</dd></div>
+            <div class="wm-shortcut-row"><dt><kbd>?</kbd></dt><dd>Show / hide keyboard shortcuts</dd></div>
+            <div class="wm-shortcut-row"><dt><kbd>Ctrl</kbd>+<kbd>K</kbd></dt><dd>Open command palette</dd></div>
+            <div class="wm-shortcut-row"><dt><kbd>Esc</kbd></dt><dd>Close open dialog, drawer, or menu</dd></div>
+          </dl>
+        </section>
+        <section class="wm-shortcuts-group">
+          <h3>Session view</h3>
+          <dl class="wm-shortcuts-list">
+            <div class="wm-shortcut-row"><dt><kbd>]</kbd></dt><dd>Toggle chat panel</dd></div>
+            <div class="wm-shortcut-row"><dt><kbd>d</kbd></dt><dd>Toggle Report / Diff view</dd></div>
+          </dl>
+        </section>
+        <section class="wm-shortcuts-group">
+          <h3>Chat input</h3>
+          <dl class="wm-shortcuts-list">
+            <div class="wm-shortcut-row"><dt><kbd>Ctrl</kbd>+<kbd>Enter</kbd></dt><dd>Submit chat prompt</dd></div>
+          </dl>
+        </section>
+      </div>
     </div>
   </dialog>
 </body>

@@ -37,7 +37,8 @@
       {% set report_blockers = (completion_report.blockers | length) if (completion_report and completion_report.blockers) else 0 %}
       {% set review_badge = report_blockers + (diff_changes or 0) %}
       <button type="button" class="wm-btn-ghost wm-btn-sm" x-on:click="diffOpen = !diffOpen"
-              x-bind:aria-expanded="diffOpen" aria-controls="wm-diff-drawer">
+              x-bind:aria-expanded="diffOpen" aria-controls="wm-diff-drawer"
+              title="Toggle review &amp; report (d)" aria-keyshortcuts="d">
         {{ ui.icon("git", 13) }} Review &amp; report
         {% if review_badge %}<span class="wm-count wm-tone-warn">{{ review_badge }}</span>{% endif %}
       </button>

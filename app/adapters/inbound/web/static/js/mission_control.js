@@ -236,8 +236,16 @@
   });
 
   // ---------------------------------------------------------------------------
-  // Keyboard: Ctrl+Enter submit, Ctrl+K palette, Esc closes menus
+  // Keyboard: Ctrl+Enter submit, Ctrl+K palette, Esc closes menus, ?/[/]/d
   // ---------------------------------------------------------------------------
+  function isEditableTarget(target) {
+    if (!target || typeof target.closest !== "function") return false;
+    if (target.isContentEditable) return true;
+    const tag = target.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+    return Boolean(target.closest("[contenteditable]"));
+  }
+
   document.addEventListener("keydown", function (event) {
     if (event.isComposing) return;
     const target = event.target;
@@ -259,6 +267,35 @@
     }
     if (event.key === "Escape") {
       document.querySelectorAll("details.wm-menu[open]").forEach((d) => d.removeAttribute("open"));
+      return;
+    }
+
+    if (isEditableTarget(target)) return;
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+
+    const openDialog = document.querySelector("dialog[open]");
+    if (event.key === "?") {
+      if (ShortcutsDialog.dialog && ShortcutsDialog.dialog.open) {
+        event.preventDefault();
+        ShortcutsDialog.close();
+      } else if (!openDialog) {
+        event.preventDefault();
+        ShortcutsDialog.open();
+      }
+      return;
+    }
+
+    if (event.shiftKey || openDialog) return;
+
+    if (event.key === "[") {
+      event.preventDefault();
+      Sidebar.toggle();
+    } else if (event.key === "]") {
+      event.preventDefault();
+      window.dispatchEvent(new CustomEvent("wm:toggle-chat"));
+    } else if (event.key === "d") {
+      event.preventDefault();
+      window.dispatchEvent(new CustomEvent("wm:toggle-review"));
     }
   });
 
@@ -1114,6 +1151,36 @@
     },
   };
 
+  const ShortcutsDialog = {
+    dialog: null,
+    setup() {
+      this.dialog = document.getElementById("wm-shortcuts-dialog");
+      if (!this.dialog) return;
+      this.dialog.addEventListener("click", (e) => {
+        if (e.target === this.dialog) this.close();
+      });
+      this.dialog.querySelectorAll("[data-shortcuts-close]").forEach((btn) => {
+        btn.addEventListener("click", () => this.close());
+      });
+      document.querySelectorAll("[data-shortcuts-open]").forEach((btn) => {
+        btn.addEventListener("click", () => this.open());
+      });
+    },
+    open() {
+      if (!this.dialog || this.dialog.open) return;
+      this.dialog.showModal();
+    },
+    close() {
+      if (!this.dialog || !this.dialog.open) return;
+      this.dialog.close();
+    },
+    toggle() {
+      if (!this.dialog) return;
+      if (this.dialog.open) this.close();
+      else this.open();
+    },
+  };
+
   const Sidebar = {
     key: "wm.sidebarCollapsed",
     syncButtons() {
@@ -1124,7 +1191,7 @@
       );
       document.querySelectorAll("[data-sidebar-toggle]").forEach(function (btn) {
         btn.setAttribute("aria-expanded", collapsed ? "false" : "true");
-        btn.setAttribute("title", collapsed ? "Expand sidebar" : "Collapse sidebar");
+        btn.setAttribute("title", collapsed ? "Expand sidebar ([)" : "Collapse sidebar ([)");
       });
     },
     setCollapsed(collapsed) {
@@ -1136,17 +1203,20 @@
       } catch (_e) { /* storage disabled */ }
       this.syncButtons();
     },
+    toggle() {
+      const isCollapsed = Boolean(
+        document.body &&
+          document.body.classList &&
+          document.body.classList.contains("wm-sidebar-collapsed")
+      );
+      this.setCollapsed(!isCollapsed);
+    },
     setup() {
       this.syncButtons();
       const self = this;
       document.addEventListener("click", function (e) {
         if (e.target.closest("[data-sidebar-toggle]")) {
-          const isCollapsed = Boolean(
-            document.body &&
-              document.body.classList &&
-              document.body.classList.contains("wm-sidebar-collapsed")
-          );
-          self.setCollapsed(!isCollapsed);
+          self.toggle();
           return;
         }
         if (e.target.closest("[data-sidebar-expand]")) {
@@ -1635,6 +1705,7 @@
     });
     Sidebar.setup();
     Palette.setup();
+    ShortcutsDialog.setup();
     DiffReview.setup();
     Attachments.initAll(document);
     Lightbox.setup();

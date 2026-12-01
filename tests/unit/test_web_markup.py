@@ -107,3 +107,40 @@ def test_diff_macro_renders_numbered_rows() -> None:
     assert "Binary file changed." in out
     fallback = env.from_string('{% import "partials/_diff.html" as d %}{{ d.render(t) }}').render(t="<b>not a diff</b>")
     assert "&lt;b&gt;not a diff&lt;/b&gt;" in fallback
+
+
+def test_shortcuts_dialog_and_keybindings_markup() -> None:
+    from pathlib import Path
+
+    web_root = Path(__file__).resolve().parents[2] / "app" / "adapters" / "inbound" / "web"
+    base_html = (web_root / "templates" / "base.html").read_text(encoding="utf-8")
+    assert 'id="wm-shortcuts-dialog"' in base_html
+    assert "data-shortcuts-close" in base_html
+    for scope in ("Global (all views)", "Session view", "Chat input"):
+        assert scope in base_html
+    for key in ("<kbd>[</kbd>", "<kbd>?</kbd>", "<kbd>]</kbd>", "<kbd>d</kbd>", "<kbd>Esc</kbd>"):
+        assert key in base_html
+    assert 'aria-keyshortcuts="["' in base_html
+
+    detail_html = (web_root / "templates" / "sessions" / "detail.html").read_text(encoding="utf-8")
+    assert 'x-on:wm:toggle-chat.window="toggleChat()"' in detail_html
+    assert 'x-on:wm:toggle-review.window="diffOpen = !diffOpen"' in detail_html
+    assert 'aria-keyshortcuts="]"' in detail_html
+
+    header_html = (web_root / "templates" / "partials" / "session_header.html").read_text(encoding="utf-8")
+    assert 'aria-keyshortcuts="d"' in header_html
+
+    home_html = (web_root / "templates" / "home.html").read_text(encoding="utf-8")
+    for key in ("<kbd>[</kbd>", "<kbd>]</kbd>", "<kbd>d</kbd>", "<kbd>?</kbd>"):
+        assert key in home_html
+
+    js = (web_root / "static" / "js" / "mission_control.js").read_text(encoding="utf-8")
+    assert "function isEditableTarget(" in js
+    assert "const ShortcutsDialog =" in js
+    assert 'event.key === "?"' in js
+    assert 'event.key === "["' in js
+    assert 'event.key === "]"' in js
+    assert 'event.key === "d"' in js
+    assert 'new CustomEvent("wm:toggle-chat")' in js
+    assert 'new CustomEvent("wm:toggle-review")' in js
+

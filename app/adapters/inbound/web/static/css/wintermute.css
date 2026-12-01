@@ -1901,6 +1901,77 @@ dialog.wm-palette:modal {
   color: var(--wm-faint);
 }
 
+dialog.wm-shortcuts-dialog:modal {
+  max-inline-size: min(520px, 94vw);
+  margin-block: 10vh auto;
+}
+
+.wm-shortcuts-box {
+  display: flex;
+  flex-direction: column;
+}
+
+.wm-shortcuts-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.75rem 0.9rem;
+  border-block-end: 1px solid var(--wm-border);
+}
+
+.wm-shortcuts-head h2 {
+  margin: 0;
+  font-size: 0.92rem;
+  font-weight: 600;
+}
+
+.wm-shortcuts-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  padding: 0.85rem 0.9rem;
+  max-block-size: 65vh;
+  overflow-y: auto;
+}
+
+.wm-shortcuts-group h3 {
+  margin: 0 0 0.4rem;
+  font-family: var(--wm-mono);
+  font-size: 0.65rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--wm-faint);
+}
+
+.wm-shortcuts-list {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.wm-shortcut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.25rem 0;
+  font-size: 0.85rem;
+}
+
+.wm-shortcut-row dt {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  color: var(--wm-text);
+}
+
+.wm-shortcut-row dd {
+  margin: 0;
+  color: var(--wm-muted);
+  text-align: end;
+}
+
 /* ==========================================================================
    Session detail — mission layout
    ========================================================================== */
