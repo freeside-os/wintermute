@@ -70,7 +70,7 @@ denied_domains = []
 [package_watch]
 enabled = true
 interval_hours = 24
-ignored_packages = ["base-files", "base-initramfs", "fstools", "fspack.py"]
+ignored_packages = ["base-files", "base-initramfs", "fstools", "fspack.py", "straylight"]
 
 [package_watch.upgrade]
 enabled = true
@@ -216,15 +216,15 @@ max_tool_calls = 200
 max_total_tokens = 2_000_000
 
 [agents.senior_coder]
-model = "neon"
-thinking_level = "medium"
+model = "hydrogen"
+thinking_level = "high"
 max_model_calls = 30
 max_tool_calls = 60
 max_total_tokens = 300_000
 
 [agents.junior_coder]
 model = "hydrogen"
-thinking_level = "medium"
+thinking_level = "low"
 max_model_calls = 20
 max_tool_calls = 40
 max_total_tokens = 150_000
@@ -245,7 +245,7 @@ max_total_tokens = 150_000
 
 [agents.reviewer]
 model = "hydrogen"
-thinking_level = "medium"
+thinking_level = "high"
 max_model_calls = 12
 max_tool_calls = 20
 max_total_tokens = 120_000
