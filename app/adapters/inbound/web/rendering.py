@@ -184,6 +184,16 @@ def _strip_ledger(value: Any) -> str:
     return text
 
 
+def _asset_url(rel_path: str) -> str:
+    clean = rel_path.lstrip("/")
+    target = STATIC_DIR / clean
+    try:
+        v = target.stat().st_mtime_ns
+        return f"/static/{clean}?v={v}"
+    except OSError:
+        return f"/static/{clean}"
+
+
 def _pct(value: Any, total: Any) -> float:
     try:
         v, t = float(value), float(total)
@@ -217,6 +227,7 @@ def build_jinja_env() -> Environment:
     env.filters["parse_diff"] = parse_unified_diff
     env.filters["diff_line"] = diff_line_html
     env.globals["pct"] = _pct
+    env.globals["asset_url"] = _asset_url
     return env
 
 
