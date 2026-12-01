@@ -1380,6 +1380,7 @@ class SessionRunnerService:
         *,
         report_holder: dict[str, Any],
         event_callback: EventCallback | None = None,
+        create_pr_callback: Any = None,
     ) -> Any:
         async def _on_complete(
             *,
@@ -1388,8 +1389,9 @@ class SessionRunnerService:
             follow_ups: str = "",
         ) -> str:
             clean_summary = (summary or "").strip() or "Session completed."
+            parsed_highlights = _parse_report_bullets(highlights)
             report_holder["summary"] = clean_summary
-            report_holder["highlights"] = _parse_report_bullets(highlights)
+            report_holder["highlights"] = parsed_highlights
             report_holder["follow_ups"] = _parse_report_bullets(follow_ups)
             git_check, push_results = await self._verify_and_push_worktree(
                 task.id, auto_push=True
@@ -1399,6 +1401,16 @@ class SessionRunnerService:
             all_wus = await self._storage.list_work_units(task.id)
             incomplete_wus = _unresolved_work_units(all_wus)
             blockers = list(git_check.get("blockers") or [])
+            dirty_repos = list(git_check.get("dirty_repos") or [])
+            if dirty_repos:
+                action_hint = (
+                    "Uncommitted changes detected in worktree "
+                    f"({', '.join(str(r) for r in dirty_repos)}). "
+                    "Verify and commit all changes first (e.g. via `commit_verified_work_unit` "
+                    "or a recovery WorkUnit) before calling `complete_session`."
+                )
+                if action_hint not in blockers:
+                    blockers.append(action_hint)
             for wu in incomplete_wus:
                 blockers.append(
                     f"WorkUnit {wu.id} ({wu.domain}/{wu.target or 'general'}) is {wu.status}"
@@ -1417,13 +1429,52 @@ class SessionRunnerService:
                     "Completion report recorded, but completion gate found blockers:\n- "
                     + "\n- ".join(blockers)
                 )
+
             branch = task.branch_name or f"wintermute/{task.id}"
-            prs = report_holder.get("pull_requests") or []
-            if prs:
+            prs = list(report_holder.get("pull_requests") or [])
+            pr_repos = {str(p.get("repo") or "") for p in prs if p.get("url")}
+            repos_with_commits = [
+                r for r in (git_check.get("repos") or []) if r.get("commits")
+            ]
+            missing_pr_repos = [
+                r
+                for r in repos_with_commits
+                if str(r.get("repo") or "") not in pr_repos
+            ]
+
+            pr_warning = ""
+            if missing_pr_repos and create_pr_callback is not None:
+                first_line = clean_summary.splitlines()[0].strip()
+                pr_title = first_line[:72] if len(first_line) > 72 else first_line
+                pr_body = clean_summary
+                if parsed_highlights:
+                    pr_body += "\n\n### Highlights\n" + "\n".join(
+                        f"- {h}" for h in parsed_highlights
+                    )
+                pr_result = await create_pr_callback(
+                    title=pr_title or f"Wintermute session {task.id}",
+                    body=pr_body,
+                )
+                prs = list(report_holder.get("pull_requests") or [])
+                pr_repos = {str(p.get("repo") or "") for p in prs if p.get("url")}
+                still_missing = [
+                    r
+                    for r in repos_with_commits
+                    if str(r.get("repo") or "") not in pr_repos
+                ]
+                if still_missing:
+                    pr_warning = pr_result
+
+            if prs and not pr_warning:
                 pr_links = ", ".join(pr["url"] for pr in prs if pr.get("url"))
                 return (
                     f"Completion report recorded. Changes are pushed to `origin/{branch}` "
                     f"with Pull Request(s): {pr_links}"
+                )
+            if pr_warning:
+                return (
+                    f"Completion report recorded. Changes are pushed to `origin/{branch}`, "
+                    f"but automatic Pull Request creation did not complete: {pr_warning}"
                 )
             return (
                 f"Completion report recorded. All changes are committed and pushed to `origin/{branch}`."
@@ -1480,11 +1531,26 @@ class SessionRunnerService:
                 report_holder.get("pull_requests") or []
             )
             seen_urls = {p.get("url") for p in created_prs if p.get("url")}
+            seen_repos = {str(p.get("repo") or "") for p in created_prs if p.get("url")}
             new_messages: list[str] = []
             errors: list[str] = []
 
             for r in repos_with_commits:
                 repo_name = str(r.get("repo") or "")
+                if repo_name in seen_repos:
+                    existing_for_repo = next(
+                        (
+                            p
+                            for p in created_prs
+                            if str(p.get("repo") or "") == repo_name and p.get("url")
+                        ),
+                        None,
+                    )
+                    if existing_for_repo is not None:
+                        new_messages.append(
+                            f"Existing PR for {repo_name} (#{existing_for_repo.get('number')}): {existing_for_repo.get('url')}"
+                        )
+                    continue
                 branch = str(r.get("branch") or task.branch_name or f"wintermute/{task.id}")
                 repo_dir = wt_root if repo_name in ("", "workspace") else wt_root / repo_name
                 proc = await asyncio.create_subprocess_exec(
@@ -2063,15 +2129,16 @@ class SessionRunnerService:
             resolved_units=resolved_this_turn,
             event_callback=event_callback,
         )
-        on_complete_session = self._make_complete_session_callback(
-            task,
-            report_holder=coordinator_report,
-            event_callback=event_callback,
-        )
         on_create_pr = self._make_create_pr_callback(
             task,
             report_holder=coordinator_report,
             event_callback=event_callback,
+        )
+        on_complete_session = self._make_complete_session_callback(
+            task,
+            report_holder=coordinator_report,
+            event_callback=event_callback,
+            create_pr_callback=on_create_pr,
         )
 
         # On a fresh turn (no pending paused WorkUnits waiting to resume), let the unified
@@ -2262,9 +2329,10 @@ class SessionRunnerService:
             stage_history.append("orchestrator_wrap_up")
             wrap_prompt = (
                 "All WorkUnits in this session have completed.\n"
-                "Verify the Worktree Git Status, call `create_pull_request(title=..., body=...)` "
-                "if there are committed changes to push the session branch and open a GitHub PR, "
-                "and then call `complete_session(summary=..., highlights=..., follow_ups=...)` "
+                "Verify the Worktree Git Status. Whenever any repository has committed changes, "
+                "you MUST call `create_pull_request(title=..., body=...)` to push the session branch "
+                "and open a GitHub PR (never wait for the user to ask), and then call "
+                "`complete_session(summary=..., highlights=..., follow_ups=...)` "
                 "to record the final completion report."
             )
             wrap_text = await self._run_orchestrator_turn(
