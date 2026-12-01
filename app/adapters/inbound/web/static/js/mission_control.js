@@ -179,7 +179,7 @@
     }
     // Close any menu whose action just fired.
     document.querySelectorAll("details.wm-menu[open]").forEach((d) => d.removeAttribute("open"));
-    // When a mutating header action (Resume/Pause/Cancel/etc.) completes, refresh the sidebar too.
+    // When a mutating header action (Resume/Pause/Cancel/etc.) completes, refresh the sidebar and panels too.
     if (
       target &&
       target.id === "session-header" &&
@@ -188,6 +188,7 @@
       window.htmx
     ) {
       htmx.trigger("#wm-shell-status", "wm:refresh");
+      refreshPanels();
     }
   });
 
@@ -298,12 +299,14 @@
       dirtyPartials[key] = true;
       return;
     }
+    const targetEl = document.querySelector(targetSelector);
+    if (!targetEl) return;
     if (onBefore && !onBefore()) return;
     inFlight[key] = true;
     dirtyPartials[key] = false;
     let req;
     try {
-      req = htmx.ajax("GET", url, { target: targetSelector, swap: "outerHTML" });
+      req = htmx.ajax("GET", url, { source: targetEl, target: targetEl, swap: "outerHTML" });
     } catch (_e) {
       inFlight[key] = false;
       return;
@@ -1114,14 +1117,20 @@
   const Sidebar = {
     key: "wm.sidebarCollapsed",
     syncButtons() {
-      const collapsed = document.body.classList.contains("wm-sidebar-collapsed");
+      const collapsed = Boolean(
+        document.body &&
+          document.body.classList &&
+          document.body.classList.contains("wm-sidebar-collapsed")
+      );
       document.querySelectorAll("[data-sidebar-toggle]").forEach(function (btn) {
         btn.setAttribute("aria-expanded", collapsed ? "false" : "true");
         btn.setAttribute("title", collapsed ? "Expand sidebar" : "Collapse sidebar");
       });
     },
     setCollapsed(collapsed) {
-      document.body.classList.toggle("wm-sidebar-collapsed", !!collapsed);
+      if (document.body && document.body.classList) {
+        document.body.classList.toggle("wm-sidebar-collapsed", !!collapsed);
+      }
       try {
         localStorage.setItem(this.key, collapsed ? "1" : "0");
       } catch (_e) { /* storage disabled */ }
@@ -1132,7 +1141,12 @@
       const self = this;
       document.addEventListener("click", function (e) {
         if (e.target.closest("[data-sidebar-toggle]")) {
-          self.setCollapsed(!document.body.classList.contains("wm-sidebar-collapsed"));
+          const isCollapsed = Boolean(
+            document.body &&
+              document.body.classList &&
+              document.body.classList.contains("wm-sidebar-collapsed")
+          );
+          self.setCollapsed(!isCollapsed);
           return;
         }
         if (e.target.closest("[data-sidebar-expand]")) {
