@@ -118,13 +118,16 @@ async def test_web_session_templates_api_and_ui(tmp_path: Path) -> None:
         names = {t["name"] for t in tpls}
         assert {"upgrade_package_group", "patch_cve"} <= names
 
-        # 2. Sessions HTML includes template selector and JSON payload
+        # 2. Sessions HTML includes template selector, JSON payload, and #ns-title above #ns-prompt
         page_r = await client.get("/sessions")
         assert page_r.status == 200
         page_html = await page_r.text()
         assert 'id="ns-session-template"' in page_html
+        assert 'name="session_template"' in page_html
         assert 'id="wm-session-templates"' in page_html
         assert "upgrade_package_group" in page_html
+        assert page_html.index('id="ns-title"') < page_html.index('id="ns-prompt"')
+        assert page_html.index('id="ns-title"') < page_html.index('<details class="wm-disclosure">')
 
         # 3. Create session via JSON template_args (multi-variable)
         create_r = await client.post(

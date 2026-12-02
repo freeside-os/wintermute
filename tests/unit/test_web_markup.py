@@ -145,7 +145,6 @@ def test_shortcuts_dialog_and_keybindings_markup() -> None:
     assert 'new CustomEvent("wm:toggle-review")' in js
 
 
-
 def test_diff_macro_syntax_highlights_code_and_escapes_html() -> None:
     env = build_jinja_env()
     py_diff = """\
@@ -173,3 +172,25 @@ diff --git a/packages/zlib/package.manifest b/packages/zlib/package.manifest
 """
     manifest_out = env.from_string('{% import "partials/_diff.html" as d %}{{ d.render(t) }}').render(t=manifest_diff)
     assert '<span class="s">' in manifest_out or '<span class="s2">' in manifest_out
+
+
+def test_new_session_dialog_markup() -> None:
+    from pathlib import Path
+
+    web_root = Path(__file__).resolve().parents[2] / "app" / "adapters" / "inbound" / "web"
+    sessions_html = (web_root / "templates" / "sessions" / "index.html").read_text(encoding="utf-8")
+
+    # Title is at the top of the form, above #ns-prompt and outside <details class="wm-disclosure">
+    title_idx = sessions_html.index('id="ns-title"')
+    prompt_idx = sessions_html.index('id="ns-prompt"')
+    details_idx = sessions_html.index('<details class="wm-disclosure">')
+    assert title_idx < prompt_idx < details_idx
+    assert sessions_html.count('id="ns-title"') == 1
+
+    # Compact inline template picker is in the prompt header row and wired to session_template
+    assert 'class="wm-prompt-header"' in sessions_html
+    assert 'id="ns-session-template"' in sessions_html
+    assert 'name="session_template"' in sessions_html
+    assert 'x-model="selectedName"' in sessions_html
+    assert 'x-on:change="onTemplateChange()"' in sessions_html
+    assert "Clear template" in sessions_html

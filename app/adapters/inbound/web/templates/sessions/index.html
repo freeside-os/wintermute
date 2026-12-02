@@ -123,20 +123,38 @@
           class="wm-dropzone" data-attachment-dropzone>
       <input type="hidden" name="_csrf" value="{{ csrf_token }}">
 
-      {% if session_templates %}
       <div style="margin-block-end: 0.75rem;">
-        <label for="ns-session-template">Session template</label>
-        <select id="ns-session-template" name="session_template" x-model="selectedName" x-on:change="onTemplateChange()">
-          <option value="">Custom prompt</option>
-          {% for tpl in session_templates %}
-          <option value="{{ tpl.name }}">{{ tpl.title }}</option>
-          {% endfor %}
-        </select>
-        <p class="wm-small wm-muted" x-show="currentTemplate && currentTemplate.description" x-text="currentTemplate ? currentTemplate.description : ''" style="margin: 0.3rem 0 0;"></p>
+        <label for="ns-title">Title</label>
+        <input id="ns-title" name="title" type="text" placeholder="Derived from prompt">
       </div>
-      {% endif %}
+
+      <div class="wm-prompt-header">
+        <label for="ns-prompt" x-show="!currentTemplate">What should Wintermute do?</label>
+        <span class="wm-prompt-header-title" x-show="currentTemplate" x-cloak
+              x-text="currentTemplate ? currentTemplate.title : ''"></span>
+        {% if session_templates %}
+        <div class="wm-prompt-template-picker">
+          <select id="ns-session-template" name="session_template"
+                  class="wm-compact-select"
+                  aria-label="Session template"
+                  x-model="selectedName" x-on:change="onTemplateChange()">
+            <option value="">Use template…</option>
+            {% for tpl in session_templates %}
+            <option value="{{ tpl.name }}">{{ tpl.title }}</option>
+            {% endfor %}
+          </select>
+          <button type="button" class="wm-btn-ghost wm-btn-sm"
+                  x-show="currentTemplate" x-cloak
+                  x-on:click="selectedName = ''; onTemplateChange()">
+            Clear template
+          </button>
+        </div>
+        {% endif %}
+      </div>
 
       <div x-show="currentTemplate" x-cloak style="margin-block-end: 0.75rem;">
+        <p class="wm-small wm-muted" x-show="currentTemplate && currentTemplate.description"
+           x-text="currentTemplate ? currentTemplate.description : ''" style="margin: 0 0 0.55rem;"></p>
         <template x-for="arg in (currentTemplate ? currentTemplate.args : [])" :key="arg.name">
           <div style="margin-block-end: 0.55rem;">
             <label :for="'ns-arg-' + arg.name" x-text="arg.label"></label>
@@ -155,7 +173,6 @@
       </div>
 
       <div x-show="!currentTemplate">
-        <label for="ns-prompt">What should Wintermute do?</label>
         <textarea id="ns-prompt" name="prompt" rows="4" :disabled="!!currentTemplate" autofocus data-enter-submit="true"
           placeholder="Describe the feature, package upgrade, CVE fix, or audit…"></textarea>
       </div>
@@ -197,10 +214,6 @@
       <details class="wm-disclosure">
         <summary>{{ ui.icon("settings", 14) }} Advanced options {{ ui.icon("chevron-down", 14, "wm-chev") }}</summary>
         <div class="wm-form-grid" style="margin-block-start: 0.75rem;">
-          <div>
-            <label for="ns-title">Title</label>
-            <input id="ns-title" name="title" type="text" placeholder="Derived from prompt">
-          </div>
           <div>
             <label for="ns-target">Target</label>
             <input id="ns-target" name="target" type="text" placeholder="e.g. zlib, straylightd">
