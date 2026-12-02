@@ -1,5 +1,5 @@
 {#- Unified diff renderer. Usage: {% import "partials/_diff.html" as d %}{{ d.render(text, repo=repo_diff.repo) }} -#}
-{% macro render(text, open_limit=400, repo="") -%}
+{% macro render(text, open_limit=400, repo="", readonly=False) -%}
 {%- set files = text | parse_diff -%}
 {%- if not files -%}
 <pre class="wm-pre">{{ text }}</pre>
@@ -27,8 +27,8 @@
           {% for l in h.lines %}
           {%- set line_no = l.new if l.new is not none else (l.old if l.old is not none else "") -%}
           {%- set line_side = "new" if l.new is not none else "old" -%}
-          <tr class="wm-dl-{{ l.kind }}"{% if l.kind != "meta" %} data-diff-line="1" data-repo="{{ repo }}" data-file="{{ f.path }}" data-line="{{ line_no }}" data-side="{{ line_side }}"{% endif %}>
-            <td class="wm-dl-no">{% if l.kind != "meta" %}<button type="button" class="wm-dl-comment-btn" data-add-diff-comment aria-label="Add review comment on line {{ line_no }}" title="Add comment">+</button>{% endif %}{{ l.old if l.old is not none else "" }}</td>
+          <tr class="wm-dl-{{ l.kind }}"{% if l.kind != "meta" and not readonly %} data-diff-line="1" data-repo="{{ repo }}" data-file="{{ f.path }}" data-line="{{ line_no }}" data-side="{{ line_side }}"{% endif %}>
+            <td class="wm-dl-no">{% if l.kind != "meta" and not readonly %}<button type="button" class="wm-dl-comment-btn" data-add-diff-comment aria-label="Add review comment on line {{ line_no }}" title="Add comment">+</button>{% endif %}{{ l.old if l.old is not none else "" }}</td>
             <td class="wm-dl-no">{{ l.new if l.new is not none else "" }}</td>
             <td class="wm-dl-code">{{ l | diff_line(f.path) }}</td>
           </tr>

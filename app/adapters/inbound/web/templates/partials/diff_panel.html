@@ -1,14 +1,123 @@
 {% import "partials/_ui.html" as ui %}
 {% import "partials/_diff.html" as d %}
-<div id="diff-review-panel" data-diff-review="{{ task.id }}">
+{%- set st = task.status.value -%}
+{%- set in_plan_review = is_plan_review if is_plan_review is defined else (task.plan_mode and not task.plan_approved and st == "WAITING_FOR_INPUT" and completion_report and completion_report.awaiting_plan_approval) -%}
+{%- set active_plan_md = (plan_markdown if plan_markdown is defined and plan_markdown else (task.plan_markdown or (completion_report.summary if completion_report else ""))) -%}
+{%- set drawer_title = "Plan review" if in_plan_review else ("Review changes" if st == "READY_FOR_REVIEW" else "Review & report") -%}
+{%- set readonly_diffs = st in ["COMPLETED", "CANCELLED"] -%}
+
+<div id="diff-review-panel"
+     data-diff-review="{{ task.id }}"
+     data-task-status="{{ st }}"
+     data-plan-review="{{ '1' if in_plan_review else '0' }}"
+     data-drawer-title="{{ drawer_title }}">
+  {% if in_plan_review %}
+  {% include "partials/completion_report.html" %}
+
+  <section class="wm-plan-review-section" aria-label="Proposed plan">
+    <div class="wm-row-between" style="margin-block-end: 0.55rem;">
+      <p class="wm-section-label" style="margin: 0;">
+        Proposed plan
+        <span class="wm-faint" style="text-transform: none; letter-spacing: 0;">· hover or click + on any section or item to comment</span>
+      </p>
+      <span id="wm-pr-count" class="wm-chip wm-tone-warn" hidden>0 comments</span>
+    </div>
+
+    <div id="wm-plan-review-bar" class="wm-diff-review-bar wm-plan-review-bar" hidden>
+      <div class="wm-row-between" style="gap: 0.5rem;">
+        <span class="wm-small"><strong id="wm-pr-bar-count">0 comments</strong> queued on plan</span>
+        <button type="button" class="wm-btn-ghost wm-btn-sm" data-pr-clear>Clear comments</button>
+      </div>
+      <div id="wm-pr-orphans" class="wm-dc-orphans" hidden></div>
+    </div>
+
+    {% if active_plan_md and active_plan_md.strip() %}
+    <div id="wm-plan-review-content" class="wm-plan-review-content wm-summary wm-md" data-plan-review="{{ task.id }}">{{ active_plan_md | md }}</div>
+    {% else %}
+    <div id="wm-plan-review-content" class="wm-empty" data-plan-review="{{ task.id }}">
+      {{ ui.icon("message", 22) }}<span>No plan content available yet.</span>
+    </div>
+    {% endif %}
+  </section>
+
+  <div class="wm-plan-drawer-actions" role="region" aria-label="Plan approval actions">
+    <form method="POST" action="/api/sessions/{{ task.id }}/plan/approve"
+          hx-post="/api/sessions/{{ task.id }}/plan/approve"
+          hx-target="#session-chat" hx-swap="outerHTML"
+          hx-disabled-elt="find button[type='submit']"
+          x-on:htmx:after-request="if (event.detail.successful) diffOpen = false"
+          class="wm-plan-approve-form">
+      <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+      <input type="hidden" name="approve_choice" value="{{ plan_approve_choice | default('Approve plan and start implementation') }}">
+      <button type="submit" class="wm-btn-approve">
+        {{ ui.icon("check", 14) }} Approve Plan &amp; Start Implementation
+      </button>
+    </form>
+
+    <div class="wm-plan-review-divider"><span>or request plan changes</span></div>
+
+    <form method="POST" action="/api/sessions/{{ task.id }}/plan/request-changes"
+          data-plan-request-changes-form="{{ task.id }}"
+          class="wm-plan-revise-form">
+      <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+      <label for="wm-pr-note" class="wm-small wm-faint">Optional general feedback (combined with any inline plan comments above)</label>
+      <textarea id="wm-pr-note" name="feedback" rows="3" placeholder="Optional general feedback or extra instructions for revising the plan…"></textarea>
+      <div class="wm-row-between" style="inline-size: 100%; gap: 0.5rem;">
+        <span id="wm-pr-submit-hint" class="wm-small wm-faint">Add inline comments above or enter feedback.</span>
+        <button type="submit" class="wm-btn-revise wm-btn-sm" data-pr-submit>Request Plan Changes</button>
+      </div>
+    </form>
+  </div>
+
+  {% else %}
   <div class="wm-row-between" style="margin-block-end: 0.75rem;">
-    <p class="wm-section-label" style="margin: 0;">Review &amp; report <span class="wm-faint" style="text-transform: none; letter-spacing: 0;">· click + on any diff line to comment</span></p>
+    <p class="wm-section-label" style="margin: 0;">
+      {{ "Review changes" if st == "READY_FOR_REVIEW" else "Review & report" }}
+      {% if not readonly_diffs %}<span class="wm-faint" style="text-transform: none; letter-spacing: 0;">· click + on any diff line to comment</span>{% endif %}
+    </p>
     <button type="button" class="wm-btn-ghost wm-btn-sm"
             hx-get="/api/sessions/{{ task.id }}/diff" hx-target="#diff-review-panel" hx-swap="outerHTML">{{ ui.icon("refresh", 13) }} Refresh</button>
   </div>
 
   {% include "partials/completion_report.html" %}
 
+  {% if st == "READY_FOR_REVIEW" %}
+  <div class="wm-review-actions" role="region" aria-label="Change review actions">
+    <div class="wm-review-approve-card">
+      <div class="wm-review-action-copy">
+        <strong>Approve &amp; land changes</strong>
+        <p class="wm-small wm-faint" style="margin: 0.2rem 0 0;">Push session branch commits and create pull requests.</p>
+      </div>
+      <form method="POST" action="/api/sessions/{{ task.id }}/approve"
+            hx-post="/api/sessions/{{ task.id }}/approve"
+            hx-target="#session-header" hx-swap="outerHTML"
+            hx-disabled-elt="find button[type='submit']"
+            hx-indicator="this"
+            class="wm-approve-form">
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+        <button type="submit" class="wm-btn-approve wm-btn-approve-pr">
+          <span class="wm-btn-spinner" aria-hidden="true"></span>
+          {{ ui.icon("check", 14) }}
+          <span>Approve, Push &amp; Create PR</span>
+        </button>
+        <span class="wm-approve-progress htmx-indicator wm-small wm-faint" role="status">Pushing &amp; creating PR…</span>
+      </form>
+    </div>
+
+    <form method="POST" action="/api/sessions/{{ task.id }}/request-changes"
+          hx-post="/api/sessions/{{ task.id }}/request-changes"
+          hx-target="#session-header" hx-swap="outerHTML"
+          hx-disabled-elt="find button[type='submit']"
+          class="wm-review-revise-form">
+      <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+      <label for="req-changes-feedback" class="wm-small">Request changes (or click <code>+</code> on diff lines below)</label>
+      <textarea id="req-changes-feedback" name="feedback" rows="2" required placeholder="Describe requested revisions…"></textarea>
+      <button type="submit" class="wm-btn-ghost wm-btn-sm">Request changes</button>
+    </form>
+  </div>
+  {% endif %}
+
+  {% if not readonly_diffs %}
   <div id="wm-diff-review-bar" class="wm-diff-review-bar" hidden>
     <div class="wm-row-between" style="gap: 0.5rem;">
       <span class="wm-small"><strong id="wm-dc-count">0 comments</strong> queued for review</span>
@@ -20,6 +129,7 @@
     <input id="wm-dc-note" type="text" placeholder="Optional overall review note…">
     <div id="wm-dc-orphans" class="wm-dc-orphans" hidden></div>
   </div>
+  {% endif %}
 
   {% if not completion_report and task.review_summary %}
   <div class="wm-summary wm-md">{{ task.review_summary | md }}</div>
@@ -45,18 +155,18 @@
       {% endif %}
       {% if repo_diff.working_diff %}
       <p class="wm-section-label">Uncommitted</p>
-      {{ d.render(repo_diff.working_diff, repo=repo_diff.repo) }}
+      {{ d.render(repo_diff.working_diff, repo=repo_diff.repo, readonly=readonly_diffs) }}
       {% endif %}
       {% if repo_diff.branch_diff %}
       <p class="wm-section-label">Branch commits</p>
-      {{ d.render(repo_diff.branch_diff, repo=repo_diff.repo) }}
+      {{ d.render(repo_diff.branch_diff, repo=repo_diff.repo, readonly=readonly_diffs) }}
       {% endif %}
     </div>
   </details>
   {% endfor %}
   {% endif %}
 
-  {% if task.status.value in ["READY_FOR_REVIEW", "BLOCKED", "COMPLETED", "PAUSED", "FAILED"] and task.worktree_path %}
+  {% if st in ["BLOCKED", "PAUSED", "FAILED"] and task.worktree_path %}
   <hr>
   <p class="wm-section-label">Iterate in worktree</p>
   <div class="wm-landing">
@@ -68,5 +178,6 @@
       <button type="submit" class="wm-btn-ghost">Request changes</button>
     </form>
   </div>
+  {% endif %}
   {% endif %}
 </div>

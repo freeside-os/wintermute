@@ -455,10 +455,22 @@ async def test_plan_review_ui_renders_dedicated_approve_and_revise_actions(tmp_p
         html = env.get_template("partials/chat_log.html").render(
             **ctx, csrf_token="tok", chat_log_partial=True
         )
-        assert "Approve &amp; start implementation" in html
-        assert "Request revision" in html
-        assert "<textarea" in html
+        assert "A plan is ready for your review" in html
+        assert "Review plan" in html
+        assert 'x-on:click="diffOpen = true"' in html
+        assert "<textarea" not in html
         assert 'type="radio"' not in html
+
+        drawer_html = env.get_template("partials/diff_panel.html").render(
+            **ctx, csrf_token="tok"
+        )
+        assert 'id="wm-plan-review-content"' in drawer_html
+        assert "Step A" in drawer_html
+        assert f"/api/sessions/{t.id}/plan/approve" in drawer_html
+        assert "Approve Plan &amp; Start Implementation" in drawer_html
+        assert f"/api/sessions/{t.id}/plan/request-changes" in drawer_html
+        assert "Request Plan Changes" in drawer_html
+        assert "<textarea" in drawer_html
 
         # Non-approval clarification question in Plan Mode still renders radio buttons
         await container.storage.append_event(
@@ -488,7 +500,7 @@ async def test_plan_review_ui_renders_dedicated_approve_and_revise_actions(tmp_p
             **ctx2, csrf_token="tok", chat_log_partial=True
         )
         assert 'type="radio"' in html2
-        assert "Approve &amp; start implementation" not in html2
+        assert "A plan is ready for your review" not in html2
     finally:
         await app.stop()
 

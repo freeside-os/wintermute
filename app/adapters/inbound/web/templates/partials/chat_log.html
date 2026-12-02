@@ -48,60 +48,70 @@
   {% endfor %}
   {% endif %}
 
-  {% if task.status.value == "WAITING_FOR_INPUT" and questions %}
-  <div class="wm-hitl-box{% if is_plan_approval_prompt %} wm-hitl-plan{% endif %}" role="region" aria-label="{{ 'Plan approval required' if is_plan_approval_prompt else 'Agent clarification required' }}">
-    <h3>{{ ui.icon("message", 14) }} {{ "Plan approval required" if is_plan_approval_prompt else "Wintermute needs your input" }}</h3>
-    {% if is_plan_approval_prompt %}
-      {% set q = questions[0] %}
+  {% if is_plan_review or (task.status.value == "WAITING_FOR_INPUT" and is_plan_approval_prompt) %}
+  <div class="wm-hitl-box wm-hitl-plan wm-chat-cta" role="region" aria-label="Plan ready for review">
+    <h3>{{ ui.icon("message", 14) }} A plan is ready for your review</h3>
+    <p class="wm-small wm-faint" style="margin: 0.25rem 0 0.65rem;">
+      Inspect the proposed plan, add inline comments, approve it, or request changes in the Review drawer.
+      You can also ask follow-up questions here in chat without modifying the plan.
+    </p>
+    <div class="wm-cta-actions">
+      <button type="button" class="wm-btn-approve" x-on:click="diffOpen = true">
+        {{ ui.icon("git", 14) }} Review plan
+      </button>
+    </div>
+  </div>
+  {% elif task.status.value == "WAITING_FOR_INPUT" and questions %}
+  <div class="wm-hitl-box" role="region" aria-label="Agent clarification required">
+    <h3>{{ ui.icon("message", 14) }} Wintermute needs your input</h3>
+    <form method="POST" action="/api/sessions/{{ task.id }}/answer"
+          hx-post="/api/sessions/{{ task.id }}/answer" hx-target="#session-chat" hx-swap="outerHTML"
+          hx-disabled-elt="find button[type='submit']">
+      <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+      {% for q in questions %}
+      {% set q_idx = loop.index %}
       <div class="wm-md wm-hitl-q">{{ q.question | md }}</div>
-      <div class="wm-plan-review-actions">
-        <form method="POST" action="/api/sessions/{{ task.id }}/answer"
-              hx-post="/api/sessions/{{ task.id }}/answer" hx-target="#session-chat" hx-swap="outerHTML"
-              hx-disabled-elt="find button[type='submit']">
-          <input type="hidden" name="_csrf" value="{{ csrf_token }}">
-          <input type="hidden" name="action" value="approve">
-          <input type="hidden" name="approve_choice" value="{{ plan_approve_choice }}">
-          <button type="submit" class="wm-btn-approve">Approve &amp; start implementation</button>
-        </form>
-        <div class="wm-plan-review-divider"><span>or request changes</span></div>
-        <form method="POST" action="/api/sessions/{{ task.id }}/answer"
-              hx-post="/api/sessions/{{ task.id }}/answer" hx-target="#session-chat" hx-swap="outerHTML"
-              hx-disabled-elt="find button[type='submit']"
-              class="wm-plan-revise-form">
-          <input type="hidden" name="_csrf" value="{{ csrf_token }}">
-          <input type="hidden" name="action" value="revise">
-          <label for="hitl-revise-answer" class="visually-hidden">Requested changes to the plan</label>
-          <textarea id="hitl-revise-answer" name="answer" required rows="3" placeholder="Describe what you'd like changed in the plan…"></textarea>
-          <button type="submit" class="wm-btn-revise wm-btn-sm">Request revision</button>
-        </form>
-      </div>
-    {% else %}
-      <form method="POST" action="/api/sessions/{{ task.id }}/answer"
-            hx-post="/api/sessions/{{ task.id }}/answer" hx-target="#session-chat" hx-swap="outerHTML"
-            hx-disabled-elt="find button[type='submit']">
-        <input type="hidden" name="_csrf" value="{{ csrf_token }}">
-        {% for q in questions %}
-        {% set q_idx = loop.index %}
-        <div class="wm-md wm-hitl-q">{{ q.question | md }}</div>
-        {% if q.options %}
-        <fieldset>
-          <legend class="visually-hidden">Choose option(s)</legend>
-          {% for opt in q.options %}
-          {% set opt_val = opt.text or opt.id %}
-          <label for="opt-{{ q_idx }}-{{ loop.index }}">
-            <input id="opt-{{ q_idx }}-{{ loop.index }}" name="choice"
-                   type="{{ 'checkbox' if q.is_multi_select else 'radio' }}" value="{{ opt_val }}">
-            {{ opt_val }}
-          </label>
-          {% endfor %}
-        </fieldset>
-        {% endif %}
+      {% if q.options %}
+      <fieldset>
+        <legend class="visually-hidden">Choose option(s)</legend>
+        {% for opt in q.options %}
+        {% set opt_val = opt.text or opt.id %}
+        <label for="opt-{{ q_idx }}-{{ loop.index }}">
+          <input id="opt-{{ q_idx }}-{{ loop.index }}" name="choice"
+                 type="{{ 'checkbox' if q.is_multi_select else 'radio' }}" value="{{ opt_val }}">
+          {{ opt_val }}
+        </label>
         {% endfor %}
-        <label for="hitl-answer" class="visually-hidden">Custom reply</label>
-        <input id="hitl-answer" name="answer" type="text" placeholder="{{ '…or describe requested changes to the plan' if task.plan_mode else '…or type a custom reply' }}">
-        <button type="submit" class="wm-btn-sm">Submit answer</button>
-      </form>
+      </fieldset>
+      {% endif %}
+      {% endfor %}
+      <label for="hitl-answer" class="visually-hidden">Custom reply</label>
+      <input id="hitl-answer" name="answer" type="text" placeholder="{{ '…or describe requested changes to the plan' if task.plan_mode else '…or type a custom reply' }}">
+      <button type="submit" class="wm-btn-sm">Submit answer</button>
+    </form>
+  </div>
+  {% elif task.status.value == "READY_FOR_REVIEW" %}
+  <div class="wm-hitl-box wm-review-cta" role="region" aria-label="Changes ready for review">
+    <h3>{{ ui.icon("git", 14) }} Changes ready for review</h3>
+    {% set cta_summary = (completion_report.summary if completion_report and completion_report.summary else (task.review_summary | strip_ledger if task.review_summary else "")) %}
+    {% if cta_summary %}
+    <div class="wm-md wm-review-cta-summary">{{ cta_summary | md }}</div>
+    {% else %}
+    <p class="wm-small wm-faint" style="margin: 0.25rem 0 0.65rem;">
+      Implementation is complete and waiting for your review and approval.
+    </p>
     {% endif %}
+    {% if completion_report and completion_report.approval_error %}
+    <div class="wm-banner wm-tone-err" role="alert" style="margin-block: 0.45rem 0.65rem;">
+      {{ ui.icon("alert", 14) }}
+      <span class="wm-small">{{ completion_report.approval_error }}</span>
+    </div>
+    {% endif %}
+    <div class="wm-cta-actions">
+      <button type="button" class="wm-btn-approve" x-on:click="diffOpen = true">
+        {{ ui.icon("check", 14) }} Review changes &amp; approve
+      </button>
+    </div>
   </div>
   {% endif %}
 </div>

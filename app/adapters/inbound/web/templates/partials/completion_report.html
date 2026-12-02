@@ -1,32 +1,35 @@
 {% import "partials/_ui.html" as ui %}
 {% set rep = completion_report %}
-<div id="completion-report-body" class="wm-report-body" data-report-ts="{{ rep.generated_at if rep else '' }}"
-  data-report-status="{{ rep.status if rep else '' }}">
+{%- set in_plan_review = is_plan_review if is_plan_review is defined else (task is defined and task.plan_mode and not task.plan_approved and task.status.value == "WAITING_FOR_INPUT" and rep and rep.awaiting_plan_approval) -%}
+<div id="completion-report-body" class="wm-report-body"
+  data-report-ts="{{ rep.generated_at if rep else '' }}"
+  data-report-status="{{ rep.status if rep else '' }}"
+  data-plan-review="{{ '1' if in_plan_review else '0' }}">
   {% if not rep %}
   <div class="wm-faint wm-small" style="margin-block-end: 0.75rem;">No completion report available yet.</div>
   {% else %}
+  {% set report_prs = rep.pull_requests if rep.pull_requests else (pull_requests | default([])) %}
   <div class="wm-report-meta">
     {{ ui.status(rep.status) }}
     {% if rep.branch %}
     <span class="wm-chip wm-mono" data-copy="{{ rep.branch }}" title="Click to copy branch">{{ ui.icon("branch", 12) }}
       {{ rep.branch }}</span>
     {% endif %}
-    {% if rep.pull_requests %}
-    {% for pr in rep.pull_requests %}
+    {% if report_prs %}
+    {% for pr in report_prs %}
     <a class="wm-chip wm-tone-ok" href="{{ pr.url }}" target="_blank" rel="noopener noreferrer"
       title="Open Pull Request">
-      {{ ui.icon("branch", 12) }} PR{% if pr.number %} #{{ pr.number }}{% endif %}{% if pr.repo %} ({{ pr.repo }}){%
-      endif %}
+      {{ ui.icon("pr", 12) }} PR{% if pr.number %} #{{ pr.number }}{% endif %}{% if pr.repo %} ({{ pr.repo }}){% endif %}
     </a>
     {% endfor %}
     {% elif rep.pr_url %}
     <a class="wm-chip wm-tone-ok" href="{{ rep.pr_url }}" target="_blank" rel="noopener noreferrer"
       title="Open Pull Request">
-      {{ ui.icon("branch", 12) }} Pull Request
+      {{ ui.icon("pr", 12) }} Pull Request
     </a>
     {% elif rep.git and rep.git.ok and rep.git.has_changes %}
     <span class="wm-chip wm-tone-ok"><span class="wm-dot"></span>Pushed to session branch</span>
-    {% elif rep.blockers %}
+    {% elif rep.blockers and not in_plan_review %}
     <span class="wm-chip wm-tone-warn"><span class="wm-dot"></span>{{ rep.blockers | length }} blocker{{ "s" if
       rep.blockers | length != 1 }}</span>
     {% endif %}
@@ -34,19 +37,34 @@
     <span class="wm-mono wm-small">{{ rep.total_usd | usd2 }} · {{ rep.total_tokens | tokens_short }} tok</span>
   </div>
 
+  {% if rep.approval_error %}
+  <div class="wm-banner wm-tone-err" role="alert" style="margin-block: 0.75rem;">
+    {{ ui.icon("alert") }}
+    <div class="wm-grow">
+      <strong>Approval &amp; PR creation failed</strong>
+      <p class="wm-small" style="margin: 0.25rem 0 0;">{{ rep.approval_error }}</p>
+    </div>
+  </div>
+  {% endif %}
+
   {% if rep.plan_mode and (rep.awaiting_plan_approval or rep.status == "WAITING_FOR_INPUT") %}
   <div class="wm-banner wm-tone-warn" role="status" style="margin-block: 0.75rem;">
     {{ ui.icon("message") }}
     <div class="wm-grow">
       <strong>Waiting for your plan approval or requested changes</strong>
       <p class="wm-small" style="margin: 0.25rem 0 0;">
+        {% if in_plan_review %}
+        Review the proposed plan below, click <strong>+</strong> on any section to add inline comments, then approve to start implementation or request plan changes.
+        {% else %}
         Plan mode is active. Review the proposed plan below (or in the conversation panel), then approve it to start
         implementation or reply with the changes you want.
+        {% endif %}
       </p>
     </div>
   </div>
   {% endif %}
 
+  {% if not in_plan_review %}
   {% if rep.blockers %}
   <div class="wm-banner wm-tone-warn" role="alert" style="margin-block: 0.75rem;">
     {{ ui.icon("alert") }}
@@ -80,7 +98,14 @@
   </section>
   {% endif %}
 
-  {% if not diffs and rep.git and rep.git.repos %}
+  {% if rep.git and rep.git.repos %}
+  {% set ns = namespace(has_repo_items=false) %}
+  {% for r in rep.git.repos %}
+    {% if r.commits or r.dirty_files %}
+      {% set ns.has_repo_items = true %}
+    {% endif %}
+  {% endfor %}
+  {% if ns.has_repo_items %}
   <section class="wm-report-section">
     <p class="wm-section-label">Repositories &amp; Commits</p>
     <div class="wm-report-repos">
@@ -125,6 +150,7 @@
       {% endfor %}
     </div>
   </section>
+  {% endif %}
   {% endif %}
 
   {% if rep.work_units %}
@@ -175,6 +201,7 @@
       {% endfor %}
     </ul>
   </section>
+  {% endif %}
   {% endif %}
   {% endif %}
 </div>

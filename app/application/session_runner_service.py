@@ -61,6 +61,10 @@ class OpenPullRequestsError(ValueError):
     """Raised when attempting to delete a session that still has open pull requests."""
 
 
+class ApprovalError(RuntimeError):
+    """Raised when approving, pushing, or creating PRs for session changes fails."""
+
+
 PLAN_QA_PREFIX = "[PLAN Q&A"
 PLAN_QA_INSTRUCTION_PREFIX = (
     "[PLAN Q&A — The user is asking a follow-up question about the current plan in chat. "
@@ -364,6 +368,45 @@ def _incomplete_dag_nodes(
         if wu.dag_node_id and wu.status == "COMPLETED"
     }
     return [node for node in dag_nodes if node.id not in completed_node_ids]
+
+
+def _non_push_git_blockers(git_check: dict[str, Any]) -> list[str]:
+    """Return git blockers excluding unpushed-commit notices (push happens on approval)."""
+    return [
+        str(b)
+        for b in (git_check.get("blockers") or [])
+        if "unpushed commit(s)" not in str(b)
+    ]
+
+
+def _find_pending_approval_repos(
+    git_check: dict[str, Any],
+    prs: Sequence[dict[str, Any]] = (),
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return (repos_with_commits, repos_awaiting_review_approval)."""
+    repos_with_commits = [
+        dict(r)
+        for r in (git_check.get("repos") or [])
+        if isinstance(r, dict) and r.get("commits")
+    ]
+    unpushed_repo_names = {
+        str(name)
+        for name in (git_check.get("unpushed_repos") or [])
+    }
+    approved_pr_repos = {
+        str(p.get("repo") or "")
+        for p in prs
+        if isinstance(p, dict)
+        and p.get("url")
+        and str(p.get("state") or "open").lower() in {"open", "merged"}
+    }
+    pending = [
+        r
+        for r in repos_with_commits
+        if str(r.get("repo") or "") in unpushed_repo_names
+        or str(r.get("repo") or "") not in approved_pr_repos
+    ]
+    return repos_with_commits, pending
 
 
 def _parse_report_bullets(raw: str) -> list[str]:
@@ -1693,6 +1736,8 @@ class SessionRunnerService:
         event_callback: EventCallback | None = None,
         create_pr_callback: Any = None,
     ) -> Any:
+        del create_pr_callback  # PR creation happens on explicit user approval in the Review drawer.
+
         async def _on_complete(
             *,
             summary: str,
@@ -1705,7 +1750,7 @@ class SessionRunnerService:
             report_holder["highlights"] = parsed_highlights
             report_holder["follow_ups"] = _parse_report_bullets(follow_ups)
             git_check, push_results = await self._verify_and_push_worktree(
-                task.id, auto_push=True
+                task.id, auto_push=False
             )
             report_holder["git_check"] = git_check
             report_holder["push_results"] = push_results
@@ -1713,7 +1758,7 @@ class SessionRunnerService:
             all_dag_nodes = await self._storage.list_dag_nodes(task.id)
             incomplete_wus = _unresolved_work_units(all_wus)
             incomplete_nodes = _incomplete_dag_nodes(all_dag_nodes, all_wus)
-            blockers = list(git_check.get("blockers") or [])
+            blockers = _non_push_git_blockers(git_check)
             dirty_repos = list(git_check.get("dirty_repos") or [])
             if dirty_repos:
                 action_hint = (
@@ -1759,62 +1804,33 @@ class SessionRunnerService:
             if prs:
                 report_holder["pull_requests"] = prs
 
-            branch = task.branch_name or f"wintermute/{task.id}"
-            open_pr_repos = {
-                str(p.get("repo") or "")
-                for p in prs
-                if p.get("url") and str(p.get("state") or "open").lower() == "open"
-            }
-            repos_with_commits = [
-                r for r in (git_check.get("repos") or []) if r.get("commits")
-            ]
-            missing_pr_repos = [
-                r
-                for r in repos_with_commits
-                if str(r.get("repo") or "") not in open_pr_repos
-            ]
-
-            pr_warning = ""
-            if missing_pr_repos and create_pr_callback is not None:
-                first_line = clean_summary.splitlines()[0].strip()
-                pr_title = first_line[:72] if len(first_line) > 72 else first_line
-                pr_body = clean_summary
-                if parsed_highlights:
-                    pr_body += "\n\n### Highlights\n" + "\n".join(
-                        f"- {h}" for h in parsed_highlights
-                    )
-                pr_result = await create_pr_callback(
-                    title=pr_title or f"Wintermute session {task.id}",
-                    body=pr_body,
-                )
-                prs = list(report_holder.get("pull_requests") or [])
-                open_pr_repos = {
-                    str(p.get("repo") or "")
-                    for p in prs
-                    if p.get("url") and str(p.get("state") or "open").lower() == "open"
-                }
-                still_missing = [
-                    r
-                    for r in repos_with_commits
-                    if str(r.get("repo") or "") not in open_pr_repos
-                ]
-                if still_missing:
-                    pr_warning = pr_result
-
-            if prs and not pr_warning:
-                pr_links = ", ".join(pr["url"] for pr in prs if pr.get("url"))
-                return (
-                    f"Completion report recorded. Changes are pushed to `origin/{branch}` "
-                    f"with Pull Request(s): {pr_links}"
-                )
-            if pr_warning:
-                return (
-                    f"Completion report recorded. Changes are pushed to `origin/{branch}`, "
-                    f"but automatic Pull Request creation did not complete: {pr_warning}"
-                )
-            return (
-                f"Completion report recorded. All changes are committed and pushed to `origin/{branch}`."
+            repos_with_commits, pending_approval = _find_pending_approval_repos(
+                git_check, prs
             )
+            report_holder["modified_repos"] = [
+                {
+                    "repo": r.get("repo", ""),
+                    "branch": r.get("branch", ""),
+                    "commits": list(r["commits"]) if isinstance(r.get("commits"), (list, tuple)) else [],
+                }
+                for r in repos_with_commits
+            ]
+            report_holder["awaiting_change_approval"] = bool(pending_approval)
+
+            branch = task.branch_name or f"wintermute/{task.id}"
+            if pending_approval:
+                repo_names = ", ".join(
+                    str(r.get("repo") or "workspace") for r in pending_approval
+                )
+                return (
+                    f"Completion report recorded. Local commits in {repo_names} on `{branch}` "
+                    "are clean and ready for user review and approval in the Review drawer "
+                    "(do not push or create PRs before approval)."
+                )
+            if prs:
+                pr_links = ", ".join(pr["url"] for pr in prs if pr.get("url"))
+                return f"Completion report recorded. Pull Request(s): {pr_links}"
+            return "Completion report recorded. No repository changes require review."
 
         return _on_complete
 
@@ -2185,6 +2201,7 @@ class SessionRunnerService:
         coordinator_report: dict[str, Any] | None = None,
         blockers: Sequence[str] = (),
         pull_requests: Sequence[dict[str, Any]] = (),
+        awaiting_change_approval: bool | None = None,
     ) -> dict[str, Any]:
         total_usd, usage, _, per_wu_costs, _ = await self.get_task_detailed_cost_breakdown(
             task.id
@@ -2244,6 +2261,21 @@ class SessionRunnerService:
             legacy_prs,
         )
 
+        repos_with_commits, _ = _find_pending_approval_repos(git_check, prs)
+        modified_repos = [
+            {
+                "repo": r.get("repo", ""),
+                "branch": r.get("branch", ""),
+                "commits": list(r["commits"]) if isinstance(r.get("commits"), (list, tuple)) else [],
+            }
+            for r in repos_with_commits
+        ]
+        resolved_change_approval = (
+            bool(awaiting_change_approval)
+            if awaiting_change_approval is not None
+            else (task.status == TaskStatus.READY_FOR_REVIEW)
+        )
+
         awaiting_plan_approval = bool(
             task.plan_mode
             and task.status in {TaskStatus.WAITING_FOR_INPUT, TaskStatus.BLOCKED}
@@ -2254,6 +2286,7 @@ class SessionRunnerService:
             "status": task.status.value,
             "plan_mode": bool(task.plan_mode),
             "awaiting_plan_approval": awaiting_plan_approval,
+            "awaiting_change_approval": resolved_change_approval,
             "summary": narrative,
             "highlights": list(coordinator_report.get("highlights") or [])
             if coordinator_report
@@ -2264,6 +2297,7 @@ class SessionRunnerService:
             "branch": task.branch_name or f"wintermute/{task.id}",
             "pull_requests": prs,
             "pr_url": str(prs[0].get("url") or "") if prs else "",
+            "modified_repos": modified_repos,
             "git": git_check,
             "push_results": list(push_results),
             "work_units": wu_rows,
@@ -3024,7 +3058,11 @@ class SessionRunnerService:
                 return existing, stage_history, False, lead_text
             if not dispatched_this_turn and not submitted_dag_nodes and not queued_units:
                 refreshed = await self._storage.list_work_units(task.id)
-                summary = lead_text.strip() or "Session turn completed."
+                summary = (
+                    lead_text.strip()
+                    or str(coordinator_report.get("summary") or "").strip()
+                    or "Session turn completed."
+                )
                 if resolved_this_turn and refreshed:
                     wt_status = await self._get_worktree_dirty_summary(task.id)
                     ledger = format_work_unit_ledger(refreshed, worktree_status=wt_status)
@@ -3152,7 +3190,12 @@ class SessionRunnerService:
             all_completed = len(_incomplete_dag_nodes(all_dag_nodes, all_work_units)) == 0
         else:
             all_completed = bool(outcomes) and all(o.completed for o in outcomes)
-        base_summary = base_summary_batch or (lead_text or "Session turn finished.")
+        base_summary = (
+            (coordinator_report.get("summary") or "").strip()
+            or base_summary_batch
+            or (lead_text or "Session turn finished.")
+        )
+        ledger_report = ""
         if all_work_units and task.status != TaskStatus.PAUSED_BUDGET:
             wt_status = await self._get_worktree_dirty_summary(task.id)
             ledger_report = format_work_unit_ledger(all_work_units, worktree_status=wt_status)
@@ -3161,7 +3204,7 @@ class SessionRunnerService:
             combined_summary = base_summary
 
         # Once all WorkUnits complete in a worktree session, give the orchestrator a wrap-up
-        # turn (if it has not already submitted a completion report) to open a PR and finalize.
+        # turn (if it has not already submitted a completion report) to verify clean local commits and finalize.
         if (
             all_completed
             and task.status != TaskStatus.PAUSED_BUDGET
@@ -3171,11 +3214,12 @@ class SessionRunnerService:
             stage_history.append("orchestrator_wrap_up")
             wrap_prompt = (
                 "All WorkUnits in this session have completed.\n"
-                "Verify the Worktree Git Status. Whenever any repository has committed changes, "
-                "you MUST call `create_pull_request(title=..., body=...)` to push the session branch "
-                "and open a GitHub PR (never wait for the user to ask), and then call "
-                "`complete_session(summary=..., highlights=..., follow_ups=...)` "
-                "to record the final completion report."
+                "Verify the Worktree Git Status. Whenever any repository was modified, ensure all verified "
+                "changes are committed locally on the session branch (never leave uncommitted edits), "
+                "and call `complete_session(summary=..., highlights=..., follow_ups=...)` "
+                "to record the final completion report for user review. Do NOT push or call "
+                "`create_pull_request` before user approval — pushing and PR creation happen when "
+                "the user approves the changes in the Review drawer."
             )
             wrap_text = await self._run_orchestrator_turn(
                 task,
@@ -3193,8 +3237,19 @@ class SessionRunnerService:
                 interaction_callback=interaction_callback,
                 event_callback=event_callback,
             )
-            if wrap_text and wrap_text.strip() and not coordinator_report.get("summary"):
-                combined_summary = f"{wrap_text.strip()}\n\n{ledger_report}" if all_work_units else wrap_text.strip()
+            if coordinator_report.get("summary"):
+                clean_coord_summary = str(coordinator_report["summary"]).strip()
+                combined_summary = (
+                    f"{clean_coord_summary}\n\n{ledger_report}"
+                    if ledger_report
+                    else clean_coord_summary
+                )
+            elif wrap_text and wrap_text.strip():
+                combined_summary = (
+                    f"{wrap_text.strip()}\n\n{ledger_report}"
+                    if ledger_report
+                    else wrap_text.strip()
+                )
 
         await self._finalize_task_status(
             task,
@@ -3505,8 +3560,7 @@ class SessionRunnerService:
                 f"`resolve_work_unit(summary=..., work_unit_id=...)` if confirming an escalated WorkUnit requires no changes, "
                 f"call `commit_verified_work_unit(summary=..., work_unit_id=..., commit_message=...)` if valid uncommitted edits "
                 f"already exist in the worktree and need validation + commit, "
-                f"call `create_pull_request(title=..., body=..., base=\"main\")` to push the session branch and open a GitHub PR, "
-                f"call `complete_session(summary=..., highlights=..., follow_ups=...)` when wrapping up the session, "
+                f"call `complete_session(summary=..., highlights=..., follow_ups=...)` when wrapping up the session (do NOT push or call `create_pull_request` before user approval in the Review drawer), "
                 f"or call `dispatch_work_units(units_json=...)` / `dispatch_work_unit(..., fast_path=True|False)` when ready to execute work."
             )
         else:
