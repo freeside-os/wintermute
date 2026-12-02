@@ -33,6 +33,7 @@ from app.domain.cost import TokenUsage
 from app.domain.models import (
     AgentRole,
     Attachment,
+    SessionPullRequest,
     SessionSummary,
     SubagentRun,
     Task,
@@ -45,6 +46,11 @@ from app.domain.models import (
     utcnow_iso,
 )
 from app.domain.text_compaction import compact_command_output
+
+
+class OpenPullRequestsError(ValueError):
+    """Raised when attempting to delete a session that still has open pull requests."""
+
 
 _KNOWN_DOMAINS: tuple[str, ...] = (
     "packages",
@@ -1430,16 +1436,29 @@ class SessionRunnerService:
                     + "\n- ".join(blockers)
                 )
 
+            persisted_prs = await self._load_and_backfill_session_prs(
+                task, extra_prs=report_holder.get("pull_requests") or ()
+            )
+            prs = self._merge_pr_dicts(
+                [p.to_dict() for p in persisted_prs],
+                report_holder.get("pull_requests") or (),
+            )
+            if prs:
+                report_holder["pull_requests"] = prs
+
             branch = task.branch_name or f"wintermute/{task.id}"
-            prs = list(report_holder.get("pull_requests") or [])
-            pr_repos = {str(p.get("repo") or "") for p in prs if p.get("url")}
+            open_pr_repos = {
+                str(p.get("repo") or "")
+                for p in prs
+                if p.get("url") and str(p.get("state") or "open").lower() == "open"
+            }
             repos_with_commits = [
                 r for r in (git_check.get("repos") or []) if r.get("commits")
             ]
             missing_pr_repos = [
                 r
                 for r in repos_with_commits
-                if str(r.get("repo") or "") not in pr_repos
+                if str(r.get("repo") or "") not in open_pr_repos
             ]
 
             pr_warning = ""
@@ -1456,11 +1475,15 @@ class SessionRunnerService:
                     body=pr_body,
                 )
                 prs = list(report_holder.get("pull_requests") or [])
-                pr_repos = {str(p.get("repo") or "") for p in prs if p.get("url")}
+                open_pr_repos = {
+                    str(p.get("repo") or "")
+                    for p in prs
+                    if p.get("url") and str(p.get("state") or "open").lower() == "open"
+                }
                 still_missing = [
                     r
                     for r in repos_with_commits
-                    if str(r.get("repo") or "") not in pr_repos
+                    if str(r.get("repo") or "") not in open_pr_repos
                 ]
                 if still_missing:
                     pr_warning = pr_result
@@ -1481,6 +1504,122 @@ class SessionRunnerService:
             )
 
         return _on_complete
+
+    @staticmethod
+    def _coerce_session_pull_request(
+        task: Task, item: dict[str, Any]
+    ) -> SessionPullRequest | None:
+        from app.adapters.outbound.github_pr import parse_github_pr_url
+
+        url = str(item.get("url") or "").strip()
+        owner = str(item.get("owner") or "").strip()
+        gh_repo = str(item.get("gh_repo") or "").strip()
+        raw_num = item.get("number")
+        try:
+            number = int(raw_num) if raw_num is not None else 0
+        except (TypeError, ValueError):
+            number = 0
+        if (not owner or not gh_repo or number <= 0) and url:
+            parsed = parse_github_pr_url(url)
+            if parsed is not None:
+                p_owner, p_repo, p_num = parsed
+                owner = owner or p_owner
+                gh_repo = gh_repo or p_repo
+                if number <= 0:
+                    number = p_num
+        if not url or not owner or not gh_repo or number <= 0:
+            return None
+        return SessionPullRequest(
+            id=str(item.get("id") or new_id("pr")),
+            task_id=task.id,
+            repo=str(item.get("repo") or "").strip(),
+            owner=owner,
+            gh_repo=gh_repo,
+            number=number,
+            title=str(item.get("title") or "").strip(),
+            url=url,
+            branch=str(item.get("branch") or task.branch_name or f"wintermute/{task.id}").strip(),
+            base=str(item.get("base") or "main").strip() or "main",
+            state=str(item.get("state") or "open").strip().lower() or "open",
+            checks_status=str(item.get("checks_status") or "unknown").strip().lower() or "unknown",
+            head_sha=str(item.get("head_sha") or "").strip(),
+        )
+
+    @staticmethod
+    def _merge_pr_dicts(
+        *groups: Sequence[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        merged: list[dict[str, Any]] = []
+        by_key: dict[tuple[str, str, int | str], int] = {}
+        for group in groups:
+            for item in group:
+                if not isinstance(item, dict):
+                    continue
+                url = str(item.get("url") or "").strip()
+                if not url:
+                    continue
+                owner = str(item.get("owner") or "").strip()
+                gh_repo = str(item.get("gh_repo") or "").strip()
+                number = item.get("number")
+                key: tuple[str, str, int | str] = (
+                    (owner, gh_repo, int(number))
+                    if owner and gh_repo and number
+                    else ("url", url, 0)
+                )
+                idx = by_key.get(key)
+                if idx is None and key[0] != "url":
+                    # Also deduplicate by URL in case an earlier entry lacked owner/gh_repo
+                    for existing_idx, existing in enumerate(merged):
+                        if str(existing.get("url") or "").strip() == url:
+                            idx = existing_idx
+                            break
+                if idx is None:
+                    by_key[key] = len(merged)
+                    merged.append(dict(item))
+                else:
+                    combined = dict(merged[idx])
+                    for k, v in item.items():
+                        if v not in (None, "", []):
+                            combined[k] = v
+                    merged[idx] = combined
+        return merged
+
+    async def _load_and_backfill_session_prs(
+        self,
+        task: Task,
+        *,
+        extra_prs: Sequence[dict[str, Any]] = (),
+    ) -> list[SessionPullRequest]:
+        existing = await self._storage.list_session_pull_requests(task.id)
+        existing_keys = {
+            (pr.owner, pr.gh_repo, pr.number)
+            for pr in existing
+        }
+        legacy_items: list[dict[str, Any]] = []
+        if isinstance(task.completion_report, dict):
+            legacy_items.extend(
+                item
+                for item in (task.completion_report.get("pull_requests") or [])
+                if isinstance(item, dict)
+            )
+        legacy_items.extend(item for item in extra_prs if isinstance(item, dict))
+
+        candidates: list[SessionPullRequest] = []
+        for item in legacy_items:
+            coerced = self._coerce_session_pull_request(task, item)
+            if coerced is None:
+                continue
+            key = (coerced.owner, coerced.gh_repo, coerced.number)
+            if key in existing_keys:
+                continue
+            existing_keys.add(key)
+            candidates.append(coerced)
+
+        if candidates and await self._storage.get_task(task.id) is not None:
+            for pr in candidates:
+                await self._storage.upsert_session_pull_request(pr)
+            return await self._storage.list_session_pull_requests(task.id)
+        return existing
 
     def _make_create_pr_callback(
         self,
@@ -1526,23 +1665,35 @@ class SessionRunnerService:
             if not repos_with_commits:
                 return "No committed changes found on the session branch to open a pull request."
 
-            wt_root = Path(task.worktree_path) if task.worktree_path else self._config.workspace.workspace_root
-            created_prs: list[dict[str, Any]] = list(
-                report_holder.get("pull_requests") or []
+            persisted_prs = await self._load_and_backfill_session_prs(
+                task, extra_prs=report_holder.get("pull_requests") or ()
+            )
+            created_prs = self._merge_pr_dicts(
+                [p.to_dict() for p in persisted_prs],
+                report_holder.get("pull_requests") or (),
             )
             seen_urls = {p.get("url") for p in created_prs if p.get("url")}
-            seen_repos = {str(p.get("repo") or "") for p in created_prs if p.get("url")}
+            seen_open_repos = {
+                str(p.get("repo") or "")
+                for p in created_prs
+                if p.get("url") and str(p.get("state") or "open").lower() == "open"
+            }
+
+            wt_root = Path(task.worktree_path) if task.worktree_path else self._config.workspace.workspace_root
+            task_persisted = await self._storage.get_task(task.id) is not None
             new_messages: list[str] = []
             errors: list[str] = []
 
             for r in repos_with_commits:
                 repo_name = str(r.get("repo") or "")
-                if repo_name in seen_repos:
+                if repo_name in seen_open_repos:
                     existing_for_repo = next(
                         (
                             p
                             for p in created_prs
-                            if str(p.get("repo") or "") == repo_name and p.get("url")
+                            if str(p.get("repo") or "") == repo_name
+                            and p.get("url")
+                            and str(p.get("state") or "open").lower() == "open"
                         ),
                         None,
                     )
@@ -1577,6 +1728,7 @@ class SessionRunnerService:
                     )
                     continue
                 owner, gh_repo = parsed
+                resolved_base = (base or "main").strip() or "main"
                 try:
                     pr = await create_github_pull_request(
                         owner=owner,
@@ -1584,14 +1736,14 @@ class SessionRunnerService:
                         title=title,
                         body=body,
                         head=branch,
-                        base=(base or "main").strip() or "main",
+                        base=resolved_base,
                         token=token,
                     )
                 except Exception as exc:
                     errors.append(f"{repo_name}: {exc}")
                     continue
 
-                entry = {
+                entry: dict[str, Any] = {
                     "repo": repo_name,
                     "owner": owner,
                     "gh_repo": gh_repo,
@@ -1599,12 +1751,38 @@ class SessionRunnerService:
                     "number": pr["number"],
                     "title": pr["title"],
                     "branch": branch,
-                    "base": (base or "main").strip() or "main",
+                    "base": resolved_base,
+                    "state": str(pr.get("state") or "open").strip().lower() or "open",
+                    "checks_status": "unknown",
                     "existing": bool(pr.get("existing")),
                 }
+                if task_persisted and entry["url"] and entry["number"]:
+                    saved_pr = await self._storage.upsert_session_pull_request(
+                        SessionPullRequest(
+                            id=new_id("pr"),
+                            task_id=task.id,
+                            repo=repo_name,
+                            owner=owner,
+                            gh_repo=gh_repo,
+                            number=int(entry["number"]),
+                            title=str(entry["title"]),
+                            url=str(entry["url"]),
+                            branch=branch,
+                            base=resolved_base,
+                            state=entry["state"],
+                            checks_status="unknown",
+                            head_sha=str(pr.get("head_sha") or ""),
+                        )
+                    )
+                    entry["id"] = saved_pr.id
+                    entry["checks_status"] = saved_pr.checks_status
+                    entry["head_sha"] = saved_pr.head_sha
+
                 if entry["url"] and entry["url"] not in seen_urls:
                     created_prs.append(entry)
                     seen_urls.add(entry["url"])
+                    if entry["state"] == "open":
+                        seen_open_repos.add(repo_name)
                 status_word = "Existing PR" if entry["existing"] else "Created PR"
                 new_messages.append(
                     f"{status_word} for {repo_name} (#{entry['number']}): {entry['url']}"
@@ -1730,11 +1908,28 @@ class SessionRunnerService:
                 }
             )
 
-        prs = list(pull_requests)
-        if not prs and coordinator_report and coordinator_report.get("pull_requests"):
-            prs = list(coordinator_report["pull_requests"])
-        elif not prs and task.completion_report and task.completion_report.get("pull_requests"):
-            prs = list(task.completion_report["pull_requests"])
+        extra_pr_dicts: list[dict[str, Any]] = [
+            item for item in pull_requests if isinstance(item, dict)
+        ]
+        if coordinator_report and coordinator_report.get("pull_requests"):
+            extra_pr_dicts.extend(
+                item
+                for item in coordinator_report["pull_requests"]
+                if isinstance(item, dict)
+            )
+        persisted_prs = await self._load_and_backfill_session_prs(
+            task, extra_prs=extra_pr_dicts
+        )
+        legacy_prs = (
+            list(task.completion_report.get("pull_requests") or [])
+            if isinstance(task.completion_report, dict)
+            else []
+        )
+        prs = self._merge_pr_dicts(
+            [p.to_dict() for p in persisted_prs],
+            extra_pr_dicts,
+            legacy_prs,
+        )
 
         awaiting_plan_approval = bool(
             task.plan_mode
@@ -3153,11 +3348,30 @@ class SessionRunnerService:
         await self._storage.upsert_task(task)
         return task
 
+    async def check_no_open_pull_requests(self, task_id: str) -> None:
+        """Raise OpenPullRequestsError(ValueError) if any linked PR for task_id is open."""
+        prs = await self._storage.list_session_pull_requests(task_id)
+        open_prs = [pr for pr in prs if pr.state == "open"]
+        if open_prs:
+            labels = ", ".join(
+                (
+                    f"{pr.repo}#{pr.number}"
+                    if pr.repo and pr.number
+                    else (f"#{pr.number}" if pr.number else pr.url)
+                )
+                for pr in open_prs
+            )
+            raise OpenPullRequestsError(
+                f"Cannot delete session while pull request(s) remain open: {labels}. "
+                "Merge or close all linked PRs first."
+            )
+
     async def delete_session(
         self, selector: str, *, cleanup_worktree: bool = True
     ) -> Task:
         """Delete a stored session, its SQLite records, SDK session files, and optional worktree."""
         task = await self.resolve_session(selector)
+        await self.check_no_open_pull_requests(task.id)
         if task.conversation_id:
             sess_dir = self._config.workspace.sessions_dir
             for ext in ("db", "db-wal", "db-shm"):

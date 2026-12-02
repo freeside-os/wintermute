@@ -38,6 +38,7 @@ def create_app(
     enable_telemetry_middleware: bool = True,
     start_scheduler: bool = True,
     start_package_watch: bool = True,
+    start_pr_watch: bool = True,
 ) -> Any:
     """Create and wire the BlackSheep Web Mission Control & Admin ASGI application."""
     resolved_container = container or build_container()
@@ -95,6 +96,12 @@ def create_app(
             and resolved_container.config.package_watch.enabled
         ):
             await resolved_container.package_watch.start_periodic_loop()
+        if (
+            start_pr_watch
+            and resolved_container.pr_watch is not None
+            and resolved_container.config.pr_watch.enabled
+        ):
+            await resolved_container.pr_watch.start_periodic_loop()
         if sync_pricing:
             pricing_sync_task = asyncio.create_task(
                 _background_pricing_sync(),
@@ -110,6 +117,8 @@ def create_app(
                 await pricing_sync_task
         if resolved_container.package_watch is not None:
             await resolved_container.package_watch.stop_periodic_loop()
+        if resolved_container.pr_watch is not None:
+            await resolved_container.pr_watch.stop_periodic_loop()
         if start_scheduler:
             await resolved_container.scheduler.shutdown()
         resolved_container.shutdown()

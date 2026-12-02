@@ -1281,3 +1281,149 @@ async def test_web_answer_interaction_approve_revise_and_combined_choice(tmp_pat
         await app.stop()
 
 
+@pytest.mark.asyncio
+async def test_web_session_pr_pending_merged_ui_and_delete_guard(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock, patch
+
+    from app.adapters.inbound.web.routes_sessions import _extract_task_prs
+    from app.domain.models import SessionPullRequest, Task, TaskStatus
+
+    container, _ = _make_web_container(tmp_path)
+    app = create_app(
+        container=container,
+        sync_pricing=False,
+        enable_telemetry_middleware=False,
+        start_scheduler=False,
+    )
+    await app.start()
+    try:
+        client = TestClient(app)
+        headers = await _get_csrf_headers(client)
+
+        # Fallback pr_url dict normalizes state/checks_status
+        fallback_task = Task(
+            id="session_pr_fallback",
+            title="Fallback PR",
+            prompt="check",
+            completion_report={"pr_url": "https://github.com/freeside-os/wintermute/pull/999"},
+        )
+        extracted = _extract_task_prs(fallback_task)
+        assert len(extracted) == 1
+        assert extracted[0]["state"] == "open"
+        assert extracted[0]["checks_status"] == "unknown"
+
+        t = Task(
+            id="session_pr_guard",
+            title="PR UI & delete guard",
+            prompt="update repos",
+            status=TaskStatus.COMPLETED,
+            mode="multi",
+        )
+        await container.storage.upsert_task(t)
+        open_pr = await container.storage.upsert_session_pull_request(
+            SessionPullRequest(
+                id="pr-web-open",
+                task_id=t.id,
+                repo="packages",
+                owner="freeside-os",
+                gh_repo="packages",
+                number=101,
+                url="https://github.com/freeside-os/packages/pull/101",
+                title="packages: pending fix",
+                state="open",
+                branch="packages/fix",
+                base="main",
+                head_sha="sha-101",
+            )
+        )
+        await container.storage.upsert_session_pull_request(
+            SessionPullRequest(
+                id="pr-web-merged",
+                task_id=t.id,
+                repo="docs",
+                owner="freeside-os",
+                gh_repo="docs",
+                number=102,
+                url="https://github.com/freeside-os/docs/pull/102",
+                title="docs: merged update",
+                state="merged",
+                branch="docs/update",
+                base="main",
+                head_sha="sha-102",
+            )
+        )
+
+        # 1. API exposes open/merged/closed PR counts
+        detail_json = await (await client.get(f"/api/sessions/{t.id}")).json()
+        assert detail_json["session"]["open_pr_count"] == 1
+        assert detail_json["session"]["merged_pr_count"] == 1
+        assert detail_json["session"]["closed_pr_count"] == 0
+
+        # 2. List & detail HTML show pending vs merged badges and disabled delete controls
+        list_html = await (await client.get("/sessions")).text()
+        assert "wm-pr-trigger wm-tone-warn" in list_html
+        assert "1 pending" in list_html
+        assert "1 merged" in list_html
+        assert '<span class="wm-pr-state-pill wm-tone-warn">pending</span>' in list_html
+        assert '<span class="wm-pr-state-pill wm-tone-ok">merged</span>' in list_html
+        assert 'title="Close or merge all open PRs before deleting this session"' in list_html
+
+        detail_html = await (await client.get(f"/sessions/{t.id}")).text()
+        assert "wm-pr-header-btn wm-tone-warn" in detail_html
+        assert "1 pending" in detail_html
+        assert "1 merged" in detail_html
+        assert '<span class="wm-pr-state-pill wm-tone-warn">pending</span>' in detail_html
+        assert '<span class="wm-pr-state-pill wm-tone-ok">merged</span>' in detail_html
+        assert 'disabled aria-disabled="true"' in detail_html
+        assert 'title="Close or merge all open PRs before deleting this session"' in detail_html
+        assert 'commandfor="delete-session-dialog"' not in detail_html.split('id="session-header"')[1].split("</header>")[0]
+
+        # 3. DELETE blocked with 409 for JSON and HTMX without cancelling running session
+        mock_cancel = AsyncMock()
+        fake_status = {
+            "running_task_ids": [t.id],
+            "queued_task_ids": [],
+            "max_concurrent": 2,
+        }
+        with (
+            patch.object(type(container.scheduler), "get_status", return_value=fake_status),
+            patch.object(type(container.scheduler), "cancel_session", mock_cancel),
+        ):
+            del_json_r = await client.delete(f"/api/sessions/{t.id}", headers=headers)
+            assert del_json_r.status == 409
+            del_json_body = await del_json_r.json()
+            assert "packages#101" in del_json_body["error"]
+            assert mock_cancel.await_count == 0
+
+            del_htmx_r = await client.delete(
+                f"/api/sessions/{t.id}",
+                headers={**headers, "HX-Request": "true"},
+            )
+            assert del_htmx_r.status == 409
+            del_htmx_body = await del_htmx_r.json()
+            assert "packages#101" in del_htmx_body["error"]
+            assert mock_cancel.await_count == 0
+
+        assert (await client.get(f"/api/sessions/{t.id}")).status == 200
+
+        # 4. Once merged, UI updates to ok/merged, delete is enabled, and DELETE succeeds
+        await container.storage.update_session_pull_request_state(open_pr.id, state="merged")
+
+        list_merged_html = await (await client.get("/sessions")).text()
+        assert "wm-pr-trigger wm-tone-ok" in list_merged_html
+        assert "2 merged" in list_merged_html
+        assert "Close or merge all open PRs before deleting this session" not in list_merged_html
+
+        detail_merged_html = await (await client.get(f"/sessions/{t.id}")).text()
+        assert "wm-pr-header-btn wm-tone-ok" in detail_merged_html
+        assert "2 merged" in detail_merged_html
+        assert 'commandfor="delete-session-dialog"' in detail_merged_html
+        assert "Close or merge all open PRs before deleting this session" not in detail_merged_html
+
+        del_ok_r = await client.delete(f"/api/sessions/{t.id}", headers=headers)
+        assert del_ok_r.status == 200
+        assert (await client.get(f"/api/sessions/{t.id}")).status == 404
+    finally:
+        await app.stop()
+
+

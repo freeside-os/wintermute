@@ -13,6 +13,12 @@ import pytest
 from app.adapters.inbound.web.rendering import build_jinja_env
 from app.adapters.outbound.github_pr import (
     create_github_pull_request,
+    get_github_commit_status,
+    get_github_pull_request,
+    list_github_pr_check_runs,
+    list_github_pr_issue_comments,
+    list_github_pr_review_comments,
+    list_github_pr_reviews,
     parse_github_remote,
     resolve_github_token,
 )
@@ -602,3 +608,204 @@ async def test_complete_session_handles_missing_token_gracefully(
     assert "GITHUB_TOKEN" in out
     assert not holder.get("pull_requests")
 
+
+@pytest.mark.asyncio
+async def test_get_github_pull_request_states_and_404() -> None:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/pulls/1"):
+            return httpx.Response(
+                200,
+                json={
+                    "number": 1,
+                    "html_url": "https://github.com/freeside-os/docs/pull/1",
+                    "title": "Open PR",
+                    "state": "open",
+                    "merged": False,
+                    "head": {"sha": "abc111"},
+                },
+            )
+        if path.endswith("/pulls/2"):
+            return httpx.Response(
+                200,
+                json={
+                    "number": 2,
+                    "html_url": "https://github.com/freeside-os/docs/pull/2",
+                    "title": "Merged PR",
+                    "state": "closed",
+                    "merged": True,
+                    "head": {"sha": "abc222"},
+                },
+            )
+        if path.endswith("/pulls/3"):
+            return httpx.Response(
+                200,
+                json={
+                    "number": 3,
+                    "html_url": "https://github.com/freeside-os/docs/pull/3",
+                    "title": "Closed PR",
+                    "state": "closed",
+                    "merged": False,
+                    "head": {"sha": "abc333"},
+                },
+            )
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    transport = httpx.MockTransport(_handler)
+
+    pr_open = await get_github_pull_request(
+        owner="freeside-os", repo="docs", number=1, token="ghp-test", transport=transport
+    )
+    assert pr_open is not None
+    assert pr_open["state"] == "open"
+    assert pr_open["merged"] is False
+    assert pr_open["head_sha"] == "abc111"
+
+    pr_merged = await get_github_pull_request(
+        owner="freeside-os", repo="docs", number=2, token="ghp-test", transport=transport
+    )
+    assert pr_merged is not None
+    assert pr_merged["state"] == "closed"
+    assert pr_merged["merged"] is True
+
+    pr_closed = await get_github_pull_request(
+        owner="freeside-os", repo="docs", number=3, token="ghp-test", transport=transport
+    )
+    assert pr_closed is not None
+    assert pr_closed["state"] == "closed"
+    assert pr_closed["merged"] is False
+
+    pr_missing = await get_github_pull_request(
+        owner="freeside-os", repo="docs", number=404, token="ghp-test", transport=transport
+    )
+    assert pr_missing is not None
+    assert pr_missing["state"] == "closed"
+    assert pr_missing["url"] == ""
+
+
+@pytest.mark.asyncio
+async def test_list_github_pr_check_runs_and_commit_status() -> None:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/commits/sha123/check-runs"):
+            return httpx.Response(
+                200,
+                json={
+                    "check_runs": [
+                        {
+                            "id": 101,
+                            "name": "pytest",
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "html_url": "https://github.com/freeside-os/docs/runs/101",
+                            "output": {"title": "1 failed", "summary": "AssertionError"},
+                        }
+                    ]
+                },
+            )
+        if path.endswith("/commits/sha123/status"):
+            return httpx.Response(
+                200,
+                json={
+                    "state": "failure",
+                    "statuses": [
+                        {
+                            "id": 202,
+                            "context": "ci/build",
+                            "state": "failure",
+                            "description": "Build failed",
+                            "target_url": "https://ci.example.com/202",
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(_handler)
+
+    checks = await list_github_pr_check_runs(
+        owner="freeside-os", repo="docs", ref="sha123", token="ghp-test", transport=transport
+    )
+    assert len(checks) == 1
+    assert checks[0]["id"] == 101
+    assert checks[0]["name"] == "pytest"
+    assert checks[0]["conclusion"] == "failure"
+
+    status = await get_github_commit_status(
+        owner="freeside-os", repo="docs", ref="sha123", token="ghp-test", transport=transport
+    )
+    assert status["state"] == "failure"
+    assert len(status["statuses"]) == 1
+    assert status["statuses"][0]["context"] == "ci/build"
+
+
+@pytest.mark.asyncio
+async def test_list_github_pr_comments_and_reviews() -> None:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/issues/42/comments"):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 301,
+                        "user": {"login": "reviewer1"},
+                        "body": "Please fix typo",
+                        "html_url": "https://github.com/freeside-os/docs/pull/42#issuecomment-301",
+                        "created_at": "2026-12-01T10:00:00Z",
+                    }
+                ],
+            )
+        if path.endswith("/pulls/42/comments"):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 401,
+                        "user": {"login": "reviewer2"},
+                        "body": "Use pathlib here",
+                        "path": "app/main.py",
+                        "line": 12,
+                        "html_url": "https://github.com/freeside-os/docs/pull/42#discussion_r401",
+                        "created_at": "2026-12-01T10:05:00Z",
+                    }
+                ],
+            )
+        if path.endswith("/pulls/42/reviews"):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 501,
+                        "user": {"login": "reviewer3"},
+                        "state": "CHANGES_REQUESTED",
+                        "body": "Needs tests",
+                        "html_url": "https://github.com/freeside-os/docs/pull/42#pullrequestreview-501",
+                        "submitted_at": "2026-12-01T10:10:00Z",
+                    }
+                ],
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(_handler)
+
+    issue_comments = await list_github_pr_issue_comments(
+        owner="freeside-os", repo="docs", number=42, token="ghp-test", transport=transport
+    )
+    assert len(issue_comments) == 1
+    assert issue_comments[0]["id"] == 301
+    assert issue_comments[0]["author"] == "reviewer1"
+
+    review_comments = await list_github_pr_review_comments(
+        owner="freeside-os", repo="docs", number=42, token="ghp-test", transport=transport
+    )
+    assert len(review_comments) == 1
+    assert review_comments[0]["id"] == 401
+    assert review_comments[0]["path"] == "app/main.py"
+
+    reviews = await list_github_pr_reviews(
+        owner="freeside-os", repo="docs", number=42, token="ghp-test", transport=transport
+    )
+    assert len(reviews) == 1
+    assert reviews[0]["id"] == 501
+    assert reviews[0]["state"] == "CHANGES_REQUESTED"

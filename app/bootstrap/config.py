@@ -502,6 +502,14 @@ class PackageWatchConfig:
         return self.cve.auto_trigger_critical
 
 
+@dataclass(frozen=True, slots=True)
+class PRWatchConfig:
+    enabled: bool = True
+    interval_seconds: float = 60.0
+    request_timeout_seconds: float = 10.0
+    api_base: str = "https://api.github.com"
+
+
 @dataclass(slots=True)
 class WintermuteConfig:
     workspace: WorkspaceConfig
@@ -515,6 +523,7 @@ class WintermuteConfig:
     telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
     network: NetworkConfig = field(default_factory=NetworkConfig)
     package_watch: PackageWatchConfig = field(default_factory=PackageWatchConfig)
+    pr_watch: PRWatchConfig = field(default_factory=PRWatchConfig)
     retry: RetrySettings = field(default_factory=RetrySettings)
     tool_output_max_tokens: int | None = 16_000
     skills: dict[str, SkillDefinition] = field(default_factory=dict)
@@ -597,6 +606,8 @@ class WintermuteConfig:
         self.server = reloaded.server
         self.telemetry = reloaded.telemetry
         self.network = reloaded.network
+        self.package_watch = reloaded.package_watch
+        self.pr_watch = reloaded.pr_watch
         self.retry = reloaded.retry
         self.tool_output_max_tokens = reloaded.tool_output_max_tokens
         self.skills = reloaded.skills
@@ -1151,6 +1162,30 @@ def load_config(
                 args=tuple(parsed_args),
             )
 
+    prw_raw = data.get("pr_watch", {})
+    if not isinstance(prw_raw, dict):
+        prw_raw = {}
+    prw_enabled_env = os.environ.get("WINTERMUTE_PR_WATCH_ENABLED")
+    if prw_enabled_env is not None:
+        prw_enabled = prw_enabled_env.strip().lower() in {"1", "true", "yes"}
+    else:
+        prw_enabled = bool(prw_raw.get("enabled", True))
+    prw_interval_env = os.environ.get("WINTERMUTE_PR_WATCH_INTERVAL_SECONDS")
+    prw_interval_seconds = (
+        float(prw_interval_env)
+        if prw_interval_env is not None
+        else float(prw_raw.get("interval_seconds", 60.0))
+    )
+    pr_watch = PRWatchConfig(
+        enabled=prw_enabled,
+        interval_seconds=max(1.0, prw_interval_seconds),
+        request_timeout_seconds=max(
+            1.0, float(prw_raw.get("request_timeout_seconds", 10.0))
+        ),
+        api_base=str(prw_raw.get("api_base", "https://api.github.com")).rstrip("/")
+        or "https://api.github.com",
+    )
+
     return WintermuteConfig(
         workspace=workspace,
         pipeline=pipeline,
@@ -1163,6 +1198,7 @@ def load_config(
         telemetry=telemetry,
         network=network,
         package_watch=package_watch,
+        pr_watch=pr_watch,
         retry=retry,
         tool_output_max_tokens=tool_output_max_tokens,
         skills=skills,

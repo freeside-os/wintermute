@@ -15,20 +15,31 @@
 
     <div class="wm-page-actions">
       {% if pull_requests %}
+      {%- set pr_open = open_pr_count | default(0) -%}
+      {%- set pr_merged = merged_pr_count | default(0) -%}
+      {%- set pr_closed = closed_pr_count | default(0) -%}
+      {%- set pr_tone = "wm-tone-warn" if pr_open > 0 else ("wm-tone-ok" if pr_merged > 0 else "wm-tone-muted") -%}
       <span class="wm-pr-popover">
-        <a class="wm-btn-ghost wm-btn-sm wm-pr-header-btn" href="{{ pull_requests[0].url }}" target="_blank" rel="noopener noreferrer"
-           aria-label="Pull requests ({{ pull_requests | length }})">
-          {{ ui.icon("pr", 13) }} PR{% if pull_requests | length > 1 %}s <span class="wm-count wm-tone-ok">{{ pull_requests | length }}</span>{% endif %}
+        <a class="wm-btn-ghost wm-btn-sm wm-pr-header-btn {{ pr_tone }}" href="{{ pull_requests[0].url }}" target="_blank" rel="noopener noreferrer"
+           aria-label="Pull requests ({{ pull_requests | length }}{% if pr_open %}, {{ pr_open }} pending{% endif %}{% if pr_merged %}, {{ pr_merged }} merged{% endif %}{% if pr_closed %}, {{ pr_closed }} closed{% endif %})">
+          {{ ui.icon("pr", 13) }} PR{% if pull_requests | length > 1 %}s{% endif %}
+          {% if pr_open > 0 %}<span class="wm-count wm-tone-warn">{{ pr_open }} pending</span>{% endif %}
+          {% if pr_merged > 0 %}<span class="wm-count wm-tone-ok">{{ pr_merged }} merged</span>{% endif %}
+          {% if pr_closed > 0 and pr_open == 0 and pr_merged == 0 %}<span class="wm-count wm-tone-muted">{{ pr_closed }} closed</span>{% endif %}
         </a>
         <span class="wm-pr-popover-menu" role="menu">
-          <span class="wm-pr-popover-head">Pull requests ({{ pull_requests | length }})</span>
+          <span class="wm-pr-popover-head">Pull requests ({{ pull_requests | length }}){% if pr_open %} · {{ pr_open }} pending{% endif %}{% if pr_merged %} · {{ pr_merged }} merged{% endif %}{% if pr_closed %} · {{ pr_closed }} closed{% endif %}</span>
           {% for pr in pull_requests %}
-          <a href="{{ pr.url }}" target="_blank" rel="noopener noreferrer" role="menuitem">
+          {%- set pr_state = (pr.state | default("open")) | lower -%}
+          {%- set pr_label = "pending" if pr_state == "open" else pr_state -%}
+          {%- set pr_pill_tone = "wm-tone-warn" if pr_state == "open" else ("wm-tone-ok" if pr_state == "merged" else "wm-tone-muted") -%}
+          <a class="wm-pr-item {{ pr_pill_tone }}" href="{{ pr.url }}" target="_blank" rel="noopener noreferrer" role="menuitem">
             {{ ui.icon("pr", 12) }}
             <span class="wm-pr-link-label">
               {% if pr.repo %}{{ pr.repo }}{% endif %}{% if pr.number %} #{{ pr.number }}{% endif %}{% if not pr.repo and not pr.number %}{{ pr.url }}{% endif %}
             </span>
             {% if pr.title %}<span class="wm-faint wm-truncate">{{ pr.title | compact(40) }}</span>{% endif %}
+            <span class="wm-pr-state-pill {{ pr_pill_tone }}">{{ pr_label }}</span>
           </a>
           {% endfor %}
         </span>
@@ -60,7 +71,12 @@
           <button type="button" class="wm-menu-item wm-danger" hx-confirm="Cancel this session? Running agents will be stopped."
                   hx-post="/api/sessions/{{ task.id }}/cancel" hx-target="#session-header" hx-swap="outerHTML">{{ ui.icon("x", 14) }} Cancel session</button>
           {% endif %}
+          {% if open_pr_count | default(0) > 0 %}
+          <button type="button" class="wm-menu-item wm-danger" disabled aria-disabled="true"
+                  title="Close or merge all open PRs before deleting this session">{{ ui.icon("trash", 14) }} Delete…</button>
+          {% else %}
           <button type="button" class="wm-menu-item wm-danger" command="show-modal" commandfor="delete-session-dialog">{{ ui.icon("trash", 14) }} Delete…</button>
+          {% endif %}
         </div>
       </details>
     </div>

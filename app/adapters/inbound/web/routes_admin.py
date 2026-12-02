@@ -234,7 +234,7 @@ async def _load_operations_context(container: AppContainer) -> dict[str, Any]:
             *(container.storage.get_work_unit(wid) for wid in wu_ids),
             return_exceptions=True,
         )
-        for wid, wu_obj in zip(wu_ids, fetched_wus):
+        for wid, wu_obj in zip(wu_ids, fetched_wus, strict=True):
             if not isinstance(wu_obj, BaseException) and wu_obj is not None:
                 wu_map[wid] = wu_obj
 

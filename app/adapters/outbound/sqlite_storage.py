@@ -29,6 +29,7 @@ from app.domain.models import (
     AgentRole,
     Attachment,
     KnowledgeEntry,
+    SessionPullRequest,
     SubagentRun,
     Task,
     TaskEvent,
@@ -376,6 +377,33 @@ class SQLiteStorageAdapter(StoragePort):
                     PRIMARY KEY (package_name, cve_id)
                 );
 
+                CREATE TABLE IF NOT EXISTS session_pull_requests (
+                    id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL,
+                    repo TEXT NOT NULL DEFAULT '',
+                    owner TEXT NOT NULL DEFAULT '',
+                    gh_repo TEXT NOT NULL DEFAULT '',
+                    number INTEGER NOT NULL,
+                    title TEXT NOT NULL DEFAULT '',
+                    url TEXT NOT NULL,
+                    branch TEXT NOT NULL DEFAULT '',
+                    base TEXT NOT NULL DEFAULT 'main',
+                    state TEXT NOT NULL DEFAULT 'open',
+                    checks_status TEXT NOT NULL DEFAULT 'unknown',
+                    head_sha TEXT NOT NULL DEFAULT '',
+                    dispatched_event_keys_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE (task_id, owner, gh_repo, number),
+                    FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_session_pull_requests_task_id
+                    ON session_pull_requests(task_id);
+
+                CREATE INDEX IF NOT EXISTS idx_session_pull_requests_state
+                    ON session_pull_requests(state);
+
                 CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts USING fts5(
                     entry_id UNINDEXED,
                     domain,
@@ -600,6 +628,9 @@ class SQLiteStorageAdapter(StoragePort):
 
     async def delete_task(self, task_id: str) -> bool:
         async def _op(conn: aiosqlite.Connection) -> bool:
+            await conn.execute(
+                "DELETE FROM session_pull_requests WHERE task_id = ?", (task_id,)
+            )
             cursor = await conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
             return cursor.rowcount > 0
 
@@ -2337,5 +2368,299 @@ class SQLiteStorageAdapter(StoragePort):
                     )
                     resolved_count += 1
             return resolved_count
+
+        return await self._run_write(_op)
+
+    @staticmethod
+    def _row_to_session_pull_request(row: aiosqlite.Row) -> SessionPullRequest:
+        raw_keys = row["dispatched_event_keys_json"]
+        try:
+            parsed_keys = json.loads(raw_keys) if raw_keys else []
+        except (TypeError, json.JSONDecodeError):
+            parsed_keys = []
+        dispatched_keys = (
+            [str(k) for k in parsed_keys if str(k)]
+            if isinstance(parsed_keys, list)
+            else []
+        )
+        return SessionPullRequest(
+            id=row["id"],
+            task_id=row["task_id"],
+            repo=row["repo"],
+            owner=row["owner"],
+            gh_repo=row["gh_repo"],
+            number=int(row["number"]),
+            title=row["title"],
+            url=row["url"],
+            branch=row["branch"],
+            base=row["base"],
+            state=row["state"],
+            checks_status=row["checks_status"],
+            head_sha=row["head_sha"],
+            dispatched_event_keys=dispatched_keys,
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    async def upsert_session_pull_request(
+        self, pr: SessionPullRequest
+    ) -> SessionPullRequest:
+        async def _op(conn: aiosqlite.Connection) -> SessionPullRequest:
+            cur = await conn.execute(
+                """
+                SELECT * FROM session_pull_requests
+                WHERE (task_id = ? AND owner = ? AND gh_repo = ? AND number = ?)
+                   OR id = ?
+                LIMIT 1
+                """,
+                (pr.task_id, pr.owner, pr.gh_repo, int(pr.number), pr.id),
+            )
+            existing_row = await cur.fetchone()
+            now = utcnow_iso()
+            if existing_row is not None:
+                existing = self._row_to_session_pull_request(existing_row)
+                merged_keys = list(
+                    dict.fromkeys(
+                        [*existing.dispatched_event_keys, *pr.dispatched_event_keys]
+                    )
+                )
+                merged = SessionPullRequest(
+                    id=existing.id,
+                    task_id=pr.task_id,
+                    repo=pr.repo or existing.repo,
+                    owner=pr.owner or existing.owner,
+                    gh_repo=pr.gh_repo or existing.gh_repo,
+                    number=int(pr.number),
+                    title=pr.title or existing.title,
+                    url=pr.url or existing.url,
+                    branch=pr.branch or existing.branch,
+                    base=pr.base or existing.base or "main",
+                    state=pr.state or existing.state or "open",
+                    checks_status=(
+                        pr.checks_status
+                        if pr.checks_status and pr.checks_status != "unknown"
+                        else existing.checks_status
+                    ),
+                    head_sha=pr.head_sha or existing.head_sha,
+                    dispatched_event_keys=merged_keys,
+                    created_at=existing.created_at,
+                    updated_at=now,
+                )
+                await conn.execute(
+                    """
+                    UPDATE session_pull_requests
+                    SET repo = ?,
+                        owner = ?,
+                        gh_repo = ?,
+                        number = ?,
+                        title = ?,
+                        url = ?,
+                        branch = ?,
+                        base = ?,
+                        state = ?,
+                        checks_status = ?,
+                        head_sha = ?,
+                        dispatched_event_keys_json = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        merged.repo,
+                        merged.owner,
+                        merged.gh_repo,
+                        merged.number,
+                        merged.title,
+                        merged.url,
+                        merged.branch,
+                        merged.base,
+                        merged.state,
+                        merged.checks_status,
+                        merged.head_sha,
+                        json.dumps(merged.dispatched_event_keys),
+                        merged.updated_at,
+                        merged.id,
+                    ),
+                )
+                return merged
+
+            pr_id = pr.id or new_id("pr")
+            created_at = pr.created_at or now
+            updated_at = pr.updated_at or now
+            dedup_keys = list(dict.fromkeys(pr.dispatched_event_keys))
+            saved = SessionPullRequest(
+                id=pr_id,
+                task_id=pr.task_id,
+                repo=pr.repo,
+                owner=pr.owner,
+                gh_repo=pr.gh_repo,
+                number=int(pr.number),
+                title=pr.title,
+                url=pr.url,
+                branch=pr.branch,
+                base=pr.base or "main",
+                state=pr.state or "open",
+                checks_status=pr.checks_status or "unknown",
+                head_sha=pr.head_sha,
+                dispatched_event_keys=dedup_keys,
+                created_at=created_at,
+                updated_at=updated_at,
+            )
+            await conn.execute(
+                """
+                INSERT INTO session_pull_requests (
+                    id, task_id, repo, owner, gh_repo, number, title, url,
+                    branch, base, state, checks_status, head_sha,
+                    dispatched_event_keys_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    saved.id,
+                    saved.task_id,
+                    saved.repo,
+                    saved.owner,
+                    saved.gh_repo,
+                    saved.number,
+                    saved.title,
+                    saved.url,
+                    saved.branch,
+                    saved.base,
+                    saved.state,
+                    saved.checks_status,
+                    saved.head_sha,
+                    json.dumps(saved.dispatched_event_keys),
+                    saved.created_at,
+                    saved.updated_at,
+                ),
+            )
+            return saved
+
+        return await self._run_write(_op)
+
+    async def list_session_pull_requests(
+        self, task_id: str
+    ) -> list[SessionPullRequest]:
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                """
+                SELECT * FROM session_pull_requests
+                WHERE task_id = ?
+                ORDER BY created_at ASC, number ASC
+                """,
+                (task_id,),
+            )
+            return [self._row_to_session_pull_request(r) for r in await cur.fetchall()]
+
+    async def list_session_pull_requests_for_tasks(
+        self, task_ids: Sequence[str]
+    ) -> dict[str, list[SessionPullRequest]]:
+        if not task_ids:
+            return {}
+        placeholders = ", ".join("?" for _ in task_ids)
+        out: dict[str, list[SessionPullRequest]] = {tid: [] for tid in task_ids}
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                f"""
+                SELECT * FROM session_pull_requests
+                WHERE task_id IN ({placeholders})
+                ORDER BY created_at ASC, number ASC
+                """,
+                tuple(task_ids),
+            )
+            for row in await cur.fetchall():
+                pr = self._row_to_session_pull_request(row)
+                out.setdefault(pr.task_id, []).append(pr)
+        return out
+
+    async def list_open_session_pull_requests(self) -> list[SessionPullRequest]:
+        async with self._connect() as conn:
+            cur = await conn.execute(
+                """
+                SELECT * FROM session_pull_requests
+                WHERE state = 'open'
+                ORDER BY updated_at ASC, created_at ASC
+                """
+            )
+            return [self._row_to_session_pull_request(r) for r in await cur.fetchall()]
+
+    async def update_session_pull_request_state(
+        self,
+        pr_id: str,
+        *,
+        state: str | None = None,
+        checks_status: str | None = None,
+        head_sha: str | None = None,
+        title: str | None = None,
+        base: str | None = None,
+        url: str | None = None,
+    ) -> SessionPullRequest | None:
+        async def _op(conn: aiosqlite.Connection) -> SessionPullRequest | None:
+            cur = await conn.execute(
+                "SELECT * FROM session_pull_requests WHERE id = ?",
+                (pr_id,),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                return None
+            rec = self._row_to_session_pull_request(row)
+            if state is not None:
+                rec.state = state
+            if checks_status is not None:
+                rec.checks_status = checks_status
+            if head_sha is not None:
+                rec.head_sha = head_sha
+            if title is not None:
+                rec.title = title
+            if base is not None:
+                rec.base = base
+            if url is not None:
+                rec.url = url
+            rec.updated_at = utcnow_iso()
+            await conn.execute(
+                """
+                UPDATE session_pull_requests
+                SET state = ?, checks_status = ?, head_sha = ?, title = ?, base = ?, url = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    rec.state,
+                    rec.checks_status,
+                    rec.head_sha,
+                    rec.title,
+                    rec.base,
+                    rec.url,
+                    rec.updated_at,
+                    pr_id,
+                ),
+            )
+            return rec
+
+        return await self._run_write(_op)
+
+    async def mark_pr_events_dispatched(
+        self, pr_id: str, event_keys: Sequence[str]
+    ) -> SessionPullRequest | None:
+        async def _op(conn: aiosqlite.Connection) -> SessionPullRequest | None:
+            cur = await conn.execute(
+                "SELECT * FROM session_pull_requests WHERE id = ?",
+                (pr_id,),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                return None
+            rec = self._row_to_session_pull_request(row)
+            merged_keys = list(
+                dict.fromkeys([*rec.dispatched_event_keys, *(str(k) for k in event_keys if k)])
+            )
+            rec.dispatched_event_keys = merged_keys
+            rec.updated_at = utcnow_iso()
+            await conn.execute(
+                """
+                UPDATE session_pull_requests
+                SET dispatched_event_keys_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (json.dumps(rec.dispatched_event_keys), rec.updated_at, pr_id),
+            )
+            return rec
 
         return await self._run_write(_op)

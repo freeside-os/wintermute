@@ -300,8 +300,10 @@ def test_telemetry_context_propagates_session_id_and_agent_to_signals(
     otel_test_env: tuple[TelemetryRuntime, InMemorySpanExporter, InMemoryMetricReader],
 ) -> None:
     import logging
+
     from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
     from opentelemetry.sdk._logs.export import InMemoryLogExporter, SimpleLogRecordProcessor
+
     from app.bootstrap.telemetry import (
         _TelemetryContextLogFilter,
         get_tracer,

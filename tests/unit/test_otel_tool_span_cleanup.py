@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -22,7 +21,7 @@ from app.bootstrap.config import load_config
 async def test_build_otel_hooks_ends_leaked_tool_span_without_warning_and_sets_error_status(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    from google.antigravity import hooks, types  # type: ignore[import-not-found]
+    from google.antigravity import types  # type: ignore[import-not-found]
     from google.antigravity.hooks import hooks as hooks_base  # type: ignore[import-not-found]
     from google.antigravity.utils.otel import OTelPostStepHook  # type: ignore[import-not-found]
 

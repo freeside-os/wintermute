@@ -1429,7 +1429,9 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                 if self.turn_runner is not None:
                     sdk_types_mod: Any | None = None
                     with contextlib.suppress(ImportError):
-                        from google.antigravity import types as sdk_types_mod  # type: ignore[import-not-found]
+                        from google.antigravity import (
+                            types as sdk_types_mod,  # type: ignore[import-not-found]
+                        )
 
                     annotated_prompt, media_items = build_attachment_prompt_and_media(
                         prompt,

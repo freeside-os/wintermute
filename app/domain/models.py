@@ -247,6 +247,46 @@ class WorktreeInfo:
     symlinked_sub_repos: set[str] = field(default_factory=set)
 
 
+@dataclass(slots=True)
+class SessionPullRequest:
+    id: str
+    task_id: str
+    repo: str
+    owner: str
+    gh_repo: str
+    number: int
+    title: str
+    url: str
+    branch: str = ""
+    base: str = "main"
+    state: str = "open"
+    checks_status: str = "unknown"
+    head_sha: str = ""
+    dispatched_event_keys: list[str] = field(default_factory=list)
+    created_at: str = field(default_factory=utcnow_iso)
+    updated_at: str = field(default_factory=utcnow_iso)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "task_id": self.task_id,
+            "repo": self.repo,
+            "owner": self.owner,
+            "gh_repo": self.gh_repo,
+            "number": self.number,
+            "title": self.title,
+            "url": self.url,
+            "branch": self.branch,
+            "base": self.base,
+            "state": self.state,
+            "checks_status": self.checks_status,
+            "head_sha": self.head_sha,
+            "dispatched_event_keys": list(self.dispatched_event_keys),
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+
 @dataclass(frozen=True, slots=True)
 class JustParamSpec:
     name: str

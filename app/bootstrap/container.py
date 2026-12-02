@@ -26,6 +26,7 @@ from app.application.event_bus import EventBus
 from app.application.knowledge_service import KnowledgeService
 from app.application.package_watch_service import PackageWatchService
 from app.application.pipeline import WorkUnitPipelineEngine
+from app.application.pr_watch_service import PRWatchService
 from app.application.scheduler import SessionScheduler
 from app.application.session_runner_service import SessionRunnerService
 from app.application.workspace_service import WorkspaceService
@@ -54,6 +55,7 @@ class AppContainer:
     upstream_checker: UpstreamCheckerAdapter | None = None
     cve_scanner: TrivyCveScannerAdapter | None = None
     package_watch: PackageWatchService | None = None
+    pr_watch: PRWatchService | None = None
     network_client: NetworkEgressClient | None = None
     telemetry: TelemetryRuntime | None = None
     _initialized: bool = False
@@ -186,6 +188,12 @@ def build_container(
         event_bus=event_bus,
         cve_scanner=cve_scanner,
     )
+    pr_watch = PRWatchService(
+        config=resolved_config,
+        storage=storage,
+        scheduler=scheduler,
+        event_bus=event_bus,
+    )
     return AppContainer(
         config=resolved_config,
         workspace_root=resolved_config.workspace.workspace_root,
@@ -204,6 +212,7 @@ def build_container(
         upstream_checker=upstream_checker,
         cve_scanner=cve_scanner,
         package_watch=package_watch,
+        pr_watch=pr_watch,
         network_client=network_client,
     )
 
