@@ -1115,12 +1115,12 @@ kbd {
 .wm-pr-trigger {
   display: inline-flex;
   align-items: center;
-  gap: 0.22rem;
+  gap: 0.25rem;
   padding: 0.14rem 0.4rem;
   border-radius: var(--wm-radius-sm);
-  border: 1px solid color-mix(in srgb, var(--wm-ok) 45%, transparent);
-  background: color-mix(in srgb, var(--wm-ok) 12%, transparent);
-  color: var(--wm-ok);
+  border: 1px solid color-mix(in srgb, var(--tone, var(--wm-ok)) 45%, transparent);
+  background: color-mix(in srgb, var(--tone, var(--wm-ok)) 12%, transparent);
+  color: var(--tone, var(--wm-ok));
   text-decoration: none;
   font-family: var(--wm-mono);
   font-size: 0.7rem;
@@ -1128,8 +1128,14 @@ kbd {
 }
 
 .wm-pr-trigger:hover {
-  border-color: var(--wm-ok);
-  background: color-mix(in srgb, var(--wm-ok) 20%, transparent);
+  border-color: var(--tone, var(--wm-ok));
+  background: color-mix(in srgb, var(--tone, var(--wm-ok)) 20%, transparent);
+}
+
+.wm-pr-num + .wm-pr-num::before {
+  content: "·";
+  margin-inline-end: 0.25rem;
+  opacity: 0.65;
 }
 
 .wm-pr-header-btn {
@@ -1137,7 +1143,7 @@ kbd {
   align-items: center;
   gap: 0.35rem;
   text-decoration: none;
-  color: var(--wm-ok);
+  color: var(--tone, var(--wm-ok));
 }
 
 .wm-pr-popover-menu {
@@ -1146,8 +1152,8 @@ kbd {
   inset-block-start: 100%;
   inset-inline-end: 0;
   z-index: 40;
-  min-inline-size: 240px;
-  max-inline-size: 360px;
+  min-inline-size: 260px;
+  max-inline-size: 380px;
   padding: 0.35rem;
   margin-block-start: 0.25rem;
   border-radius: var(--wm-radius-sm);
@@ -1191,8 +1197,22 @@ kbd {
 
 .wm-pr-link-label {
   font-family: var(--wm-mono);
-  color: var(--wm-ok);
+  color: var(--tone, var(--wm-ok));
   flex-shrink: 0;
+}
+
+.wm-pr-state-pill {
+  margin-inline-start: auto;
+  flex-shrink: 0;
+  padding: 0.05rem 0.35rem;
+  border-radius: 2px;
+  font-family: var(--wm-mono);
+  font-size: 0.64rem;
+  line-height: 1.4;
+  text-transform: lowercase;
+  color: var(--tone, var(--wm-muted));
+  border: 1px solid color-mix(in srgb, var(--tone, var(--wm-faint)) 40%, transparent);
+  background: color-mix(in srgb, var(--tone, var(--wm-faint)) 14%, transparent);
 }
 
 .wm-side-meter {
@@ -1615,6 +1635,15 @@ details>summary::after {
 
 .wm-menu-item.wm-danger {
   color: var(--wm-err);
+}
+
+.wm-menu-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.wm-menu-item:disabled:hover {
+  background: transparent;
 }
 
 .wm-menu-sep {

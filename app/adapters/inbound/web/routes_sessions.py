@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import hmac
 import json
-from collections.abc import AsyncIterable
+from collections.abc import AsyncIterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +27,7 @@ from app.application.attachments import (
     ValidatedUpload,
     validate_image_uploads,
 )
+from app.application.session_runner_service import OpenPullRequestsError
 from app.bootstrap.container import AppContainer
 from app.domain.models import AgentRole, StageKind, TaskStatus, utcnow_iso
 
@@ -117,13 +118,38 @@ def _extract_last_event_id(request: Request) -> int:
         return 0
 
 
-def _extract_task_prs(task: Any) -> list[dict[str, Any]]:
-    """Extract normalized pull-request link dicts from a Task's completion report."""
-    report = getattr(task, "completion_report", None)
-    if not isinstance(report, dict):
-        return []
+def _extract_task_prs(
+    task: Any,
+    persisted_prs: Sequence[Any] = (),
+) -> list[dict[str, Any]]:
+    """Extract normalized pull-request link dicts from persisted PRs and completion report."""
     prs: list[dict[str, Any]] = []
     seen: set[str] = set()
+    for p in persisted_prs:
+        d = p.to_dict() if hasattr(p, "to_dict") else (dict(p) if isinstance(p, dict) else {})
+        url = str(d.get("url") or "").strip()
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        prs.append(
+            {
+                "id": d.get("id", ""),
+                "url": url,
+                "repo": str(d.get("repo") or "").strip(),
+                "owner": str(d.get("owner") or "").strip(),
+                "gh_repo": str(d.get("gh_repo") or "").strip(),
+                "number": d.get("number"),
+                "title": str(d.get("title") or "").strip(),
+                "branch": str(d.get("branch") or "").strip(),
+                "base": str(d.get("base") or "main").strip(),
+                "state": str(d.get("state") or "open").strip(),
+                "checks_status": str(d.get("checks_status") or "unknown").strip(),
+                "head_sha": str(d.get("head_sha") or "").strip(),
+            }
+        )
+    report = getattr(task, "completion_report", None)
+    if not isinstance(report, dict):
+        return prs
     for item in report.get("pull_requests") or []:
         if not isinstance(item, dict):
             continue
@@ -137,12 +163,43 @@ def _extract_task_prs(task: Any) -> list[dict[str, Any]]:
                 "repo": str(item.get("repo") or "").strip(),
                 "number": item.get("number"),
                 "title": str(item.get("title") or "").strip(),
+                "state": str(item.get("state") or "open").strip(),
+                "checks_status": str(item.get("checks_status") or "unknown").strip(),
             }
         )
     fallback_url = str(report.get("pr_url") or "").strip()
     if fallback_url and fallback_url not in seen:
-        prs.append({"url": fallback_url, "repo": "", "number": None, "title": ""})
+        prs.append(
+            {
+                "url": fallback_url,
+                "repo": "",
+                "number": None,
+                "title": "",
+                "state": "open",
+                "checks_status": "unknown",
+            }
+        )
     return prs
+
+
+def _pr_state_counts(prs: Sequence[dict[str, Any]]) -> dict[str, int]:
+    """Count open, merged, and closed pull requests from normalized PR dicts."""
+    open_count = 0
+    merged_count = 0
+    closed_count = 0
+    for pr in prs:
+        state = str(pr.get("state") or "open").strip().lower()
+        if state == "merged":
+            merged_count += 1
+        elif state == "closed":
+            closed_count += 1
+        else:
+            open_count += 1
+    return {
+        "open_pr_count": open_count,
+        "merged_pr_count": merged_count,
+        "closed_pr_count": closed_count,
+    }
 
 
 def _attachment_to_dict(att: Any) -> dict[str, Any]:
@@ -158,7 +215,16 @@ def _attachment_to_dict(att: Any) -> dict[str, Any]:
     }
 
 
-def _task_to_dict(task: Any, *, msg_count: int = 0, wu_count: int = 0, total_usd: float = 0.0) -> dict[str, Any]:
+def _task_to_dict(
+    task: Any,
+    *,
+    msg_count: int = 0,
+    wu_count: int = 0,
+    total_usd: float = 0.0,
+    persisted_prs: Sequence[Any] = (),
+) -> dict[str, Any]:
+    pull_requests = _extract_task_prs(task, persisted_prs=persisted_prs)
+    pr_counts = _pr_state_counts(pull_requests)
     return {
         "id": task.id,
         "title": task.title,
@@ -179,7 +245,8 @@ def _task_to_dict(task: Any, *, msg_count: int = 0, wu_count: int = 0, total_usd
         "pending_question": task.pending_question,
         "review_summary": task.review_summary,
         "completion_report": task.completion_report,
-        "pull_requests": _extract_task_prs(task),
+        "pull_requests": pull_requests,
+        **pr_counts,
         "error_message": task.error_message,
         "created_at": task.created_at,
         "updated_at": task.updated_at,
@@ -700,6 +767,10 @@ async def _load_session_detail_context(
         "dispatched_count": len(wu_items),
     }
 
+    persisted_prs = await container.storage.list_session_pull_requests(task.id)
+    pull_requests = _extract_task_prs(task, persisted_prs=persisted_prs)
+    pr_counts = _pr_state_counts(pull_requests)
+
     return {
         "task": task,
         "orchestrator": orchestrator_view,
@@ -714,7 +785,9 @@ async def _load_session_detail_context(
         "chat_fingerprint": chat_fingerprint,
         "completion_report": completion_report,
         "has_completion_report": bool(completion_report),
-        "pull_requests": _extract_task_prs(task),
+        "persisted_prs": persisted_prs,
+        "pull_requests": pull_requests,
+        **pr_counts,
         "events": events_with_seq,
         "last_seq": events_with_seq[-1][0] if events_with_seq else 0,
         "total_usd": total_usd,
@@ -833,7 +906,14 @@ def register_session_routes(
         items = []
         for t in tasks:
             msg_cnt, wu_cnt, total_usd = stats.get(t.id, (0, 0, 0.0))
-            d = _task_to_dict(t, msg_count=msg_cnt, wu_count=wu_cnt, total_usd=total_usd)
+            persisted_prs = await container.storage.list_session_pull_requests(t.id)
+            d = _task_to_dict(
+                t,
+                msg_count=msg_cnt,
+                wu_count=wu_cnt,
+                total_usd=total_usd,
+                persisted_prs=persisted_prs,
+            )
             d["active_owner"] = (
                 "running"
                 if t.id in running_set
@@ -1065,6 +1145,7 @@ def register_session_routes(
                     msg_count=len(ctx["messages"]),
                     wu_count=len(ctx["work_units"]),
                     total_usd=ctx["total_usd"],
+                    persisted_prs=ctx["persisted_prs"],
                 ),
                 "work_units": ctx["work_units"],
                 "messages": [
@@ -1338,6 +1419,7 @@ def register_session_routes(
         try:
             validate_safe_id(task_id, label="session_id")
             existing = await container.session_runner.resolve_session(task_id)
+            await container.session_runner.check_no_open_pull_requests(existing.id)
             sched = container.scheduler.get_status()
             if (
                 existing.id in sched["running_task_ids"]
@@ -1347,6 +1429,8 @@ def register_session_routes(
             deleted = await container.session_runner.delete_session(
                 existing.id, cleanup_worktree=cleanup_wt
             )
+        except OpenPullRequestsError as exc:
+            return json_response({"error": str(exc)}, status=409)
         except ValueError as exc:
             return json_response({"error": str(exc)}, status=400)
         except KeyError as exc:

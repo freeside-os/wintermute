@@ -91,6 +91,10 @@ min_severity = "high"
 trivy_bin = "trivy"
 auto_trigger_critical = false
 
+[pr_watch]
+enabled = true
+interval_seconds = 60
+
 [retry]
 api_max_retries = 6
 api_initial_sleep_ms = 1000

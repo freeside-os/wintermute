@@ -13,6 +13,7 @@ from app.domain.models import (
     Attachment,
     JustRecipeSpec,
     KnowledgeEntry,
+    SessionPullRequest,
     SubagentRun,
     Task,
     TaskEvent,
@@ -213,6 +214,36 @@ class StoragePort(Protocol):
     async def checkpoint_wal(self) -> None: ...
 
     async def reconcile_orphaned_state(self) -> tuple[list[Task], int]: ...
+
+    async def upsert_session_pull_request(
+        self, pr: SessionPullRequest
+    ) -> SessionPullRequest: ...
+
+    async def list_session_pull_requests(
+        self, task_id: str
+    ) -> list[SessionPullRequest]: ...
+
+    async def list_session_pull_requests_for_tasks(
+        self, task_ids: Sequence[str]
+    ) -> dict[str, list[SessionPullRequest]]: ...
+
+    async def list_open_session_pull_requests(self) -> list[SessionPullRequest]: ...
+
+    async def update_session_pull_request_state(
+        self,
+        pr_id: str,
+        *,
+        state: str | None = None,
+        checks_status: str | None = None,
+        head_sha: str | None = None,
+        title: str | None = None,
+        base: str | None = None,
+        url: str | None = None,
+    ) -> SessionPullRequest | None: ...
+
+    async def mark_pr_events_dispatched(
+        self, pr_id: str, event_keys: Sequence[str]
+    ) -> SessionPullRequest | None: ...
 
 
 @runtime_checkable
