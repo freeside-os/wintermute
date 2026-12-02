@@ -65,7 +65,7 @@
       <button type="button" class="wm-btn-ghost wm-btn-sm"
               hx-post="/api/sessions/{{ s.id }}/pause?from=list" hx-swap="none">{{ ui.icon("pause", 13) }} Pause</button>
       {% endif %}
-      {% if pr_open > 0 %}
+      {% if pr_open > 0 and s.status != "CANCELLED" %}
       <button type="button" class="wm-btn-ghost wm-btn-icon wm-btn-sm" disabled aria-disabled="true"
               aria-label="Delete session (blocked by open PRs)"
               title="Close or merge all open PRs before deleting this session">

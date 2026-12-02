@@ -15,16 +15,16 @@
   {% include "partials/session_header.html" %}
 
   <div class="wm-session-body" x-ref="sessionBody" x-bind:class="{ 'is-chat-collapsed': !chatOpen, 'is-resizing': resizing }">
-    <aside class="wm-pane" aria-label="Work units">
+    <aside class="wm-pane" aria-label="Sub-tasks">
       <div class="wm-pane-head">
-        <h2>Work units <span id="wu-count" class="wm-count">{{ work_units | length }}</span></h2>
+        <h2>Sub-tasks <span id="wu-count" class="wm-count">{{ subtasks | length }}</span></h2>
       </div>
       {% include "partials/wu_list.html" %}
     </aside>
 
-    <section class="wm-pane wm-pane-center" aria-label="Work unit details">
+    <section class="wm-pane wm-pane-center" aria-label="Sub-task details">
       <div class="wm-pane-head">
-        <h2>{{ ui.icon("activity", 13) }} <span x-text="sel === 'orchestrator' ? 'Orchestrator' : 'Work unit'">{% if default_wu == 'orchestrator' %}Orchestrator{% else %}Work unit{% endif %}</span></h2>
+        <h2>{{ ui.icon("activity", 13) }} <span x-text="sel === 'orchestrator' ? 'Orchestrator' : 'Sub-task'">{% if default_wu == 'orchestrator' %}Orchestrator{% else %}Sub-task{% endif %}</span></h2>
       </div>
       <div class="wm-pane-body">
         {% include "partials/wu_details.html" %}

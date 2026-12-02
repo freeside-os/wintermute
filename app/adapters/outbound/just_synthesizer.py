@@ -291,6 +291,68 @@ async def _default_command_runner(
     )
 
 
+async def _invoke_submit_dag(
+    *,
+    submit_dag_callback: Callable[..., Awaitable[str]],
+    parsed_nodes: list[Any],
+    default_domain: str = "",
+    default_pipeline_template: str = "",
+    default_complexity: str = "simple",
+    default_skills: str = "",
+) -> str:
+    normalized_nodes: list[dict[str, Any]] = []
+    for idx, item in enumerate(parsed_nodes):
+        if not isinstance(item, dict):
+            return f"Error: DAG node at index {idx} must be a JSON object."
+        node_key = str(item.get("node_key") or item.get("id") or f"node_{idx + 1}").strip()
+        domain = str(item.get("domain") or default_domain or "").strip()
+        target = str(item.get("target") or "").strip()
+        title = str(item.get("title") or "").strip()
+        pipeline_template = str(
+            item.get("pipeline_template") or default_pipeline_template or ""
+        ).strip()
+        complexity = str(
+            item.get("complexity") or default_complexity or "simple"
+        ).strip()
+        raw_skills = item.get("skills", default_skills)
+        if isinstance(raw_skills, list):
+            skills_list = [str(s).strip() for s in raw_skills if str(s).strip()]
+        else:
+            skills_list = [
+                s.strip() for s in str(raw_skills or "").split(",") if s.strip()
+            ]
+        raw_scopes = item.get("file_scopes") or []
+        if isinstance(raw_scopes, str):
+            file_scopes = [s.strip() for s in raw_scopes.split(",") if s.strip()]
+        elif isinstance(raw_scopes, list):
+            file_scopes = [str(s).strip() for s in raw_scopes if str(s).strip()]
+        else:
+            file_scopes = []
+        raw_deps = item.get("depends_on") or []
+        if isinstance(raw_deps, str):
+            depends_on = [d.strip() for d in raw_deps.split(",") if d.strip()]
+        elif isinstance(raw_deps, list):
+            depends_on = [str(d).strip() for d in raw_deps if str(d).strip()]
+        else:
+            depends_on = []
+        prompt = str(item.get("prompt") or "").strip()
+        normalized_nodes.append(
+            {
+                "node_key": node_key,
+                "title": title,
+                "domain": domain,
+                "target": target,
+                "file_scopes": file_scopes,
+                "depends_on": depends_on,
+                "pipeline_template": pipeline_template,
+                "complexity": complexity,
+                "skills": skills_list,
+                "prompt": prompt,
+            }
+        )
+    return await submit_dag_callback(nodes=normalized_nodes)
+
+
 @dataclass(slots=True)
 class JustToolSynthesizer(JustToolProviderPort):
     config: WintermuteConfig
@@ -581,6 +643,10 @@ class JustToolSynthesizer(JustToolProviderPort):
         domain: str | None = None,
         task_id: str | None = None,
         dispatch_callback: Callable[..., Awaitable[str]] | None = None,
+        submit_dag_callback: Callable[..., Awaitable[str]] | None = None,
+        troubleshoot_callback: Callable[..., Awaitable[str]] | None = None,
+        retry_work_unit_callback: Callable[..., Awaitable[str]] | None = None,
+        replace_work_unit_callback: Callable[..., Awaitable[str]] | None = None,
         escalate_callback: Callable[..., Awaitable[str]] | None = None,
         resolve_callback: Callable[..., Awaitable[str]] | None = None,
         commit_verified_callback: Callable[..., Awaitable[str]] | None = None,
@@ -606,7 +672,32 @@ class JustToolSynthesizer(JustToolProviderPort):
             ),
             (
                 "dispatch_work_units",
-                lambda: self._build_batch_dispatch_tool(dispatch_callback=dispatch_callback),
+                lambda: self._build_batch_dispatch_tool(
+                    dispatch_callback=dispatch_callback,
+                    submit_dag_callback=submit_dag_callback,
+                ),
+            ),
+            (
+                "submit_work_unit_dag",
+                lambda: self._build_submit_dag_tool(submit_dag_callback=submit_dag_callback),
+            ),
+            (
+                "dispatch_troubleshooter",
+                lambda: self._build_troubleshoot_tool(
+                    troubleshoot_callback=troubleshoot_callback
+                ),
+            ),
+            (
+                "retry_work_unit",
+                lambda: self._build_retry_work_unit_tool(
+                    retry_work_unit_callback=retry_work_unit_callback
+                ),
+            ),
+            (
+                "replace_work_unit",
+                lambda: self._build_replace_work_unit_tool(
+                    replace_work_unit_callback=replace_work_unit_callback
+                ),
             ),
             (
                 "escalate_to_orchestrator",
@@ -720,7 +811,9 @@ class JustToolSynthesizer(JustToolProviderPort):
         return dispatch_work_unit
 
     def _build_batch_dispatch_tool(
-        self, dispatch_callback: Callable[..., Awaitable[str]] | None = None
+        self,
+        dispatch_callback: Callable[..., Awaitable[str]] | None = None,
+        submit_dag_callback: Callable[..., Awaitable[str]] | None = None,
     ) -> Callable[..., Awaitable[str]]:
         synth = self
 
@@ -734,7 +827,8 @@ class JustToolSynthesizer(JustToolProviderPort):
             """Dispatch multiple WorkUnits in a single tool call.
 
             `units_json` must be a JSON array of objects, each supporting:
-            `domain`, `target`, `pipeline_template`, `complexity`, `skills`, `prompt`, `fast_path`.
+            `domain`, `target`, `pipeline_template`, `complexity`, `skills`, `prompt`, `fast_path`,
+            and optional DAG fields (`id`/`node_key`, `depends_on`, `file_scopes`, `title`).
             """
             try:
                 parsed = json.loads(units_json)
@@ -742,6 +836,21 @@ class JustToolSynthesizer(JustToolProviderPort):
                 return f"Error: invalid units_json ({exc}). Pass a JSON array of work unit objects."
             if not isinstance(parsed, list) or not parsed:
                 return "Error: units_json must be a non-empty JSON array of work unit objects."
+
+            has_dag_fields = any(
+                isinstance(item, dict)
+                and any(k in item for k in ("depends_on", "file_scopes", "node_key", "id"))
+                for item in parsed
+            )
+            if has_dag_fields and submit_dag_callback is not None:
+                return await _invoke_submit_dag(
+                    submit_dag_callback=submit_dag_callback,
+                    parsed_nodes=parsed,
+                    default_domain=default_domain,
+                    default_pipeline_template=default_pipeline_template,
+                    default_complexity=default_complexity,
+                    default_skills=default_skills,
+                )
 
             cb = dispatch_callback or synth.dispatch_callback
             results: list[str] = []
@@ -790,6 +899,101 @@ class JustToolSynthesizer(JustToolProviderPort):
             )
 
         return dispatch_work_units
+
+    def _build_submit_dag_tool(
+        self, submit_dag_callback: Callable[..., Awaitable[str]] | None = None
+    ) -> Callable[..., Awaitable[str]]:
+        async def submit_work_unit_dag(
+            dag_json: str,
+            default_domain: str = "",
+            default_pipeline_template: str = "",
+            default_complexity: str = "simple",
+            default_skills: str = "",
+        ) -> str:
+            """Submit a full WorkUnit DAG upfront for topological validation and execution.
+
+            `dag_json` must be a JSON array of DAG node objects (or `{"nodes": [...]}`), each supporting:
+            `node_key` (or `id`), `title`, `domain`, `target`, `file_scopes` (list of relative paths),
+            `depends_on` (list of upstream `node_key`s), `pipeline_template`, `complexity`, `skills`, `prompt`.
+            """
+            try:
+                parsed = json.loads(dag_json)
+            except Exception as exc:
+                return f"Error: invalid dag_json ({exc}). Pass a JSON array of DAG node objects."
+            if isinstance(parsed, dict) and isinstance(parsed.get("nodes"), list):
+                parsed = parsed["nodes"]
+            if not isinstance(parsed, list) or not parsed:
+                return "Error: dag_json must be a non-empty JSON array of DAG node objects."
+            if submit_dag_callback is None:
+                return f"Queued DAG with {len(parsed)} node(s)."
+            return await _invoke_submit_dag(
+                submit_dag_callback=submit_dag_callback,
+                parsed_nodes=parsed,
+                default_domain=default_domain,
+                default_pipeline_template=default_pipeline_template,
+                default_complexity=default_complexity,
+                default_skills=default_skills,
+            )
+
+        return submit_work_unit_dag
+
+    def _build_troubleshoot_tool(
+        self, troubleshoot_callback: Callable[..., Awaitable[str]] | None = None
+    ) -> Callable[..., Awaitable[str]]:
+        async def dispatch_troubleshooter(
+            focus: str = "",
+            include_git_diff: bool = True,
+        ) -> str:
+            """Dispatch an out-of-DAG troubleshooter with curated failure evidence and git diff."""
+            if troubleshoot_callback is not None:
+                return await troubleshoot_callback(
+                    focus=focus,
+                    include_git_diff=bool(include_git_diff),
+                )
+            return "Out-of-DAG troubleshooter unavailable outside escalation recovery."
+
+        return dispatch_troubleshooter
+
+    def _build_retry_work_unit_tool(
+        self, retry_work_unit_callback: Callable[..., Awaitable[str]] | None = None
+    ) -> Callable[..., Awaitable[str]]:
+        async def retry_work_unit(
+            guidance: str = "",
+            from_start: bool = False,
+        ) -> str:
+            """Retry the escalated WorkUnit on the same DAG node (for retriable/environmental errors)."""
+            if retry_work_unit_callback is not None:
+                return await retry_work_unit_callback(
+                    guidance=guidance,
+                    from_start=bool(from_start),
+                )
+            return "retry_work_unit unavailable outside escalation recovery."
+
+        return retry_work_unit
+
+    def _build_replace_work_unit_tool(
+        self, replace_work_unit_callback: Callable[..., Awaitable[str]] | None = None
+    ) -> Callable[..., Awaitable[str]]:
+        async def replace_work_unit(
+            prompt: str,
+            title: str = "",
+            pipeline_template: str = "",
+            complexity: str = "",
+            skills: str = "",
+        ) -> str:
+            """Replace the escalated WorkUnit on the same DAG node with a new WorkUnit and updated prompt."""
+            if replace_work_unit_callback is not None:
+                skills_list = [s.strip() for s in skills.split(",") if s.strip()] if skills else None
+                return await replace_work_unit_callback(
+                    prompt=prompt,
+                    title=title,
+                    pipeline_template=pipeline_template,
+                    complexity=complexity,
+                    skills=skills_list,
+                )
+            return "replace_work_unit unavailable outside escalation recovery."
+
+        return replace_work_unit
 
     def _build_escalate_tool(
         self,

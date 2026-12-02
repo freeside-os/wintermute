@@ -144,3 +144,32 @@ def test_shortcuts_dialog_and_keybindings_markup() -> None:
     assert 'new CustomEvent("wm:toggle-chat")' in js
     assert 'new CustomEvent("wm:toggle-review")' in js
 
+
+
+def test_diff_macro_syntax_highlights_code_and_escapes_html() -> None:
+    env = build_jinja_env()
+    py_diff = """\
+diff --git a/app/example.py b/app/example.py
+--- a/app/example.py
++++ b/app/example.py
+@@ -1,2 +1,2 @@
+-def greet(name):
++def greet(name="<script>alert(1)</script>"):
+     return "hi " + name
+"""
+    out = env.from_string('{% import "partials/_diff.html" as d %}{{ d.render(t) }}').render(t=py_diff)
+    assert '<span class="k">def</span>' in out
+    assert '<span class="nf">greet</span>' in out
+    assert "<script>" not in out
+    assert "&lt;script&gt;" in out
+
+    manifest_diff = """\
+diff --git a/packages/zlib/package.manifest b/packages/zlib/package.manifest
+--- a/packages/zlib/package.manifest
++++ b/packages/zlib/package.manifest
+@@ -1 +1 @@
+-version = "1.3.0"
++version = "1.3.1"
+"""
+    manifest_out = env.from_string('{% import "partials/_diff.html" as d %}{{ d.render(t) }}').render(t=manifest_diff)
+    assert '<span class="s">' in manifest_out or '<span class="s2">' in manifest_out

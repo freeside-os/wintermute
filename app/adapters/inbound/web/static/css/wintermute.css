@@ -3424,96 +3424,63 @@ pre.wm-pre {
   max-inline-size: 100%;
 }
 
-/* Pygments tokens (fenced code), tuned to the palette */
-.wm-md pre .c,
-.wm-md pre .c1,
-.wm-md pre .cm,
-.wm-md pre .ch,
-.wm-md pre .cs,
-.wm-md pre .cp {
+/* Pygments tokens (fenced code + diff lines), tuned to the palette */
+:is(.wm-md pre, .wm-dl-code) :is(.c, .c1, .cm, .ch, .cs, .cp) {
   color: #6b6a66;
   font-style: italic;
 }
 
-.wm-md pre .k,
-.wm-md pre .kd,
-.wm-md pre .kn,
-.wm-md pre .kr,
-.wm-md pre .kc,
-.wm-md pre .kt,
-.wm-md pre .ow {
+:is(.wm-md pre, .wm-dl-code) :is(.k, .kd, .kn, .kr, .kc, .kt, .ow) {
   color: #a594ff;
 }
 
-.wm-md pre .s,
-.wm-md pre .s1,
-.wm-md pre .s2,
-.wm-md pre .sb,
-.wm-md pre .sd,
-.wm-md pre .se,
-.wm-md pre .sh,
-.wm-md pre .si,
-.wm-md pre .sx,
-.wm-md pre .sa {
+:is(.wm-md pre, .wm-dl-code) :is(.s, .s1, .s2, .sb, .sd, .se, .sh, .si, .sx, .sa) {
   color: #a5d6a7;
 }
 
-.wm-md pre .m,
-.wm-md pre .mi,
-.wm-md pre .mf,
-.wm-md pre .mh,
-.wm-md pre .mo,
-.wm-md pre .il {
+:is(.wm-md pre, .wm-dl-code) :is(.m, .mi, .mf, .mh, .mo, .il) {
   color: #e8b55a;
 }
 
-.wm-md pre .nf,
-.wm-md pre .fm,
-.wm-md pre .nc,
-.wm-md pre .nn {
+:is(.wm-md pre, .wm-dl-code) :is(.nf, .fm, .nc, .nn) {
   color: #79b8ff;
 }
 
-.wm-md pre .nb,
-.wm-md pre .bp,
-.wm-md pre .nv,
-.wm-md pre .vi {
+:is(.wm-md pre, .wm-dl-code) :is(.nb, .bp, .nv, .vi) {
   color: #f0a58b;
 }
 
-.wm-md pre .nt {
+:is(.wm-md pre, .wm-dl-code) .nt {
   color: #f2777a;
 }
 
-.wm-md pre .na {
+:is(.wm-md pre, .wm-dl-code) .na {
   color: #e8b55a;
 }
 
-.wm-md pre .o,
-.wm-md pre .p {
+:is(.wm-md pre, .wm-dl-code) :is(.o, .p) {
   color: #a09f9a;
 }
 
-.wm-md pre .gi {
+:is(.wm-md pre, .wm-dl-code) .gi {
   color: #7fcf9a;
   background: rgb(127 207 154 / 8%);
   display: inline-block;
   inline-size: 100%;
 }
 
-.wm-md pre .gd {
+:is(.wm-md pre, .wm-dl-code) .gd {
   color: #f2777a;
   background: rgb(242 119 122 / 8%);
   display: inline-block;
   inline-size: 100%;
 }
 
-.wm-md pre .gu,
-.wm-md pre .gh {
+:is(.wm-md pre, .wm-dl-code) :is(.gu, .gh) {
   color: #79b8ff;
 }
 
-.wm-md pre .err {
+:is(.wm-md pre, .wm-dl-code) .err {
   color: #f2777a;
 }
 
@@ -4029,4 +3996,67 @@ dialog.wm-lightbox::backdrop {
   object-fit: contain;
   margin: auto;
   background: var(--wm-code-bg);
+}
+
+.wm-wu-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.05rem 0.35rem;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-family: var(--wm-mono);
+  background: var(--wm-surface-2, rgba(255, 255, 255, 0.06));
+  border: 1px solid var(--wm-border);
+}
+
+.wm-dag-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin-block-end: 0.85rem;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--wm-border);
+  border-radius: var(--wm-radius, 6px);
+  background: var(--wm-surface-2, rgba(255, 255, 255, 0.02));
+}
+
+.wm-dag-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.wm-dag-dep-chip {
+  cursor: pointer;
+}
+
+.wm-attempt-list,
+.wm-ts-list {
+  list-style: none;
+  margin: 0 0 0.9rem;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.wm-attempt-item,
+.wm-ts-item {
+  border: 1px solid var(--wm-border);
+  border-radius: var(--wm-radius, 6px);
+  padding: 0.5rem 0.65rem;
+  background: var(--wm-surface-2, rgba(255, 255, 255, 0.02));
+}
+
+.wm-attempt-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.wm-attempt-summary {
+  margin-top: 0.3rem;
+  color: var(--wm-muted);
 }

@@ -11,32 +11,37 @@
         <span class="wm-wu-cost">{% if orchestrator.usd_cost %}{{ orchestrator.usd_cost | usd2 }}{% endif %}</span>
         <span class="wm-wu-sub">
           <span class="wm-truncate">{{ orchestrator.phase | compact(48) }}</span>
+          {% if orchestrator.model %}<span class="wm-wu-badge wm-faint" title="Model / Thinking">{{ orchestrator.model }}{% if orchestrator.thinking_level %} · {{ orchestrator.thinking_level }}{% endif %}</span>{% endif %}
         </span>
       </button>
     </li>
     {% endif %}
-    {% for wu in work_units_sorted %}
-    {% set tone = wu.status | tone %}
+    {% for st in subtasks_sorted %}
+    {% set tone = st.status | tone %}
     <li>
-      <button type="button" class="wm-wu-item wm-tone-{{ tone }}" data-wu-id="{{ wu.id }}"
-              x-on:click="select('{{ wu.id }}')" x-bind:aria-current="sel === '{{ wu.id }}'">
-        <span class="wm-dot {% if wu.status == 'RUNNING' %}wm-pulse{% endif %}" title="{{ wu.status }}"></span>
-        <span class="wm-wu-name" title="{{ wu.domain }}/{{ wu.target or 'general' }}">{{ wu.target or wu.title or "general" }}</span>
-        <span class="wm-wu-cost">{% if wu.usd_cost %}{{ wu.usd_cost | usd2 }}{% endif %}</span>
+      <button type="button" class="wm-wu-item wm-tone-{{ tone }}" data-wu-id="{{ st.id }}"
+              x-on:click="select('{{ st.id }}')" x-bind:aria-current="sel === '{{ st.id }}'">
+        <span class="wm-dot {% if st.status == 'RUNNING' %}wm-pulse{% endif %}" title="{{ st.status }}"></span>
+        <span class="wm-wu-name" title="{{ st.domain }}/{{ st.target or 'general' }} ({{ st.node_key }})">{{ st.target or st.title or st.node_key }}</span>
+        <span class="wm-wu-cost">{% if st.usd_cost %}{{ st.usd_cost | usd2 }}{% endif %}</span>
         <span class="wm-wu-sub">
-          <span class="wm-segbar" aria-label="{{ wu.progress_done }} of {{ wu.progress_total }} stages">
-            {% for st_name in wu.stages %}
+          <span class="wm-segbar" aria-label="{{ st.progress_done }} of {{ st.progress_total }} stages">
+            {% for st_name in st.stages %}
             {% set i = loop.index0 %}
-            <span class="{% if st_name == wu.current_stage_name and wu.status == 'RUNNING' %}is-active{% elif st_name == wu.current_stage_name and wu.status in ['FAILED', 'ESCALATED'] %}is-fail{% elif i < wu.progress_done %}is-done{% endif %}"></span>
+            <span class="{% if st_name == st.current_stage_name and st.status == 'RUNNING' %}is-active{% elif st_name == st.current_stage_name and st.status in ['FAILED', 'ESCALATED'] %}is-fail{% elif i < st.progress_done %}is-done{% endif %}"></span>
             {% endfor %}
           </span>
-          <span>{{ wu.status | lower }}</span>
+          <span>{{ st.status | lower }}</span>
+          {% if st.model %}<span class="wm-wu-badge wm-faint" title="Model{% if st.thinking_level %} ({{ st.thinking_level }}){% endif %}">{{ st.model }}{% if st.thinking_level %} · {{ st.thinking_level }}{% endif %}</span>{% endif %}
+          {% if st.attempt_count > 1 %}<span class="wm-wu-badge" title="{{ st.attempt_count }} execution attempts">{{ st.attempt_count }}x</span>{% endif %}
+          {% if st.troubleshooter_count > 0 %}<span class="wm-wu-badge wm-tone-warn" title="{{ st.troubleshooter_count }} troubleshooter run(s)">TS:{{ st.troubleshooter_count }}</span>{% endif %}
+          {% if st.depends_on %}<span class="wm-wu-badge wm-faint" title="Depends on {{ st.depends_on | join(', ') }}">deps:{{ st.depends_on | length }}</span>{% endif %}
         </span>
       </button>
     </li>
     {% endfor %}
   </ul>
-  {% if not work_units_sorted %}
-  <p class="wm-empty" style="padding-block: 0.9rem;">No work units dispatched yet.</p>
+  {% if not subtasks_sorted %}
+  <p class="wm-empty" style="padding-block: 0.9rem;">No sub-tasks dispatched yet.</p>
   {% endif %}
 </div>

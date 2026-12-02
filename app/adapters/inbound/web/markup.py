@@ -11,7 +11,7 @@ from markdown_it import MarkdownIt
 from markupsafe import Markup, escape
 from pygments import highlight
 from pygments.formatters import HtmlFormatter
-from pygments.lexers import get_lexer_by_name
+from pygments.lexers import get_lexer_by_name, get_lexer_for_filename
 from pygments.util import ClassNotFound
 
 # ---------------------------------------------------------------------------
@@ -207,6 +207,39 @@ def parse_unified_diff(text: Any) -> list[DiffFile]:
     return files
 
 
-def diff_line_html(line: DiffLine) -> Markup:
-    """Escaped line text; whitespace preserved by CSS."""
-    return escape(line.text) if line.text else Markup("&nbsp;")
+@lru_cache(maxsize=128)
+def _lexer_for_path(path: str) -> Any | None:
+    """Resolve a Pygments lexer for a file path with Freeside-specific filename fallbacks."""
+    clean = (path or "").strip()
+    if not clean:
+        return None
+    basename = clean.rsplit("/", 1)[-1].lower()
+    alias: str | None = None
+    if basename == "package.manifest" or basename.endswith(".manifest"):
+        alias = "toml"
+    elif basename in {"justfile", "package.justfile"} or basename.endswith(".just"):
+        alias = "make"
+    elif basename in {".env-example", ".env.example"}:
+        alias = "ini"
+    if alias:
+        try:
+            return get_lexer_by_name(alias, stripnl=False, ensurenl=False)
+        except ClassNotFound:
+            return None
+    try:
+        return get_lexer_for_filename(clean, stripnl=False, ensurenl=False)
+    except ClassNotFound:
+        return None
+
+
+def diff_line_html(line: DiffLine, path: str = "") -> Markup:
+    """Syntax-highlighted (when lexer matches) and escaped diff line HTML."""
+    if not line.text:
+        return Markup("&nbsp;")
+    if line.kind == "meta" or not path:
+        return escape(line.text)
+    lexer = _lexer_for_path(path)
+    if lexer is None:
+        return escape(line.text)
+    highlighted = highlight(line.text, lexer, _CODE_FORMATTER).rstrip("\r\n")
+    return Markup(highlighted) if highlighted else escape(line.text)

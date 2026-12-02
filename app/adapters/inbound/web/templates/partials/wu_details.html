@@ -8,6 +8,8 @@
         <h2>Orchestrator <span class="wm-faint" style="font-weight: 400;">· {{ task.domain or "auto" }}</span></h2>
         <div class="wm-kv">
           {{ ui.status(orchestrator.status) }}
+          {% if orchestrator.model %}<span>Model <strong class="wm-mono">{{ orchestrator.model }}</strong></span>{% endif %}
+          {% if orchestrator.thinking_level %}<span>Thinking <strong class="wm-mono">{{ orchestrator.thinking_level }}</strong></span>{% endif %}
           {% if orchestrator.active_tool %}<span class="wm-chip wm-tone-run"><span class="wm-dot wm-pulse"></span><span class="wm-mono">{{ orchestrator.active_tool }}</span></span>{% endif %}
           <span>Dispatched <strong>{{ orchestrator.dispatched_count }}</strong></span>
           <span>Tools <strong>{{ orchestrator.tool_calls }}</strong></span>
@@ -64,61 +66,139 @@
     {% endif %}
   </article>
   {% endif %}
-  {% for wu in work_units %}
-  {% set tone = wu.status | tone %}
-  <article x-show="sel === '{{ wu.id }}'" x-cloak aria-label="Work unit {{ wu.id }}">
+  {% for st in subtasks %}
+  {% set tone = st.status | tone %}
+  <article x-show="sel === '{{ st.id }}'" x-cloak aria-label="Sub-task {{ st.node_key }}">
     <div class="wm-wu-head">
       <div class="wm-grow">
-        <h2>{{ wu.target or wu.title or "general" }} <span class="wm-faint" style="font-weight: 400;">· {{ wu.domain }}</span></h2>
+        <h2>{{ st.target or st.title or st.node_key }} <span class="wm-faint" style="font-weight: 400;">· {{ st.domain }}</span></h2>
         <div class="wm-kv">
-          {{ ui.status(wu.status) }}
-          <span>Stage <strong>{{ wu.progress_done }}/{{ wu.progress_total }}</strong></span>
-          {% if wu.agent %}<span>Agent <strong class="wm-mono">{{ wu.agent }}</strong></span>{% endif %}
-          <span>Cost <strong>{{ wu.usd_cost | usd }}</strong></span>
-          <span>Tokens <strong>{{ wu.total_tokens | tokens_short }}</strong></span>
-          {% if wu.commit_sha %}<span>Commit <strong class="wm-mono">{{ wu.commit_sha[:8] }}</strong></span>{% endif %}
-          {{ ui.id_chip(wu.id) }}
+          {{ ui.status(st.status) }}
+          <span class="wm-chip wm-mono" title="DAG node key">{{ st.node_key }}</span>
+          <span>Stage <strong>{{ st.progress_done }}/{{ st.progress_total }}</strong></span>
+          {% if st.agent %}<span>Agent <strong class="wm-mono">{{ st.agent }}</strong></span>{% endif %}
+          {% if st.model %}<span>Model <strong class="wm-mono">{{ st.model }}</strong></span>{% endif %}
+          {% if st.thinking_level %}<span>Thinking <strong class="wm-mono">{{ st.thinking_level }}</strong></span>{% endif %}
+          <span>Attempts <strong>{{ st.attempt_count }}</strong></span>
+          <span>Cost <strong>{{ st.usd_cost | usd }}</strong></span>
+          <span>Tokens <strong>{{ st.total_tokens | tokens_short }}</strong></span>
+          {% if st.commit_sha %}<span>Commit <strong class="wm-mono">{{ st.commit_sha[:8] }}</strong></span>{% endif %}
+          {{ ui.id_chip(st.id) }}
         </div>
       </div>
       {% set session_active = is_running or is_queued %}
-      {% set wu_active = session_active or (wu.status == "RUNNING" and task.status.value == "RUNNING") %}
-      {% if not session_active %}
+      {% set st_active = session_active or (st.status == "RUNNING" and task.status.value == "RUNNING") %}
+      {% if not session_active and st.active_work_unit_id %}
       <div class="wm-page-actions">
-        {% set needs_action = wu.status in ["ESCALATED", "FAILED"] %}
-        {% if not wu_active and wu.status != "COMPLETED" %}
+        {% set needs_action = st.status in ["ESCALATED", "FAILED"] %}
+        {% if not st_active and st.status != "COMPLETED" %}
         <button type="button" class="{% if not needs_action %}wm-btn-ghost {% endif %}wm-btn-sm"
-                hx-post="/api/work-units/{{ wu.id }}/resume" hx-target="#work-units-panel" hx-swap="outerHTML"
-                title="Resume from the current stage">{{ ui.icon("play", 13) }} Resume stage</button>
+                hx-post="/api/work-units/{{ st.active_work_unit_id }}/resume" hx-target="#work-units-panel" hx-swap="outerHTML"
+                title="Resume active attempt from current stage">{{ ui.icon("play", 13) }} Resume stage</button>
         {% endif %}
         <button type="button" class="wm-btn-ghost wm-btn-sm" hx-confirm="Restart this work unit from the first stage?"
-                hx-post="/api/work-units/{{ wu.id }}/retry" hx-target="#work-units-panel" hx-swap="outerHTML"
-                title="Restart from stage 0">{{ ui.icon("retry", 13) }} Retry</button>
+                hx-post="/api/work-units/{{ st.active_work_unit_id }}/retry" hx-target="#work-units-panel" hx-swap="outerHTML"
+                title="Restart active attempt from stage 0">{{ ui.icon("retry", 13) }} Retry</button>
       </div>
       {% endif %}
     </div>
 
-    {% if wu.summary %}
-    <p class="wm-section-label">{% if wu.status in ["ESCALATED", "FAILED"] %}Why it stopped{% else %}Latest summary{% endif %}</p>
-    <div class="wm-summary wm-md wm-tone-{{ tone }}">{{ wu.summary | md }}</div>
+    {% if st.depends_on_nodes or st.file_scopes %}
+    <div class="wm-dag-meta">
+      {% if st.depends_on_nodes %}
+      <div class="wm-dag-meta-row">
+        <span class="wm-faint wm-small">Depends on:</span>
+        {% for dep in st.depends_on_nodes %}
+        {% set dep_tone = dep.status | tone %}
+        <button type="button" class="wm-chip wm-dag-dep-chip wm-tone-{{ dep_tone }}"
+                x-on:click="select('{{ dep.id }}')" title="{{ dep.title }} ({{ dep.status }})">
+          <span class="wm-dot"></span>
+          <span class="wm-mono">{{ dep.node_key }}</span>
+          <span class="wm-faint">{{ dep.status | lower }}</span>
+        </button>
+        {% endfor %}
+      </div>
+      {% endif %}
+      {% if st.file_scopes %}
+      <div class="wm-dag-meta-row">
+        <span class="wm-faint wm-small">Scope:</span>
+        {% for sc in st.file_scopes %}
+        <span class="wm-chip wm-mono">{{ sc }}</span>
+        {% endfor %}
+      </div>
+      {% endif %}
+    </div>
     {% endif %}
 
-    <p class="wm-section-label">Pipeline</p>
+    {% if st.summary %}
+    <p class="wm-section-label">{% if st.status in ["ESCALATED", "FAILED"] %}Why it stopped{% else %}Latest summary{% endif %}</p>
+    <div class="wm-summary wm-md wm-tone-{{ tone }}">{{ st.summary | md }}</div>
+    {% elif not st.attempts and st.depends_on_nodes %}
+    <div class="wm-summary wm-tone-{{ tone }}">Waiting on upstream dependencies: {{ st.depends_on | join(", ") }}</div>
+    {% endif %}
+
+    <p class="wm-section-label">Pipeline{% if st.active_work_unit_id %} <span class="wm-faint wm-mono" style="font-weight: 400;">({{ st.active_work_unit_id }})</span>{% endif %}</p>
     <ol class="wm-timeline">
-      {% for st_name in wu.stages %}
+      {% for st_name in st.stages %}
       {% set i = loop.index0 %}
-      {% set state = "is-active" if st_name == wu.current_stage_name and wu.status == "RUNNING"
-         else ("is-fail" if st_name == wu.current_stage_name and wu.status in ["FAILED", "ESCALATED"]
-         else ("is-done" if i < wu.progress_done else ("is-current" if st_name == wu.current_stage_name else "is-pending"))) %}
+      {% set state = "is-active" if st_name == st.current_stage_name and st.status == "RUNNING"
+         else ("is-fail" if st_name == st.current_stage_name and st.status in ["FAILED", "ESCALATED"]
+         else ("is-done" if i < st.progress_done else ("is-current" if st_name == st.current_stage_name else "is-pending"))) %}
       <li class="{{ state }}">
         <span class="wm-tl-dot"></span>
         <span class="wm-mono">{{ st_name }}</span>
         <span class="wm-tl-meta">
-          {% if wu.gate_attempts.get(st_name) %}{{ wu.gate_attempts[st_name] }} retr{{ "y" if wu.gate_attempts[st_name] == 1 else "ies" }} · {% endif %}
-          {{ {"is-active": "running", "is-fail": wu.status | lower, "is-done": "done", "is-current": "next", "is-pending": ""}[state] }}
+          {% if st.gate_attempts.get(st_name) %}{{ st.gate_attempts[st_name] }} retr{{ "y" if st.gate_attempts[st_name] == 1 else "ies" }} · {% endif %}
+          {{ {"is-active": "running", "is-fail": st.status | lower, "is-done": "done", "is-current": "next", "is-pending": ""}[state] }}
         </span>
       </li>
       {% endfor %}
     </ol>
+
+    {% if st.attempts %}
+    <p class="wm-section-label">Execution attempts ({{ st.attempts | length }})</p>
+    <ul class="wm-attempt-list">
+      {% for att in st.attempts %}
+      {% set att_tone = att.status | tone %}
+      <li class="wm-attempt-item wm-tone-{{ att_tone }}">
+        <div class="wm-attempt-head">
+          <span class="wm-dot"></span>
+          <strong class="wm-mono">#{{ att.attempt }}</strong>
+          <span class="wm-chip">{{ att.kind }}</span>
+          {{ ui.status(att.status) }}
+          {% if att.model %}<span class="wm-mono wm-faint">{{ att.model }}{% if att.thinking_level %} ({{ att.thinking_level }}){% endif %}</span>{% endif %}
+          <span class="wm-mono wm-faint">{{ att.id }}</span>
+          {% if att.commit_sha %}<span class="wm-mono wm-faint">{{ att.commit_sha[:7] }}</span>{% endif %}
+          <span class="wm-grow"></span>
+          <span class="wm-mono wm-small">{{ att.usd_cost | usd2 }} · {{ att.total_tokens | tokens_short }} tok</span>
+        </div>
+        {% if att.summary %}
+        <div class="wm-attempt-summary wm-small">{{ att.summary | compact(220) }}</div>
+        {% endif %}
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+
+    {% if st.troubleshooter_runs %}
+    <p class="wm-section-label">Out-of-DAG Troubleshooter runs ({{ st.troubleshooter_runs | length }})</p>
+    <ul class="wm-ts-list">
+      {% for ts in st.troubleshooter_runs %}
+      <li class="wm-ts-item">
+        <div class="wm-attempt-head">
+          <span class="wm-mono"><strong>{{ ts.role }}</strong> <span class="wm-faint">({{ ts.model }})</span></span>
+          {{ ui.status(ts.status) }}
+          <span class="wm-mono wm-faint">{{ ts.work_unit_id }}</span>
+          <span class="wm-grow"></span>
+          <span class="wm-mono wm-small">{{ ts.usd_cost | usd2 }} · {{ ts.total_tokens | tokens_short }} tok</span>
+        </div>
+        {% if ts.summary %}
+        <div class="wm-attempt-summary wm-small">{{ ts.summary | compact(280) }}</div>
+        {% endif %}
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
   </article>
   {% endfor %}
 </div>

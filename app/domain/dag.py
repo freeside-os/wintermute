@@ -1,0 +1,263 @@
+"""Pure DAG validation, topological sorting, and scope exclusivity checks."""
+
+from __future__ import annotations
+
+from collections import deque
+from collections.abc import Sequence
+
+from app.domain.models import DagNode
+
+
+class DagValidationError(ValueError):
+    """Raised when a submitted WorkUnit DAG fails structural or scope validation."""
+
+    def __init__(self, errors: Sequence[str]) -> None:
+        self.errors = [str(e).strip() for e in errors if str(e).strip()]
+        summary = "DAG validation failed:\n- " + "\n- ".join(self.errors)
+        super().__init__(summary)
+
+
+def normalize_file_scope(path: str, domain: str = "") -> str:
+    """Normalize a relative file/directory scope within `domain`, rejecting `..` traversal."""
+    cleaned = str(path or "").strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.strip("/")
+    if not cleaned:
+        return ""
+    parts = [p for p in cleaned.split("/") if p and p != "."]
+    if any(p == ".." for p in parts):
+        raise ValueError(f"Invalid file scope '{path}': parent traversal ('..') is not allowed.")
+    clean_domain = (domain or "").strip().strip("/")
+    if clean_domain and parts and parts[0] == clean_domain:
+        parts = parts[1:]
+    return "/".join(parts)
+
+
+def _normalize_package_target(target: str | None) -> str | None:
+    if target is None:
+        return None
+    cleaned = str(target).strip().strip("/")
+    if not cleaned:
+        return None
+    if cleaned.startswith("packages/"):
+        cleaned = cleaned[len("packages/") :].strip("/")
+    for suffix in ("/package.manifest", "/package.justfile", "/README.md"):
+        if cleaned.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)].strip("/")
+    return cleaned or None
+
+
+def file_scopes_overlap(scopes_a: Sequence[str], scopes_b: Sequence[str]) -> bool:
+    """Return True if any normalized path in `scopes_a` equals or nests with any in `scopes_b`."""
+    for pa in scopes_a:
+        if not pa:
+            continue
+        for pb in scopes_b:
+            if not pb:
+                continue
+            if pa == pb or pa.startswith(f"{pb}/") or pb.startswith(f"{pa}/"):
+                return True
+    return False
+
+
+def scopes_overlap(a: DagNode, b: DagNode) -> bool:
+    """Return True if two DagNodes have overlapping domain/repo or file scopes."""
+    dom_a = (a.domain or "").strip()
+    dom_b = (b.domain or "").strip()
+    if dom_a != dom_b:
+        return False
+
+    norm_a = [p for p in (normalize_file_scope(s, dom_a) for s in a.file_scopes) if p]
+    norm_b = [p for p in (normalize_file_scope(s, dom_b) for s in b.file_scopes) if p]
+
+    if norm_a and norm_b:
+        return file_scopes_overlap(norm_a, norm_b)
+
+    if dom_a == "packages":
+        tgt_a = _normalize_package_target(a.target)
+        tgt_b = _normalize_package_target(b.target)
+        if tgt_a and tgt_b:
+            if tgt_a == tgt_b:
+                return True
+            if norm_a:
+                return file_scopes_overlap(norm_a, [tgt_b])
+            if norm_b:
+                return file_scopes_overlap([tgt_a], norm_b)
+            return False
+        if tgt_a and norm_b:
+            return file_scopes_overlap([tgt_a], norm_b)
+        if tgt_b and norm_a:
+            return file_scopes_overlap(norm_a, [tgt_b])
+        return True
+
+    # Repo-wide scope (empty file_scopes) overlaps with anything in the same domain.
+    return True
+
+
+def _format_scope_desc(node: DagNode) -> str:
+    parts = [node.domain]
+    if node.target:
+        parts.append(f"target={node.target}")
+    if node.file_scopes:
+        parts.append(f"file_scopes={node.file_scopes}")
+    return ", ".join(parts)
+
+
+def validate_dag(
+    nodes: Sequence[DagNode],
+    *,
+    known_domains: Sequence[str] | None = None,
+) -> list[DagNode]:
+    """Validate DAG structure, topological acyclicity, and parallel scope exclusivity.
+
+    Returns the nodes sorted in deterministic topological order (preserving submission
+    order for ties). Raises `DagValidationError` on any violation.
+    """
+    if not nodes:
+        raise DagValidationError(["DAG must contain at least one node."])
+
+    errors: list[str] = []
+    known_domain_set = {d.strip() for d in known_domains if d.strip()} if known_domains else None
+    by_key: dict[str, DagNode] = {}
+    order_index: dict[str, int] = {}
+
+    for idx, node in enumerate(nodes):
+        key = (node.node_key or "").strip()
+        if not key:
+            errors.append(f"Node at index {idx} is missing a non-empty 'node_key'.")
+            continue
+        if key in by_key:
+            errors.append(f"Duplicate node_key '{key}'.")
+            continue
+        by_key[key] = node
+        order_index[key] = idx
+
+        dom = (node.domain or "").strip()
+        if not dom:
+            errors.append(f"Node '{key}' is missing a non-empty 'domain'.")
+        elif known_domain_set is not None and dom not in known_domain_set:
+            errors.append(
+                f"Node '{key}' has unknown domain '{dom}' (expected one of: {', '.join(sorted(known_domain_set))})."
+            )
+
+        for raw_scope in node.file_scopes:
+            try:
+                normalize_file_scope(raw_scope, dom)
+            except ValueError as exc:
+                errors.append(f"Node '{key}': {exc}")
+
+    # Validate depends_on edges
+    adj: dict[str, list[str]] = {k: [] for k in by_key}
+    in_degree: dict[str, int] = {k: 0 for k in by_key}
+    for key, node in by_key.items():
+        seen_deps: set[str] = set()
+        for dep in node.depends_on:
+            dep_key = (dep or "").strip()
+            if not dep_key:
+                errors.append(f"Node '{key}' contains an empty depends_on entry.")
+                continue
+            if dep_key == key:
+                errors.append(f"Node '{key}' cannot depend on itself.")
+                continue
+            if dep_key not in by_key:
+                errors.append(f"Node '{key}' depends on missing node '{dep_key}'.")
+                continue
+            if dep_key in seen_deps:
+                continue
+            seen_deps.add(dep_key)
+            adj[dep_key].append(key)
+            in_degree[key] += 1
+
+    if errors:
+        raise DagValidationError(errors)
+
+    # Kahn's algorithm with deterministic tie-breaking by submission order
+    ready = deque(
+        sorted((k for k, deg in in_degree.items() if deg == 0), key=lambda k: order_index[k])
+    )
+    ordered_keys: list[str] = []
+    remaining_in = dict(in_degree)
+    while ready:
+        curr = ready.popleft()
+        ordered_keys.append(curr)
+        newly_ready = []
+        for nxt in adj[curr]:
+            remaining_in[nxt] -= 1
+            if remaining_in[nxt] == 0:
+                newly_ready.append(nxt)
+        if newly_ready:
+            # Merge into ready queue maintaining submission-order determinism
+            merged = sorted([*ready, *newly_ready], key=lambda k: order_index[k])
+            ready = deque(merged)
+
+    if len(ordered_keys) != len(by_key):
+        cyclic = sorted(set(by_key) - set(ordered_keys), key=lambda k: order_index[k])
+        errors.append(f"Cycle detected involving node(s): {', '.join(cyclic)}.")
+        raise DagValidationError(errors)
+
+    # Transitive ancestors for reachability (dependency path check)
+    ancestors: dict[str, set[str]] = {k: set() for k in ordered_keys}
+    for k in ordered_keys:
+        node = by_key[k]
+        for dep in node.depends_on:
+            dep_key = dep.strip()
+            ancestors[k].add(dep_key)
+            ancestors[k].update(ancestors[dep_key])
+
+    # Scope exclusivity for all parallelizable pairs (neither is an ancestor of the other)
+    for i, ka in enumerate(ordered_keys):
+        na = by_key[ka]
+        for kb in ordered_keys[i + 1 :]:
+            if ka in ancestors[kb] or kb in ancestors[ka]:
+                continue
+            nb = by_key[kb]
+            if scopes_overlap(na, nb):
+                errors.append(
+                    f"Scope conflict between parallelizable nodes '{ka}' ({_format_scope_desc(na)}) "
+                    f"and '{kb}' ({_format_scope_desc(nb)}): add a 'depends_on' edge or narrow 'file_scopes'."
+                )
+
+    if errors:
+        raise DagValidationError(errors)
+
+    return [by_key[k] for k in ordered_keys]
+
+
+def compute_ready_nodes(
+    nodes: Sequence[DagNode],
+    *,
+    completed_keys: set[str],
+    active_keys: set[str],
+    failed_keys: set[str],
+) -> list[DagNode]:
+    """Return nodes whose dependencies are all in `completed_keys` and are not active/done/failed."""
+    excluded = completed_keys | active_keys | failed_keys
+    ready: list[DagNode] = []
+    for node in nodes:
+        if node.node_key in excluded:
+            continue
+        if all(dep in completed_keys for dep in node.depends_on):
+            ready.append(node)
+    return ready
+
+
+def compute_blocked_downstream(
+    nodes: Sequence[DagNode],
+    *,
+    failed_keys: set[str],
+) -> set[str]:
+    """Return all node_keys that transitively depend on any node in `failed_keys`."""
+    if not failed_keys:
+        return set()
+    blocked: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for node in nodes:
+            if node.node_key in failed_keys or node.node_key in blocked:
+                continue
+            if any(dep in failed_keys or dep in blocked for dep in node.depends_on):
+                blocked.add(node.node_key)
+                changed = True
+    return blocked

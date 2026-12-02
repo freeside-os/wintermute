@@ -114,6 +114,26 @@ class PipelineTemplate:
 
 
 @dataclass(slots=True)
+class DagNode:
+    id: str
+    task_id: str
+    node_key: str
+    title: str
+    domain: str
+    target: str | None = None
+    file_scopes: list[str] = field(default_factory=list)
+    depends_on: list[str] = field(default_factory=list)
+    pipeline_template: str = ""
+    complexity: str = "simple"
+    skills: list[str] = field(default_factory=list)
+    prompt: str = ""
+    status: str = "PENDING"
+    active_work_unit_id: str | None = None
+    created_at: str = field(default_factory=utcnow_iso)
+    updated_at: str = field(default_factory=utcnow_iso)
+
+
+@dataclass(slots=True)
 class WorkUnit:
     id: str
     task_id: str
@@ -132,6 +152,10 @@ class WorkUnit:
     commit_sha: str | None = None
     status: str = "PENDING"
     summary: str = ""
+    dag_node_id: str | None = None
+    attempt: int = 1
+    kind: str = "execution"
+    replaces_work_unit_id: str | None = None
 
 
 @dataclass(slots=True)
