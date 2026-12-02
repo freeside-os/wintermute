@@ -165,7 +165,13 @@ async def test_parallel_work_unit_fanout_serialized_commits_and_atomic_costs(tmp
         check=True,
     )
 
+    import dataclasses
+
     cfg = _make_cfg(tmp_path, max_concurrent_tasks=2, max_subagents=2)
+    cfg = dataclasses.replace(
+        cfg,
+        pipeline=dataclasses.replace(cfg.pipeline, in_turn_orchestration=False),
+    )
     concurrent_stages = 0
     max_concurrent_stages = 0
 

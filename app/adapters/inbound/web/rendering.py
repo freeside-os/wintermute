@@ -140,7 +140,7 @@ def _fmt_ago(value: Any, now: datetime | None = None) -> str:
     return str(value)[:10]
 
 
-_NOISE_EVENTS = {"COST_TICK", "SCHEDULER_UPDATE", "STARTUP_RECONCILED"}
+_NOISE_EVENTS = {"COST_TICK", "LIVE_USAGE_TICK", "SCHEDULER_UPDATE", "STARTUP_RECONCILED"}
 _ERROR_MARKERS = ("FAIL", "ERROR", "ESCALAT", "REJECT", "BLOCKED")
 _FLOW_PREFIXES = (
     "STAGE_", "GATE_", "WORK_UNIT_", "TASK_", "READY_", "REVIEW_", "BUDGET_", "PAUSED",

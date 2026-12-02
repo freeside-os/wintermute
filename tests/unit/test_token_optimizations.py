@@ -42,12 +42,18 @@ def test_compact_diff_output_keeps_headers_and_respects_budget():
 
 @pytest.mark.asyncio
 async def test_just_synthesizer_compacts_output_and_scopes_escalate_tool(tmp_path: Path):
+    import dataclasses
+
     from app.adapters.outbound.just_synthesizer import JustToolSynthesizer
 
     repo_root = Path(__file__).resolve().parents[3]
     cfg = load_config(
         workspace_root=tmp_path,
         default_toml_path=repo_root / "wintermute" / "wintermute.toml",
+    )
+    cfg = dataclasses.replace(
+        cfg,
+        pipeline=dataclasses.replace(cfg.pipeline, in_turn_orchestration=False),
     )
 
     def _dump(_ws: Path) -> dict[str, Any]:
@@ -80,6 +86,8 @@ async def test_just_synthesizer_compacts_output_and_scopes_escalate_tool(tmp_pat
 
 
 def test_harness_thinking_override_compaction_and_conversation_isolation(tmp_path: Path):
+    import dataclasses
+
     from google.antigravity import types
 
     from app.adapters.outbound.antigravity_harness import AntigravityHarnessAdapter
@@ -88,6 +96,10 @@ def test_harness_thinking_override_compaction_and_conversation_isolation(tmp_pat
     cfg = load_config(
         workspace_root=tmp_path,
         default_toml_path=repo_root / "wintermute" / "wintermute.toml",
+    )
+    cfg = dataclasses.replace(
+        cfg,
+        pipeline=dataclasses.replace(cfg.pipeline, in_turn_orchestration=False),
     )
     harness = AntigravityHarnessAdapter(config=cfg)
 
@@ -139,6 +151,8 @@ def test_harness_thinking_override_compaction_and_conversation_isolation(tmp_pat
 
 @pytest.mark.asyncio
 async def test_pipeline_isolates_stage_conversation_and_scales_prime_limit(tmp_path: Path):
+    import dataclasses
+
     from app.adapters.outbound.antigravity_harness import AntigravityHarnessAdapter
     from app.adapters.outbound.just_synthesizer import JustToolSynthesizer
     from app.adapters.outbound.pricing_catalog import PricingCatalogAdapter
@@ -152,6 +166,10 @@ async def test_pipeline_isolates_stage_conversation_and_scales_prime_limit(tmp_p
     cfg = load_config(
         workspace_root=tmp_path,
         default_toml_path=repo_root / "wintermute" / "wintermute.toml",
+    )
+    cfg = dataclasses.replace(
+        cfg,
+        pipeline=dataclasses.replace(cfg.pipeline, in_turn_orchestration=False),
     )
     storage = SQLiteStorageAdapter(db_path=tmp_path / "wm.db")
     await storage.initialize()
@@ -261,6 +279,8 @@ async def test_pipeline_isolates_stage_conversation_and_scales_prime_limit(tmp_p
 
 @pytest.mark.asyncio
 async def test_coordinator_escalate_and_pipeline_escalation_thinking_levels(tmp_path: Path):
+    import dataclasses
+
     from app.adapters.outbound.sqlite_storage import SQLiteStorageAdapter
     from app.application.ports import StageTurnResult
     from app.bootstrap.container import build_container
@@ -269,6 +289,10 @@ async def test_coordinator_escalate_and_pipeline_escalation_thinking_levels(tmp_
     cfg = load_config(
         workspace_root=tmp_path,
         default_toml_path=repo_root / "wintermute" / "wintermute.toml",
+    )
+    cfg = dataclasses.replace(
+        cfg,
+        pipeline=dataclasses.replace(cfg.pipeline, in_turn_orchestration=False),
     )
     storage = SQLiteStorageAdapter(db_path=tmp_path / "wm.db")
     await storage.initialize()
@@ -342,6 +366,8 @@ async def test_coordinator_escalate_and_pipeline_escalation_thinking_levels(tmp_
 async def test_tech_lead_resolve_work_unit_confirms_noop_and_coordinator_ledger(
     tmp_path: Path,
 ):
+    import dataclasses
+
     from app.adapters.outbound.sqlite_storage import SQLiteStorageAdapter
     from app.application.ports import StageTurnResult
     from app.bootstrap.container import build_container
@@ -351,6 +377,10 @@ async def test_tech_lead_resolve_work_unit_confirms_noop_and_coordinator_ledger(
     cfg = load_config(
         workspace_root=tmp_path,
         default_toml_path=repo_root / "wintermute" / "wintermute.toml",
+    )
+    cfg = dataclasses.replace(
+        cfg,
+        pipeline=dataclasses.replace(cfg.pipeline, in_turn_orchestration=False),
     )
     storage = SQLiteStorageAdapter(db_path=tmp_path / "wm.db")
     await storage.initialize()
@@ -442,6 +472,8 @@ async def test_tech_lead_resolve_work_unit_confirms_noop_and_coordinator_ledger(
 async def test_resolve_work_unit_guardrails_and_dirty_worktree_ledger(
     tmp_path: Path,
 ) -> None:
+    import dataclasses
+
     from app.adapters.outbound.sqlite_storage import SQLiteStorageAdapter
     from app.application.session_runner_service import format_work_unit_ledger
     from app.bootstrap.container import build_container
@@ -451,6 +483,10 @@ async def test_resolve_work_unit_guardrails_and_dirty_worktree_ledger(
     cfg = load_config(
         workspace_root=tmp_path,
         default_toml_path=repo_root / "wintermute" / "wintermute.toml",
+    )
+    cfg = dataclasses.replace(
+        cfg,
+        pipeline=dataclasses.replace(cfg.pipeline, in_turn_orchestration=False),
     )
     container = build_container(config=cfg, feed_fetcher=lambda _u: {})
     await container.initialize()

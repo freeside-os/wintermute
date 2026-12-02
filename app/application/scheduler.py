@@ -158,6 +158,9 @@ class SessionScheduler:
     _task_options: dict[str, dict[str, Any]] = field(
         default_factory=dict, init=False, repr=False
     )
+    _live_metrics: dict[str, dict[str, Any]] = field(
+        default_factory=dict, init=False, repr=False
+    )
     _pause_requested: set[str] = field(default_factory=set, init=False, repr=False)
     _cancel_requested: set[str] = field(default_factory=set, init=False, repr=False)
     _workers: list[asyncio.Task[Any]] = field(
@@ -297,8 +300,88 @@ class SessionScheduler:
             self.get_status(),
         )
 
+    def get_live_metrics(self, task_id: str) -> dict[str, Any]:
+        entry = self._live_metrics.get(task_id)
+        if not entry:
+            return {
+                "inflight_usage": {},
+                "orch_tool_calls": 0,
+                "active_tool": "",
+                "wu_tool_calls": {},
+            }
+        return {
+            "inflight_usage": {k: dict(v) for k, v in entry["inflight_usage"].items()},
+            "orch_tool_calls": int(entry["orch_tool_calls"]),
+            "active_tool": str(entry["active_tool"]),
+            "wu_tool_calls": dict(entry["wu_tool_calls"]),
+        }
+
+    def _ensure_live_metrics(self, task_id: str) -> dict[str, Any]:
+        entry = self._live_metrics.get(task_id)
+        if entry is None:
+            entry = {
+                "inflight_usage": {},
+                "orch_tool_calls": 0,
+                "active_tool": "",
+                "wu_tool_calls": {},
+            }
+            self._live_metrics[task_id] = entry
+        return entry
+
     def _make_event_callback(self, task_id: str) -> EventCallback:
         def _cb(event_type: str, payload: dict[str, Any]) -> None:
+            if event_type == "TOOL_CALL_STARTED":
+                live = self._ensure_live_metrics(task_id)
+                tool = str(payload.get("tool") or "unknown")
+                args = str(payload.get("args") or "").strip()
+                role = str(payload.get("role") or "agent")
+                wu_id = payload.get("work_unit_id")
+                summary = f"{tool}({args})" if args else tool
+                if wu_id:
+                    wu_key = str(wu_id)
+                    live["wu_tool_calls"][wu_key] = live["wu_tool_calls"].get(wu_key, 0) + 1
+                else:
+                    live["orch_tool_calls"] = int(live["orch_tool_calls"]) + 1
+                    live["active_tool"] = summary
+                with contextlib.suppress(RuntimeError):
+                    asyncio.get_running_loop().create_task(
+                        self.storage.append_event(
+                            TaskEvent(
+                                id=new_id("evt"),
+                                task_id=task_id,
+                                source=role,
+                                event_type="TOOL_CALL_STARTED",
+                                content=summary,
+                                metadata={
+                                    "tool": tool,
+                                    "role": role,
+                                    "work_unit_id": wu_id,
+                                },
+                            )
+                        )
+                    )
+            elif event_type == "LIVE_USAGE_TICK":
+                live = self._ensure_live_metrics(task_id)
+                key = str(
+                    payload.get("turn_id")
+                    or f"{payload.get('work_unit_id') or 'orch'}:{payload.get('role') or 'agent'}"
+                )
+                live["inflight_usage"][key] = dict(payload)
+            elif event_type == "COST_TICK":
+                live = self._live_metrics.get(task_id)
+                if live is not None:
+                    wu_id = payload.get("work_unit_id")
+                    role = str(payload.get("role") or "")
+                    stale_keys = [
+                        k
+                        for k, v in live["inflight_usage"].items()
+                        if v.get("work_unit_id") == wu_id and str(v.get("role") or "") == role
+                    ]
+                    for k in stale_keys:
+                        live["inflight_usage"].pop(k, None)
+                    if wu_id is None:
+                        live["active_tool"] = ""
+
             if event_type not in _PERSISTED_EVENT_TYPES:
                 self.event_bus.publish(task_id, event_type, payload)
 
@@ -1050,6 +1133,9 @@ class SessionScheduler:
                     await runner_task
             finally:
                 self._running_tasks.pop(job.task_id, None)
+                if job.task_id in self._live_metrics:
+                    self._live_metrics[job.task_id]["inflight_usage"].clear()
+                    self._live_metrics[job.task_id]["active_tool"] = ""
                 with contextlib.suppress(Exception):
                     await self._maybe_drain_pending_followup(job.task_id)
                 self._emit_scheduler_update(job.task_id)

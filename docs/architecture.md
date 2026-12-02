@@ -78,7 +78,7 @@ graph TD
 | [app/domain/cost.py](../app/domain/cost.py) | Domain | `TokenUsage` math, `ModelPricing.calculate_usd()`, `CostLedgerEntry`, `BudgetPolicy`, `BudgetVerdict`, and offline `compute_deterministic_embedding()`. |
 | [app/domain/text_compaction.py](../app/domain/text_compaction.py) | Domain | `compact_command_output()` and `compact_diff_output()` — trims noisy logs/diffs while preserving headers, compiler/test error lines, and tails. |
 | [app/application/ports.py](../app/application/ports.py) | Application | `@runtime_checkable` `Protocol` interfaces (`AgentHarnessPort`, `StoragePort`, `PricingCatalogPort`, `WorktreePort`, `JustToolProviderPort`) and callback types. |
-| [app/application/session_runner_service.py](../app/application/session_runner_service.py) | Application | Prompt classification, **Swarm-Path** (`coordinator` -> `tech_lead` -> `WorkUnit`s) vs. **Fast-Path** routing, parallel `WorkUnit` fan-out (`mode="multi"`), `READY_FOR_REVIEW` / `approve_and_land`, guarded escalation recovery, and session management. |
+| [app/application/session_runner_service.py](../app/application/session_runner_service.py) | Application | Prompt classification, **Live In-Turn Orchestration** (`pipeline.in_turn_orchestration = true`, inline `WorkUnit`/DAG execution with per-scope concurrency locks, in-turn escalation recovery, `READY_FOR_REVIEW` -> `approve_session`), live progress callbacks (`update_focus` / `update_steps`), and legacy queue-and-exit fallback (`in_turn_orchestration = false`). |
 | [app/application/scheduler.py](../app/application/scheduler.py) | Application | `SessionScheduler` enforcing `max_concurrent_tasks`, async HITL `WAITING_FOR_INPUT` futures, pause/resume/cancel, startup reconciliation, WAL checkpointing, and `active_server_lease` heartbeats. |
 | [app/application/event_bus.py](../app/application/event_bus.py) | Application | Bounded-queue in-process pub/sub `EventBus` bridging SQLite-persisted `TaskEvent` sequence IDs and live SSE frames. |
 | [app/application/pipeline.py](../app/application/pipeline.py) | Application | `WorkUnitPipelineEngine` state machine executing `agent`, `gate`, and `commit` stages with `@hooks.stop` edit verification and pre-commit guards. |
@@ -101,15 +101,19 @@ graph TD
 
 ## 2. Request & Pipeline Execution Flows
 
-### 2.1 Swarm-Path vs. Fast-Path Routing (`SessionRunnerService`)
+### 2.1 Live In-Turn Orchestration vs. Fast-Path Routing (`SessionRunnerService`)
+
+When `pipeline.in_turn_orchestration = true` (default in [wintermute.toml](../wintermute.toml)), the Root Orchestrator (`orchestrator`) stays live in-loop across dispatch, recovery, and completion:
+- **Live Progress & Read-Only Fan-Out:** `orchestrator` can update Mission Control via `update_focus` / `update_steps` (`ORCHESTRATOR_FOCUS` / `ORCHESTRATOR_STEPS` SSE events) and run parallel read-only investigations via `run_workflow` (`type_name="researcher"`). `_guard_run_workflow` enforces `workspace="inherit"` so [worktree_manager.py](../app/adapters/outbound/worktree_manager.py) remains the sole owner of multi-repo session worktrees.
+- **Inline Gated Execution & Scope Exclusivity:** `dispatch_work_unit`, `dispatch_work_units`, and `submit_work_unit_dag` run `WorkUnitPipelineEngine` inline and return structured outcomes to `orchestrator` in the same turn. `submit_work_unit_dag` enforces `validate_dag()` (`file_scopes_overlap` + repo/target exclusivity), while parallel `dispatch_work_unit` / batch calls serialize on overlapping scopes via `_scope_lock_key(domain, target)`.
+- **In-Turn Recovery & Review Lifecycle:** If a `WorkUnit` escalates, `orchestrator` can call `dispatch_troubleshooter`, `retry_work_unit`, `replace_work_unit`, `resolve_work_unit`, or `commit_verified_work_unit` in the same turn, then call `complete_session` (transitioning modified repos to `READY_FOR_REVIEW` for explicit user approval via `approve_session`).
 
 ```mermaid
 sequenceDiagram
     actor User
-    participant CLI as Inbound CLI / REPL
+    participant CLI as Inbound CLI / REPL / Web
     participant SAS as SessionRunnerService
-    participant Coord as Coordinator (hydrogen, low)
-    participant Lead as Tech Lead (neon, high)
+    participant Orch as Orchestrator (neon, medium)
     participant Engine as WorkUnitPipelineEngine
 
     User->>CLI: Prompt (or /command)
@@ -118,28 +122,27 @@ sequenceDiagram
     alt Fast-Path (--fast-path, /fast-path on, or "fast_path:" prefix)
         SAS->>Engine: execute_work_unit(WorkUnit)
         Engine-->>SAS: PipelineRunResult
-    else Default Swarm-Path
-        SAS->>Coord: _run_coordinator_turn() (persisted conversation_id)
-        alt Conversational Q&A / Inspection
-            Coord-->>SAS: Direct response (0 WorkUnits)
-        else Single-Unit Dispatch
-            Coord->>SAS: dispatch_work_unit(..., fast_path=True)
-            SAS->>Engine: execute_work_unit(WorkUnit)
-        else Complex Multi-Repo / Ambiguous Ask
-            Coord->>Lead: escalate_to_tech_lead(brief, domain, target)
-            Lead->>SAS: dispatch_work_unit(...) [1..N WorkUnits]
-            loop Each queued WorkUnit
-                SAS->>Engine: execute_work_unit(WorkUnit)
-                alt Stage-Gate Escalation
-                    Engine-->>SAS: escalated_to_tech_lead = True
-                    SAS->>Lead: _run_tech_lead_escalation() (thinking="high")
-                    Lead->>SAS: Optional recovery WorkUnits
-                end
+    else Live In-Turn Orchestration (default)
+        SAS->>Orch: _run_orchestrator_turn() (persisted conversation_id)
+        opt Read-Only Fan-Out
+            Orch->>Orch: run_workflow(researcher, workspace="inherit")
+        end
+        alt Conversational Q&A / Plan Mode Proposal
+            Orch-->>SAS: Direct response / ask_question (0 WorkUnits)
+        else Inline WorkUnit / Batch / DAG Dispatch
+            Orch->>SAS: dispatch_work_unit / dispatch_work_units / submit_work_unit_dag
+            SAS->>Engine: execute gated pipeline(s) (scope-locked)
+            Engine-->>SAS: PipelineRunResult(s)
+            SAS-->>Orch: Structured outcome ledger
+            opt In-Turn Escalation Recovery
+                Orch->>SAS: dispatch_troubleshooter / retry_work_unit / replace_work_unit
+                SAS-->>Orch: Recovery outcome
             end
+            Orch->>SAS: complete_session(...) -> READY_FOR_REVIEW
         end
     end
     SAS-->>CLI: SessionRunResult
-    CLI-->>User: Render Pipeline Stepper, Summary & Cost Panel
+    CLI-->>User: Render Checklist, Ledger, Review Drawer & Cost Panel
 ```
 
 ### 2.2 Stage-Gate Pipeline State Machine (`WorkUnitPipelineEngine`)

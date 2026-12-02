@@ -105,6 +105,7 @@ model_output_max_retries = 4
 [pipeline]
 enable_fast_path = false
 review_gate = false
+in_turn_orchestration = true
 default_template = "standard_change"
 
 [pipeline.domain_defaults]

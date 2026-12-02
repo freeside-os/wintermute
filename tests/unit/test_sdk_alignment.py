@@ -15,6 +15,7 @@ from google.antigravity.hooks import policy
 from app.adapters.outbound.antigravity_harness import (
     AntigravityHarnessAdapter,
     build_question_hook_result,
+    validate_run_workflow_args,
 )
 from app.adapters.outbound.just_synthesizer import JustToolSynthesizer
 from app.adapters.outbound.pricing_catalog import PricingCatalogAdapter
@@ -160,6 +161,61 @@ def test_coordinator_subagent_config_wires_researcher_tools_skills_and_policies(
         p.tool == "run_command" and p.decision == policy.Decision.ASK_USER
         for p in sdk_cfg.policies
     )
+
+    # Orchestrator enables read-only run_workflow while keeping write/exec tools denied
+    orch_enabled = set(sdk_cfg.capabilities.enabled_tools or ())
+    assert types.BuiltinTools.RUN_WORKFLOW in orch_enabled
+    assert types.BuiltinTools.EDIT_FILE not in orch_enabled
+    assert types.BuiltinTools.CREATE_FILE not in orch_enabled
+    assert {"edit_file", "create_file", "run_command"}.issubset(deny_tools)
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_run_workflow_guard_rejects_worktree_isolation_and_budget_pause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, _ = _repo_cfg(tmp_path)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-xyz")
+    harness = AntigravityHarnessAdapter(config=cfg)
+    budget_paused = False
+
+    sdk_cfg = harness.build_sdk_agent_config(
+        role=AgentRole.ORCHESTRATOR,
+        tools=[],
+        worktree_path=str(tmp_path),
+        is_budget_paused=lambda: budget_paused,
+    )
+    assert validate_run_workflow_args({"Script": "await agent('x', workspace='inherit')"}) is None
+    assert validate_run_workflow_args({"Script": "await agent('x', workspace='branch')"}) is not None
+    assert validate_run_workflow_args({"Script": 'await agent("x", workspace="share")'}) is not None
+
+    script_file = tmp_path / "wf.py"
+    script_file.write_text("await agent('x', workspace='branch')\n", encoding="utf-8")
+    assert validate_run_workflow_args({"ScriptPath": "wf.py"}, worktree_path=str(tmp_path)) is not None
+
+    # Exercise the registered _guard_run_workflow hook directly
+    guard_hook = next(
+        h
+        for h in sdk_cfg.hooks
+        if getattr(getattr(h, "fn", h), "__name__", "") == "_guard_run_workflow"
+    )
+
+    class _Call:
+        def __init__(self, name: str, args: dict[str, Any]) -> None:
+            self.name = name
+            self.args = args
+
+    ok_res = await guard_hook.run(None, _Call("run_workflow", {"Script": "await agent('x', workspace='inherit')"}))
+    assert ok_res.allow is True
+
+    bad_res = await guard_hook.run(None, _Call("run_workflow", {"Script": "await agent('x', workspace='branch')"}))
+    assert bad_res.allow is False
+    assert "WorktreeManager" in bad_res.message
+
+    budget_paused = True
+    paused_res = await guard_hook.run(None, _Call("run_workflow", {"Script": "await agent('x')"}))
+    assert paused_res.allow is False
+    assert "PAUSED_BUDGET" in paused_res.message
 
 
 def test_build_question_hook_result_handles_choice_multiselect_freeform_skip_cancel() -> None:

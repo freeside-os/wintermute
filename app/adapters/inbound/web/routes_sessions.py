@@ -40,7 +40,9 @@ from app.application.attachments import (
     validate_image_uploads,
 )
 from app.application.session_runner_service import ApprovalError, OpenPullRequestsError
+from app.bootstrap.config import ModelProfile
 from app.bootstrap.container import AppContainer
+from app.domain.cost import TokenUsage
 from app.domain.models import (
     DEFAULT_PLAN_APPROVE_CHOICE,
     AgentRole,
@@ -722,6 +724,60 @@ async def _load_session_detail_context(
         orch_cost,
     ) = await container.session_runner.get_task_detailed_cost_breakdown(task.id)
 
+    live_metrics = (
+        container.scheduler.get_live_metrics(task.id)
+        if hasattr(container.scheduler, "get_live_metrics")
+        else {"inflight_usage": {}, "orch_tool_calls": 0, "active_tool": "", "wu_tool_calls": {}}
+    )
+    inflight_items = list((live_metrics.get("inflight_usage") or {}).values())
+    if inflight_items:
+        live_prompt = 0
+        live_cached = 0
+        live_cand = 0
+        live_thoughts = 0
+        live_total = 0
+        live_usd_sum = 0.0
+        orch_live_usd, orch_live_tok = orch_cost
+        for item in inflight_items:
+            lu = TokenUsage(
+                prompt_tokens=int(item.get("prompt_tokens", 0) or 0),
+                cached_tokens=int(item.get("cached_tokens", 0) or 0),
+                candidate_tokens=int(item.get("candidate_tokens", 0) or 0),
+                thoughts_tokens=int(item.get("thoughts_tokens", 0) or 0),
+                total_tokens=int(item.get("total_tokens", 0) or 0),
+            )
+            m_alias = str(item.get("model_alias") or "")
+            m_id = str(item.get("model_id") or "")
+            profile = container.config.models.get(m_alias) or ModelProfile(
+                alias=m_alias or m_id or "default",
+                provider="gemini",
+                model=m_id,
+            )
+            pricing = await container.cost_controller.pricing_catalog.resolve_pricing(profile)
+            item_usd = pricing.calculate_usd(lu)
+            live_usd_sum += item_usd
+            live_prompt += lu.prompt_tokens
+            live_cached += lu.cached_tokens
+            live_cand += lu.candidate_tokens
+            live_thoughts += lu.thoughts_tokens
+            live_total += lu.total_tokens
+            wu_id = item.get("work_unit_id")
+            if wu_id is None:
+                orch_live_usd += item_usd
+                orch_live_tok += lu.total_tokens
+            else:
+                prev_u, prev_t = per_wu_costs.get(str(wu_id), (0.0, 0))
+                per_wu_costs[str(wu_id)] = (prev_u + item_usd, prev_t + lu.total_tokens)
+        total_usd += live_usd_sum
+        orch_cost = (orch_live_usd, orch_live_tok)
+        usage = TokenUsage(
+            prompt_tokens=usage.prompt_tokens + live_prompt,
+            cached_tokens=usage.cached_tokens + live_cached,
+            candidate_tokens=usage.candidate_tokens + live_cand,
+            thoughts_tokens=usage.thoughts_tokens + live_thoughts,
+            total_tokens=usage.total_tokens + live_total,
+        )
+
     policy = container.config.cost.policy
     base_limit = task.max_usd if task.max_usd is not None else policy.max_task_usd
     effective_limit = base_limit + task.extra_usd_granted
@@ -1013,11 +1069,15 @@ async def _load_session_detail_context(
         orch_status = task.status.value
 
     orch_intents: list[dict[str, Any]] = []
+    orch_focus_latest = ""
+    orch_steps: list[dict[str, str]] = []
     orch_recent: list[dict[str, Any]] = []
     orch_tool_calls = 0
     latest_tool = ""
     _orch_event_types = {
         "AGENT_INTENT",
+        "ORCHESTRATOR_FOCUS",
+        "ORCHESTRATOR_STEPS",
         "TOOL_CALL_STARTED",
         "STAGE_STARTED",
         "STAGE_HALTED",
@@ -1032,9 +1092,25 @@ async def _load_session_detail_context(
             txt = (ev.content or "").strip()
             if txt and (not orch_intents or orch_intents[-1]["text"] != txt):
                 orch_intents.append({"text": txt, "timestamp": ev.timestamp})
+        elif et == "ORCHESTRATOR_FOCUS":
+            txt = (ev.content or "").strip()
+            if txt:
+                orch_focus_latest = txt
+        elif et == "ORCHESTRATOR_STEPS":
+            raw_steps = (ev.metadata or {}).get("steps")
+            if isinstance(raw_steps, list):
+                orch_steps = [
+                    {
+                        "title": str(s.get("title") or "").strip(),
+                        "status": str(s.get("status") or "pending").strip().lower(),
+                    }
+                    for s in raw_steps
+                    if isinstance(s, dict) and str(s.get("title") or "").strip()
+                ]
         elif et == "TOOL_CALL_STARTED":
-            orch_tool_calls += 1
-            latest_tool = (ev.content or "").strip()
+            if (ev.metadata or {}).get("work_unit_id") is None:
+                orch_tool_calls += 1
+                latest_tool = (ev.content or "").strip()
         if et in _orch_event_types:
             orch_recent.append(
                 {
@@ -1056,9 +1132,9 @@ async def _load_session_detail_context(
         if r.work_unit_id is None
     ]
     orch_phase = (
-        orch_intents[-1]["text"]
-        if orch_intents
-        else (
+        orch_focus_latest
+        or (orch_intents[-1]["text"] if orch_intents else "")
+        or (
             "Planning & inspecting workspace"
             if orch_status == "RUNNING"
             else ("Waiting for execution slot" if orch_status == "QUEUED" else orch_status.lower().replace("_", " "))
@@ -1071,14 +1147,18 @@ async def _load_session_detail_context(
     orch_model, orch_thinking = _resolve_agent_model_and_thinking(
         AgentRole.ORCHESTRATOR.value, container.config, latest_run=latest_orch_run
     )
+    live_orch_tools = int(live_metrics.get("orch_tool_calls", 0) or 0)
+    effective_orch_tools = max(orch_tool_calls, live_orch_tools)
+    effective_active_tool = str(live_metrics.get("active_tool") or latest_tool or "")
     orchestrator_view = {
         "id": "orchestrator",
         "status": orch_status,
         "phase": orch_phase,
+        "steps": orch_steps,
         "model": orch_model,
         "thinking_level": orch_thinking,
-        "active_tool": latest_tool if orch_status == "RUNNING" else "",
-        "tool_calls": orch_tool_calls,
+        "active_tool": effective_active_tool if orch_status == "RUNNING" else "",
+        "tool_calls": effective_orch_tools,
         "intents": orch_intents[-12:],
         "recent": list(reversed(orch_recent[-20:])),
         "runs": orch_runs,

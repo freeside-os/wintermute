@@ -35,7 +35,7 @@
   }
 
   // Keep in sync with _event_category() in rendering.py
-  const NOISE_EVENTS = new Set(["COST_TICK", "SCHEDULER_UPDATE", "STARTUP_RECONCILED"]);
+  const NOISE_EVENTS = new Set(["COST_TICK", "LIVE_USAGE_TICK", "SCHEDULER_UPDATE", "STARTUP_RECONCILED"]);
   const ERROR_MARKERS = ["FAIL", "ERROR", "ESCALAT", "REJECT", "BLOCKED"];
   const FLOW_PREFIXES = ["STAGE_", "GATE_", "WORK_UNIT_", "TASK_", "READY_", "REVIEW_", "BUDGET_", "PAUSED"];
   function eventCategory(eventType) {
@@ -367,7 +367,7 @@
   // ---------------------------------------------------------------------------
   // Session detail: live event stream + throttled/coalesced panel refresh
   // ---------------------------------------------------------------------------
-  const REFRESH_PANELS = /^(SCHEDULER_UPDATE|STAGE_|GATE_|WORK_UNIT_|TASK_|READY_|REVIEW_|BUDGET_|PAUSED|COST_TICK|AGENT_INTENT|TOOL_CALL_|NETWORK_EGRESS|MESSAGE_)/;
+  const REFRESH_PANELS = /^(SCHEDULER_UPDATE|STAGE_|GATE_|WORK_UNIT_|TASK_|READY_|REVIEW_|BUDGET_|PAUSED|COST_TICK|LIVE_USAGE_TICK|AGENT_INTENT|ORCHESTRATOR_|TOOL_CALL_|NETWORK_EGRESS|MESSAGE_)/;
   const REFRESH_CHAT = /^(SCHEDULER_UPDATE|STAGE_|WORK_UNIT_|TASK_|READY_|REVIEW_|MESSAGE_)/;
   const REFRESH_INTERVAL_MS = 450;
 

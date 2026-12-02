@@ -635,6 +635,7 @@ class JustToolSynthesizer(JustToolProviderPort):
         domain: str | None = None,
         task_id: str | None = None,
         dispatch_callback: Callable[..., Awaitable[str]] | None = None,
+        batch_dispatch_callback: Callable[..., Awaitable[str]] | None = None,
         submit_dag_callback: Callable[..., Awaitable[str]] | None = None,
         troubleshoot_callback: Callable[..., Awaitable[str]] | None = None,
         retry_work_unit_callback: Callable[..., Awaitable[str]] | None = None,
@@ -645,6 +646,8 @@ class JustToolSynthesizer(JustToolProviderPort):
         status_callback: Callable[..., Awaitable[str]] | None = None,
         complete_session_callback: Callable[..., Awaitable[str]] | None = None,
         create_pr_callback: Callable[..., Awaitable[str]] | None = None,
+        focus_callback: Callable[..., Awaitable[str]] | None = None,
+        steps_callback: Callable[..., Awaitable[str]] | None = None,
         event_callback: EventCallback | None = None,
     ) -> list[Callable[..., Any]]:
         specs = self.discover_recipes()
@@ -666,6 +669,7 @@ class JustToolSynthesizer(JustToolProviderPort):
                 "dispatch_work_units",
                 lambda: self._build_batch_dispatch_tool(
                     dispatch_callback=dispatch_callback,
+                    batch_dispatch_callback=batch_dispatch_callback,
                     submit_dag_callback=submit_dag_callback,
                 ),
             ),
@@ -730,6 +734,14 @@ class JustToolSynthesizer(JustToolProviderPort):
                 lambda: self._build_create_pr_tool(
                     create_pr_callback=create_pr_callback
                 ),
+            ),
+            (
+                "update_focus",
+                lambda: self._build_update_focus_tool(focus_callback=focus_callback),
+            ),
+            (
+                "update_steps",
+                lambda: self._build_update_steps_tool(steps_callback=steps_callback),
             ),
             (
                 "http_fetch",
@@ -805,6 +817,7 @@ class JustToolSynthesizer(JustToolProviderPort):
     def _build_batch_dispatch_tool(
         self,
         dispatch_callback: Callable[..., Awaitable[str]] | None = None,
+        batch_dispatch_callback: Callable[..., Awaitable[str]] | None = None,
         submit_dag_callback: Callable[..., Awaitable[str]] | None = None,
     ) -> Callable[..., Awaitable[str]]:
         synth = self
@@ -843,6 +856,39 @@ class JustToolSynthesizer(JustToolProviderPort):
                     default_complexity=default_complexity,
                     default_skills=default_skills,
                 )
+
+            if batch_dispatch_callback is not None:
+                normalized_items: list[dict[str, Any]] = []
+                skipped: list[str] = []
+                for idx, item in enumerate(parsed):
+                    if not isinstance(item, dict):
+                        skipped.append(f"[{idx}] skipped (not an object)")
+                        continue
+                    domain = str(item.get("domain") or default_domain or "").strip()
+                    if not domain:
+                        skipped.append(f"[{idx}] skipped (missing domain)")
+                        continue
+                    normalized_items.append(
+                        {
+                            "domain": domain,
+                            "target": str(item.get("target") or "").strip(),
+                            "pipeline_template": str(
+                                item.get("pipeline_template") or default_pipeline_template or ""
+                            ).strip(),
+                            "complexity": str(
+                                item.get("complexity") or default_complexity or "simple"
+                            ).strip(),
+                            "skills": _parse_str_list(item.get("skills"), default_skills),
+                            "prompt": str(item.get("prompt") or "").strip(),
+                            "fast_path": bool(item.get("fast_path", False)),
+                        }
+                    )
+                if not normalized_items:
+                    return "Dispatched 0 WorkUnit(s):\n" + "\n".join(f"- {s}" for s in skipped)
+                batch_res = await batch_dispatch_callback(items=normalized_items)
+                if skipped:
+                    return batch_res + "\n" + "\n".join(f"- {s}" for s in skipped)
+                return batch_res
 
             cb = dispatch_callback or synth.dispatch_callback
             results: list[str] = []
@@ -929,13 +975,17 @@ class JustToolSynthesizer(JustToolProviderPort):
         async def dispatch_troubleshooter(
             focus: str = "",
             include_git_diff: bool = True,
+            work_unit_id: str = "",
         ) -> str:
             """Dispatch an out-of-DAG troubleshooter with curated failure evidence and git diff."""
             if troubleshoot_callback is not None:
-                return await troubleshoot_callback(
-                    focus=focus,
-                    include_git_diff=bool(include_git_diff),
-                )
+                kwargs: dict[str, Any] = {
+                    "focus": focus,
+                    "include_git_diff": bool(include_git_diff),
+                }
+                if work_unit_id.strip():
+                    kwargs["work_unit_id"] = work_unit_id.strip()
+                return await troubleshoot_callback(**kwargs)
             return "Out-of-DAG troubleshooter unavailable outside escalation recovery."
 
         return dispatch_troubleshooter
@@ -946,13 +996,17 @@ class JustToolSynthesizer(JustToolProviderPort):
         async def retry_work_unit(
             guidance: str = "",
             from_start: bool = False,
+            work_unit_id: str = "",
         ) -> str:
             """Retry the escalated WorkUnit on the same DAG node (for retriable/environmental errors)."""
             if retry_work_unit_callback is not None:
-                return await retry_work_unit_callback(
-                    guidance=guidance,
-                    from_start=bool(from_start),
-                )
+                kwargs: dict[str, Any] = {
+                    "guidance": guidance,
+                    "from_start": bool(from_start),
+                }
+                if work_unit_id.strip():
+                    kwargs["work_unit_id"] = work_unit_id.strip()
+                return await retry_work_unit_callback(**kwargs)
             return "retry_work_unit unavailable outside escalation recovery."
 
         return retry_work_unit
@@ -966,17 +1020,21 @@ class JustToolSynthesizer(JustToolProviderPort):
             pipeline_template: str = "",
             complexity: str = "",
             skills: str = "",
+            work_unit_id: str = "",
         ) -> str:
             """Replace the escalated WorkUnit on the same DAG node with a new WorkUnit and updated prompt."""
             if replace_work_unit_callback is not None:
                 skills_list = [s.strip() for s in skills.split(",") if s.strip()] if skills else None
-                return await replace_work_unit_callback(
-                    prompt=prompt,
-                    title=title,
-                    pipeline_template=pipeline_template,
-                    complexity=complexity,
-                    skills=skills_list,
-                )
+                kwargs: dict[str, Any] = {
+                    "prompt": prompt,
+                    "title": title,
+                    "pipeline_template": pipeline_template,
+                    "complexity": complexity,
+                    "skills": skills_list,
+                }
+                if work_unit_id.strip():
+                    kwargs["work_unit_id"] = work_unit_id.strip()
+                return await replace_work_unit_callback(**kwargs)
             return "replace_work_unit unavailable outside escalation recovery."
 
         return replace_work_unit
@@ -1056,6 +1114,63 @@ class JustToolSynthesizer(JustToolProviderPort):
             return "No WorkUnits recorded in the current session."
 
         return get_work_unit_status
+
+    def _build_update_focus_tool(
+        self, focus_callback: Callable[..., Awaitable[str]] | None = None
+    ) -> Callable[..., Awaitable[str]]:
+        async def update_focus(focus: str) -> str:
+            """Update the concise live status summary shown for the orchestrator in Mission Control."""
+            cleaned = " ".join(str(focus or "").split()).strip()
+            if not cleaned:
+                return "Error: focus must be a non-empty string."
+            if len(cleaned) > 120:
+                cleaned = cleaned[:119].rstrip() + "…"
+            if focus_callback is not None:
+                return await focus_callback(focus=cleaned)
+            return f"Focus updated: {cleaned}"
+
+        return update_focus
+
+    def _build_update_steps_tool(
+        self, steps_callback: Callable[..., Awaitable[str]] | None = None
+    ) -> Callable[..., Awaitable[str]]:
+        _valid_statuses = frozenset({"pending", "in_progress", "done", "skipped", "failed"})
+
+        async def update_steps(steps_json: str) -> str:
+            """Update the live checklist of orchestrator steps shown in Mission Control.
+
+            `steps_json` must be a JSON array (up to 12 items) of objects:
+            `[{"title": "Short step title", "status": "pending|in_progress|done|skipped|failed"}]`.
+            """
+            try:
+                parsed = json.loads(steps_json)
+            except Exception as exc:
+                return f"Error: invalid steps_json ({exc}). Pass a JSON array of step objects."
+            if not isinstance(parsed, list) or not parsed:
+                return "Error: steps_json must be a non-empty JSON array of step objects."
+            if len(parsed) > 12:
+                return "Error: steps_json supports at most 12 steps."
+
+            normalized: list[dict[str, str]] = []
+            for idx, item in enumerate(parsed):
+                if not isinstance(item, dict):
+                    return f"Error: step[{idx}] must be an object with 'title' and 'status'."
+                title = " ".join(str(item.get("title") or "").split()).strip()
+                if not title:
+                    return f"Error: step[{idx}] title must be non-empty."
+                status = str(item.get("status") or "pending").strip().lower()
+                if status not in _valid_statuses:
+                    return (
+                        f"Error: step[{idx}] has invalid status '{status}'. "
+                        f"Allowed: pending, in_progress, done, skipped, failed."
+                    )
+                normalized.append({"title": title, "status": status})
+
+            if steps_callback is not None:
+                return await steps_callback(steps=normalized)
+            return f"Updated {len(normalized)} step(s)."
+
+        return update_steps
 
     def _build_complete_session_tool(
         self, complete_session_callback: Callable[..., Awaitable[str]] | None = None

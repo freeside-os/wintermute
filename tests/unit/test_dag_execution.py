@@ -168,7 +168,7 @@ async def test_dag_topological_parallel_execution_and_downstream_blocking(tmp_pa
                     },
                 ]
                 res = await tools["submit_work_unit_dag"](dag_json=json.dumps(dag_payload))
-                assert "Accepted DAG with 3 node(s)" in res
+                assert "Executed DAG (3 node(s)" in res
             return StageTurnResult(response_text="Submitted DAG.", usage=usage)
         if wu is not None:
             concurrent_active += 1
@@ -216,8 +216,14 @@ async def test_out_of_dag_troubleshooter_retry_and_replacement_recovery(tmp_path
     _init_repo(ws, "docs", "README.md", "# Docs\n")
     _init_repo(ws, "wintermute", "app.py", "print('hi')\n")
 
+    import dataclasses
+
     default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
     cfg = load_config(workspace_root=ws, default_toml_path=default_toml)
+    cfg = dataclasses.replace(
+        cfg,
+        pipeline=dataclasses.replace(cfg.pipeline, in_turn_orchestration=False),
+    )
 
     # Test 1: Retry path with out-of-DAG troubleshooter
     attempt_counter = {"docs": 0}
@@ -392,8 +398,14 @@ async def test_completion_gate_blocks_when_any_dag_node_incomplete(tmp_path: Pat
     _init_repo(ws, "docs", "README.md", "# Docs\n")
     _init_repo(ws, "wintermute", "app.py", "print('hi')\n")
 
+    import dataclasses
+
     default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
     cfg = load_config(workspace_root=ws, default_toml_path=default_toml)
+    cfg = dataclasses.replace(
+        cfg,
+        pipeline=dataclasses.replace(cfg.pipeline, in_turn_orchestration=False),
+    )
 
     async def turn_runner(ctx: dict[str, Any]) -> StageTurnResult:
         role: AgentRole = ctx["role"]

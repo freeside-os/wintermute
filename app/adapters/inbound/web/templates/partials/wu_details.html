@@ -22,6 +22,20 @@
     <p class="wm-section-label">Current focus</p>
     <div class="wm-summary wm-tone-{{ orch_tone }}">{{ orchestrator.phase }}</div>
 
+    {% if orchestrator.steps %}
+    <p class="wm-section-label">Checklist</p>
+    <ol class="wm-timeline" aria-label="Orchestrator checklist">
+      {% for step in orchestrator.steps %}
+      {% set st_cls = "is-done" if step.status == "done" else ("is-active" if step.status == "in_progress" else ("is-fail" if step.status == "failed" else "")) %}
+      <li class="{{ st_cls }}">
+        <span class="wm-tl-dot"></span>
+        <span>{{ step.title | compact(140) }}</span>
+        <span class="wm-tl-meta">{{ step.status.replace("_", " ") }}</span>
+      </li>
+      {% endfor %}
+    </ol>
+    {% endif %}
+
     {% if orchestrator.intents %}
     <p class="wm-section-label">Planning steps</p>
     <ol class="wm-timeline">

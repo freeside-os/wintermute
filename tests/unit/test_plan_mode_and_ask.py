@@ -20,11 +20,20 @@ def _fake_dump(_ws: Path) -> dict[str, Any]:
     return {"recipes": {}, "modules": {"docs": {"recipes": {}}, "git": {"recipes": {}}}}
 
 
-async def _build_container(tmp_path: Path, turn_runner: Any) -> AppContainer:
+async def _build_container(
+    tmp_path: Path, turn_runner: Any, *, in_turn_orchestration: bool = True
+) -> AppContainer:
+    import dataclasses
+
     (tmp_path / "docs").mkdir(parents=True, exist_ok=True)
     (tmp_path / ".wintermute").mkdir(parents=True, exist_ok=True)
     default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
     cfg = load_config(workspace_root=tmp_path, default_toml_path=default_toml)
+    if not in_turn_orchestration:
+        cfg = dataclasses.replace(
+            cfg,
+            pipeline=dataclasses.replace(cfg.pipeline, in_turn_orchestration=False),
+        )
     container = build_container(cfg, turn_runner=turn_runner, dump_provider=_fake_dump)
     await container.storage.initialize()
     return container
@@ -290,7 +299,7 @@ async def test_escalation_resolved_noop_still_executes_recovery_units(tmp_path: 
             return StageTurnResult(response_text="LGTM", usage=usage, files_modified=False)
         return StageTurnResult(response_text="Done", usage=usage, files_modified=False)
 
-    container = await _build_container(tmp_path, turn_runner)
+    container = await _build_container(tmp_path, turn_runner, in_turn_orchestration=False)
     res = await container.session_runner.execute_prompt(
         "Investigate cryptsetup",
         mode="multi",
@@ -647,7 +656,7 @@ async def test_plan_revision_updates_plan_and_approval_dispatches_work_unit(tmp_
                 pipeline_template="standard_change",
                 prompt="Execute Plan v2",
             )
-            assert str(msg).startswith("Dispatched wu_")
+            assert "wu_" in str(msg) and "completed=True" in str(msg)
             return StageTurnResult(response_text="Dispatched WorkUnit.", usage=usage)
         if role in {AgentRole.JUNIOR_CODER, AgentRole.SENIOR_CODER, AgentRole.DOC_WRITER}:
             target_md = Path(ctx["worktree_path"]) / "docs" / "README.md"

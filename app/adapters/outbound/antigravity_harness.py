@@ -35,7 +35,7 @@ from app.bootstrap.telemetry import (
     wintermute_metrics,
 )
 from app.domain.cost import TokenUsage
-from app.domain.models import AgentRole, Attachment, Task, WorkUnit
+from app.domain.models import AgentRole, Attachment, Task, TaskStatus, WorkUnit
 
 TurnRunner = Callable[[dict[str, Any]], Awaitable[StageTurnResult]]
 _logger = logging.getLogger(__name__)
@@ -210,7 +210,36 @@ _BLOCKED_RAW_COMMANDS = (
     "docker build",
 )
 _CONVERSATION_ID_RE = re.compile(r"^[a-zA-Z0-9-]+$")
+_WORKFLOW_ISOLATION_RE = re.compile(r"""workspace\s*=\s*["'](branch|share)["']""")
 _LOOP_EXEMPT_TOOLS = frozenset({"get_work_unit_status", "list_directory"})
+
+
+def validate_run_workflow_args(args: Any, *, worktree_path: str = "") -> str | None:
+    """Reject `run_workflow` scripts that request SDK-managed worktree isolation."""
+    if not isinstance(args, dict):
+        return None
+    script_src = args.get("Script") or args.get("script")
+    if isinstance(script_src, str) and _WORKFLOW_ISOLATION_RE.search(script_src):
+        return (
+            "run_workflow must use workspace='inherit' in Wintermute; "
+            "WorktreeManager owns multi-repo session worktrees."
+        )
+    script_path = args.get("ScriptPath") or args.get("script_path")
+    if isinstance(script_path, str) and script_path.strip():
+        candidate = Path(script_path.strip())
+        if not candidate.is_absolute() and worktree_path:
+            candidate = Path(worktree_path) / candidate
+        try:
+            if candidate.is_file():
+                content = candidate.read_text(encoding="utf-8", errors="replace")
+                if _WORKFLOW_ISOLATION_RE.search(content):
+                    return (
+                        "run_workflow script must use workspace='inherit' in Wintermute; "
+                        "WorktreeManager owns multi-repo session worktrees."
+                    )
+        except OSError:
+            pass
+    return None
 
 
 def _build_otel_hooks(agent_name: str) -> list[Any]:
@@ -632,6 +661,9 @@ async def stream_chat_response(
     role: str,
     worktree_path: str | None = None,
     model_id: str = "",
+    model_alias: str = "",
+    work_unit_id: str | None = None,
+    turn_id: str = "",
     pending_calls: dict[str, tuple[str, str, float]] | None = None,
     recorded_call_ids: set[str] | None = None,
 ) -> str:
@@ -647,7 +679,35 @@ async def stream_chat_response(
     active_recorded = recorded_call_ids if recorded_call_ids is not None else set()
     stream_start = time.perf_counter()
     ttft_recorded = False
+    last_emitted_tokens = 0
     active_span = trace.get_current_span()
+
+    def _maybe_emit_live_usage() -> None:
+        nonlocal last_emitted_tokens
+        if event_callback is None:
+            return
+        usage_meta = getattr(response, "usage_metadata", None)
+        if usage_meta is None:
+            return
+        total_tok = int(getattr(usage_meta, "total_token_count", 0) or 0)
+        if total_tok <= last_emitted_tokens:
+            return
+        last_emitted_tokens = total_tok
+        event_callback(
+            "LIVE_USAGE_TICK",
+            {
+                "turn_id": turn_id,
+                "work_unit_id": work_unit_id,
+                "role": role,
+                "model_alias": model_alias,
+                "model_id": model_id,
+                "prompt_tokens": int(getattr(usage_meta, "prompt_token_count", 0) or 0),
+                "cached_tokens": int(getattr(usage_meta, "cached_content_token_count", 0) or 0),
+                "candidate_tokens": int(getattr(usage_meta, "candidates_token_count", 0) or 0),
+                "thoughts_tokens": int(getattr(usage_meta, "thoughts_token_count", 0) or 0),
+                "total_tokens": total_tok,
+            },
+        )
 
     def _maybe_record_ttft() -> None:
         nonlocal ttft_recorded
@@ -665,6 +725,7 @@ async def stream_chat_response(
         if current_step_idx is not None and next_step != current_step_idx:
             thought_buf.clear()
             step_text_buf.clear()
+            _maybe_emit_live_usage()
         current_step_idx = next_step
 
     def _emit_pre_tool_intent() -> None:
@@ -718,10 +779,16 @@ async def stream_chat_response(
             if call_id:
                 active_pending[str(call_id)] = (tool_name, args_summary, time.perf_counter())
             if event_callback is not None:
-                event_callback(
-                    "TOOL_CALL_STARTED",
-                    {"tool": tool_name, "args": args_summary, "role": role},
-                )
+                tc_payload: dict[str, Any] = {
+                    "tool": tool_name,
+                    "args": args_summary,
+                    "role": role,
+                    "work_unit_id": work_unit_id,
+                }
+                if call_id:
+                    tc_payload["call_id"] = str(call_id)
+                event_callback("TOOL_CALL_STARTED", tc_payload)
+            _maybe_emit_live_usage()
         elif isinstance(chunk, types.ToolResult):
             _record_tool_outcome(
                 call_id=getattr(chunk, "id", None),
@@ -733,6 +800,7 @@ async def stream_chat_response(
                 event_callback=event_callback,
                 span=active_span,
             )
+            _maybe_emit_live_usage()
 
     return "".join(all_text_parts)
 
@@ -790,6 +858,7 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
         exclude_skills: Sequence[str] | None = None,
         env_overrides: dict[str, str] | None = None,
         response_schema: type[Any] | dict[str, Any] | None = None,
+        is_budget_paused: Callable[[], bool] | None = None,
         _pending_calls: dict[str, tuple[str, str, float]] | None = None,
         _recorded_call_ids: set[str] | None = None,
         _ephemeral_save_dir: str | None = None,
@@ -1158,6 +1227,28 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
 
         agent_hooks.append(_detect_tool_loop)
 
+        if types.BuiltinTools.RUN_WORKFLOW in enabled_builtin_tools:
+
+            @hooks.pre_tool_call_decide
+            async def _guard_run_workflow(data: Any) -> Any:
+                tname = str(getattr(data, "name", "") or "")
+                if tname != types.BuiltinTools.RUN_WORKFLOW.value:
+                    return types.HookResult(allow=True)
+                if is_budget_paused is not None and is_budget_paused():
+                    return types.HookResult(
+                        allow=False,
+                        message="PAUSED_BUDGET: Task budget exceeded; wait for additional budget before running workflows.",
+                    )
+                rejection = validate_run_workflow_args(
+                    getattr(data, "args", None),
+                    worktree_path=worktree_path,
+                )
+                if rejection:
+                    return types.HookResult(allow=False, message=rejection)
+                return types.HookResult(allow=True)
+
+            agent_hooks.append(_guard_run_workflow)
+
         @hooks.post_tool_call
         async def _on_post_tool_call(data: Any) -> None:
             raw_res = getattr(data, "result", None)
@@ -1412,6 +1503,7 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                     exclude_skills=exclude_skills,
                     env_overrides=env_overrides,
                     response_schema=response_schema,
+                    is_budget_paused=lambda: task.status == TaskStatus.PAUSED_BUDGET,
                     _pending_calls=pending_calls,
                     _recorded_call_ids=recorded_call_ids,
                     _ephemeral_save_dir=ephemeral_dir,
@@ -1517,6 +1609,9 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                             role=role.value,
                             worktree_path=worktree_path,
                             model_id=model_profile.model,
+                            model_alias=model_profile.alias,
+                            work_unit_id=work_unit.id if work_unit else None,
+                            turn_id=f"turn_{id(response)}",
                             pending_calls=pending_calls,
                             recorded_call_ids=recorded_call_ids,
                         )

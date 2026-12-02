@@ -257,6 +257,7 @@ class PipelineConfig:
     domain_test_targets: dict[str, tuple[str, ...]]
     templates: dict[str, PipelineTemplate]
     review_gate: bool = True
+    in_turn_orchestration: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -870,6 +871,7 @@ def load_config(
         domain_test_targets={k: tuple(v) for k, v in pipe_raw.get("domain_test_targets", {}).items()},
         templates=templates,
         review_gate=bool(pipe_raw.get("review_gate", True)),
+        in_turn_orchestration=bool(pipe_raw.get("in_turn_orchestration", True)),
     )
 
     conc_raw = data.get("concurrency", {})

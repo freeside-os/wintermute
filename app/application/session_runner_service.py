@@ -278,6 +278,39 @@ def normalize_work_unit_target(domain: str, target: str | None) -> str | None:
     return cleaned or None
 
 
+def _scope_lock_key(domain: str, target: str | None) -> tuple[str, str]:
+    """Return a concurrency lock key so parallel dispatches never mutate overlapping scopes."""
+    clean_domain = (domain or "").strip()
+    if clean_domain == "packages":
+        norm_target = normalize_work_unit_target("packages", target)
+        if norm_target:
+            return ("packages", norm_target)
+    return (clean_domain or "general", "*")
+
+
+def _format_in_turn_wu_result(
+    wu: WorkUnit,
+    *,
+    completed: bool,
+    stage_history: Sequence[str],
+    wt_status: str = "",
+) -> str:
+    """Format a concise, structured outcome for an in-turn WorkUnit execution."""
+    label = f"{wu.domain}/{wu.target}" if wu.target else wu.domain
+    stages = " -> ".join(stage_history) if stage_history else "-"
+    parts = [
+        f"WorkUnit {wu.id} ({label}) finished: status={wu.status}, completed={completed}",
+        f"Stages: {stages}",
+    ]
+    if wu.commit_sha:
+        parts.append(f"Commit: {wu.commit_sha}")
+    if wu.summary:
+        parts.append(f"Summary: {wu.summary}")
+    if wt_status:
+        parts.append(f"Worktree Git Status: {wt_status}")
+    return "\n".join(parts)
+
+
 _BLOCKED_NOOP_STAGES = frozenset(
     {
         "sandbox_build",
@@ -583,7 +616,7 @@ class SessionRunnerService:
         if target_wu is None:
             all_wus = await self._storage.list_work_units(task_id)
             target_wu = next(
-                (w for w in all_wus if w.status != WorkUnitStatus.COMPLETED),
+                (w for w in reversed(all_wus) if w.status != "COMPLETED"),
                 all_wus[-1] if all_wus else None,
             )
         if target_wu is None:
@@ -1225,6 +1258,7 @@ class SessionRunnerService:
         interaction_callback: InteractionCallback | None = None,
         attachments: Sequence[Attachment] = (),
         finalize: bool = True,
+        allow_escalation: bool = True,
     ) -> tuple[list[WorkUnit], list[str], bool, str]:
         outcome = await self._pipeline_engine.execute_work_unit(
             task,
@@ -1241,7 +1275,8 @@ class SessionRunnerService:
 
         summary = work_unit.summary or outcome.escalation_reason or "Completed."
         should_escalate = (
-            not outcome.completed
+            allow_escalation
+            and not outcome.completed
             and task.status
             not in {TaskStatus.PAUSED_BUDGET, TaskStatus.PAUSED, TaskStatus.CANCELLED}
             and (outcome.escalated_to_tech_lead or work_unit.status in {"FAILED", "ESCALATED"})
@@ -1329,6 +1364,7 @@ class SessionRunnerService:
         use_worktree: bool | None = None,
         event_callback: EventCallback | None = None,
         interaction_callback: InteractionCallback | None = None,
+        allow_recovery: bool = True,
     ) -> tuple[list[PipelineRunResult], str]:
         """Run replacement WorkUnits dispatched by Tech Lead recovery (single recovery pass)."""
         return await self._execute_work_unit_batch(
@@ -1354,6 +1390,7 @@ class SessionRunnerService:
         event_callback: EventCallback | None = None,
         interaction_callback: InteractionCallback | None = None,
         allow_recovery: bool = True,
+        scope_locks: dict[tuple[str, str], asyncio.Lock] | None = None,
     ) -> tuple[list[PipelineRunResult], str]:
         """Execute a batch of WorkUnits sequentially or in parallel (when task.mode == 'multi')."""
         if not units:
@@ -1380,14 +1417,28 @@ class SessionRunnerService:
                         "skills": wu.skills,
                     },
                 )
-            outcome = await self._pipeline_engine.execute_work_unit(
-                task,
-                wu,
-                model_override=model_override,
-                use_worktree=use_worktree,
-                event_callback=event_callback,
-                interaction_callback=interaction_callback,
-            )
+            if scope_locks is not None:
+                lock = scope_locks.setdefault(
+                    _scope_lock_key(wu.domain, wu.target), asyncio.Lock()
+                )
+                async with lock:
+                    outcome = await self._pipeline_engine.execute_work_unit(
+                        task,
+                        wu,
+                        model_override=model_override,
+                        use_worktree=use_worktree,
+                        event_callback=event_callback,
+                        interaction_callback=interaction_callback,
+                    )
+            else:
+                outcome = await self._pipeline_engine.execute_work_unit(
+                    task,
+                    wu,
+                    model_override=model_override,
+                    use_worktree=use_worktree,
+                    event_callback=event_callback,
+                    interaction_callback=interaction_callback,
+                )
             local_history = [f"{wu.domain}:{s}" for s in outcome.stage_history]
             label = f"{wu.domain}/{wu.target}" if wu.target else wu.domain
             if outcome.completed:
@@ -1510,6 +1561,122 @@ class SessionRunnerService:
         if event_callback is not None:
             event_callback(event_type, {"content": content, **payload})
 
+    async def _enqueue_work_unit(
+        self,
+        task: Task,
+        *,
+        domain: str,
+        target: str = "",
+        pipeline_template: str = "",
+        complexity: str = "simple",
+        skills: Sequence[str] = (),
+        prompt: str = "",
+        default_complexity: str = "simple",
+        default_skills: Sequence[str] = (),
+        default_dag_node_id: str | None = None,
+        default_domain: str | None = None,
+        default_target: str | None = None,
+        replaces_work_unit_id: str | None = None,
+        event_callback: EventCallback | None = None,
+    ) -> WorkUnit:
+        normalized_target = normalize_work_unit_target(domain, target)
+        eff_complexity = complexity or default_complexity
+        resolved_tpl_name = self._resolve_effective_template_name(
+            pipeline_template or self._config.resolve_template_for_domain(domain).name,
+            explicit_template=pipeline_template,
+            complexity=eff_complexity,
+        )
+
+        wu_id = new_id("wu")
+        title = (
+            f"{domain}: {normalized_target}"
+            if normalized_target
+            else f"{domain}: {task.title[:60]}"
+        )
+        eff_prompt = prompt or task.prompt
+        eff_skills = list(skills or default_skills)
+
+        norm_default_target = normalize_work_unit_target(
+            default_domain or "", default_target
+        )
+        reuse_node = bool(
+            default_dag_node_id
+            and domain == default_domain
+            and normalized_target == norm_default_target
+        )
+        if reuse_node and default_dag_node_id:
+            dag_node_id = default_dag_node_id
+            existing_wus = await self._storage.list_work_units(task.id)
+            attempt = (
+                max(
+                    (w.attempt for w in existing_wus if w.dag_node_id == dag_node_id),
+                    default=1,
+                )
+                + 1
+            )
+            kind = "replacement"
+            replaces_id = replaces_work_unit_id
+            await self._set_dag_node_pending(dag_node_id, wu_id)
+        else:
+            existing_nodes = await self._storage.list_dag_nodes(task.id)
+            existing_keys = {n.node_key for n in existing_nodes}
+            base_key = (
+                f"{domain}_{normalized_target}"
+                if normalized_target
+                else f"{domain}_{len(existing_nodes) + 1}"
+            )
+            node_key = base_key
+            suffix = 2
+            while node_key in existing_keys:
+                node_key = f"{base_key}_{suffix}"
+                suffix += 1
+            dag_node = DagNode(
+                id=new_id("node"),
+                task_id=task.id,
+                node_key=node_key,
+                title=title,
+                domain=domain,
+                target=normalized_target,
+                file_scopes=[],
+                depends_on=[],
+                pipeline_template=resolved_tpl_name,
+                complexity=eff_complexity,
+                skills=eff_skills,
+                prompt=eff_prompt,
+                status=DagNodeStatus.PENDING,
+                active_work_unit_id=wu_id,
+            )
+            await self._storage.upsert_dag_node(dag_node)
+            dag_node_id = dag_node.id
+            attempt = 1
+            kind = "execution"
+            replaces_id = None
+
+        wu = WorkUnit(
+            id=wu_id,
+            task_id=task.id,
+            title=title,
+            domain=domain,
+            target=normalized_target,
+            pipeline_template=resolved_tpl_name,
+            complexity=eff_complexity,
+            skills=eff_skills,
+            prompt=eff_prompt,
+            dag_node_id=dag_node_id,
+            attempt=attempt,
+            kind=kind,
+            replaces_work_unit_id=replaces_id,
+        )
+        await self._storage.upsert_work_unit(wu)
+        await self._emit_work_unit_event(
+            task.id,
+            wu,
+            "WORK_UNIT_DISPATCHED",
+            f"[{wu.id}] Dispatched {domain}/{normalized_target or 'general'}",
+            event_callback=event_callback,
+        )
+        return wu
+
     def _make_dispatch_collector(
         self,
         task: Task,
@@ -1524,6 +1691,14 @@ class SessionRunnerService:
         default_domain: str | None = None,
         default_target: str | None = None,
         replaces_work_unit_id: str | None = None,
+        in_turn: bool = False,
+        scope_locks: dict[tuple[str, str], asyncio.Lock] | None = None,
+        executed_in_turn_ids: set[str] | None = None,
+        in_turn_outcomes: list[PipelineRunResult] | None = None,
+        stage_history: list[str] | None = None,
+        model_override: str | None = None,
+        use_worktree: bool | None = None,
+        interaction_callback: InteractionCallback | None = None,
     ) -> Any:
         async def _on_dispatch(
             *,
@@ -1540,108 +1715,176 @@ class SessionRunnerService:
                     "PLAN MODE: You must first present your implementation plan and obtain "
                     "user approval via `ask_question` before dispatching any WorkUnits."
                 )
-            normalized_target = normalize_work_unit_target(domain, target)
-            eff_complexity = complexity or default_complexity
-            resolved_tpl_name = self._resolve_effective_template_name(
-                pipeline_template or self._config.resolve_template_for_domain(domain).name,
-                explicit_template=pipeline_template,
-                complexity=eff_complexity,
-            )
-
-            wu_id = new_id("wu")
-            title = (
-                f"{domain}: {normalized_target}"
-                if normalized_target
-                else f"{domain}: {task.title[:60]}"
-            )
-            eff_prompt = prompt or task.prompt
-            eff_skills = list(skills or default_skills)
-
-            norm_default_target = normalize_work_unit_target(
-                default_domain or "", default_target
-            )
-            reuse_node = bool(
-                default_dag_node_id
-                and domain == default_domain
-                and normalized_target == norm_default_target
-            )
-            if reuse_node and default_dag_node_id:
-                dag_node_id = default_dag_node_id
-                existing_wus = await self._storage.list_work_units(task.id)
-                attempt = (
-                    max(
-                        (w.attempt for w in existing_wus if w.dag_node_id == dag_node_id),
-                        default=1,
-                    )
-                    + 1
+            if in_turn and task.status == TaskStatus.PAUSED_BUDGET:
+                return (
+                    "PAUSED_BUDGET: Task budget exceeded. Wait for the user to grant "
+                    "additional budget before dispatching more WorkUnits."
                 )
-                kind = "replacement"
-                replaces_id = replaces_work_unit_id
-                await self._set_dag_node_pending(dag_node_id, wu_id)
-            else:
-                existing_nodes = await self._storage.list_dag_nodes(task.id)
-                existing_keys = {n.node_key for n in existing_nodes}
-                base_key = (
-                    f"{domain}_{normalized_target}"
-                    if normalized_target
-                    else f"{domain}_{len(existing_nodes) + 1}"
-                )
-                node_key = base_key
-                suffix = 2
-                while node_key in existing_keys:
-                    node_key = f"{base_key}_{suffix}"
-                    suffix += 1
-                dag_node = DagNode(
-                    id=new_id("node"),
-                    task_id=task.id,
-                    node_key=node_key,
-                    title=title,
-                    domain=domain,
-                    target=normalized_target,
-                    file_scopes=[],
-                    depends_on=[],
-                    pipeline_template=resolved_tpl_name,
-                    complexity=eff_complexity,
-                    skills=eff_skills,
-                    prompt=eff_prompt,
-                    status="PENDING",
-                    active_work_unit_id=wu_id,
-                )
-                await self._storage.upsert_dag_node(dag_node)
-                dag_node_id = dag_node.id
-                attempt = 1
-                kind = "execution"
-                replaces_id = None
-
-            wu = WorkUnit(
-                id=wu_id,
-                task_id=task.id,
-                title=title,
+            wu = await self._enqueue_work_unit(
+                task,
                 domain=domain,
-                target=normalized_target,
-                pipeline_template=resolved_tpl_name,
-                complexity=eff_complexity,
-                skills=eff_skills,
-                prompt=eff_prompt,
-                dag_node_id=dag_node_id,
-                attempt=attempt,
-                kind=kind,
-                replaces_work_unit_id=replaces_id,
-            )
-            await self._storage.upsert_work_unit(wu)
-            await self._emit_work_unit_event(
-                task.id,
-                wu,
-                "WORK_UNIT_DISPATCHED",
-                f"[{wu.id}] Dispatched {domain}/{normalized_target or 'general'}",
+                target=target,
+                pipeline_template=pipeline_template,
+                complexity=complexity,
+                skills=skills or (),
+                prompt=prompt,
+                default_complexity=default_complexity,
+                default_skills=default_skills,
+                default_dag_node_id=default_dag_node_id,
+                default_domain=default_domain,
+                default_target=default_target,
+                replaces_work_unit_id=replaces_work_unit_id,
                 event_callback=event_callback,
             )
             queued_units.append(wu)
             if fast_path and fast_path_ids is not None:
                 fast_path_ids.add(wu.id)
-            return f"Dispatched {wu.id} ({domain}/{normalized_target or 'general'})."
+
+            if not in_turn:
+                return f"Dispatched {wu.id} ({wu.domain}/{wu.target or 'general'})."
+
+            if fast_path and event_callback is not None:
+                event_callback(
+                    "route",
+                    {
+                        "mode": "fast_path",
+                        "domain": wu.domain,
+                        "pipeline_template": wu.pipeline_template,
+                        "skills": wu.skills,
+                    },
+                )
+            lock = (scope_locks if scope_locks is not None else {}).setdefault(
+                _scope_lock_key(wu.domain, wu.target), asyncio.Lock()
+            )
+            async with lock:
+                wus, hist, ok, _ = await self._run_work_unit_with_recovery(
+                    task,
+                    wu,
+                    model_override=model_override,
+                    use_worktree=use_worktree,
+                    event_callback=event_callback,
+                    interaction_callback=interaction_callback,
+                    finalize=False,
+                    allow_escalation=False,
+                )
+            final_wu = wus[-1]
+            if executed_in_turn_ids is not None:
+                executed_in_turn_ids.update(w.id for w in wus)
+            if stage_history is not None:
+                stage_history.extend(f"{wu.domain}:{s}" for s in hist)
+            if in_turn_outcomes is not None:
+                in_turn_outcomes.append(
+                    PipelineRunResult(
+                        completed=ok,
+                        work_unit=final_wu,
+                        escalated_to_tech_lead=(final_wu.status == WorkUnitStatus.ESCALATED),
+                        escalation_reason=final_wu.summary if not ok else "",
+                        stage_history=hist,
+                    )
+                )
+            wt_status = await self._get_worktree_dirty_summary(task.id)
+            return _format_in_turn_wu_result(
+                final_wu,
+                completed=ok,
+                stage_history=hist,
+                wt_status=wt_status,
+            )
 
         return _on_dispatch
+
+    def _make_batch_dispatch_callback(
+        self,
+        task: Task,
+        queued_units: list[WorkUnit],
+        *,
+        default_complexity: str = "simple",
+        default_skills: Sequence[str] = (),
+        fast_path_ids: set[str] | None = None,
+        plan_state: dict[str, bool] | None = None,
+        event_callback: EventCallback | None = None,
+        scope_locks: dict[tuple[str, str], asyncio.Lock] | None = None,
+        executed_in_turn_ids: set[str] | None = None,
+        in_turn_outcomes: list[PipelineRunResult] | None = None,
+        stage_history: list[str] | None = None,
+        model_override: str | None = None,
+        use_worktree: bool | None = None,
+        interaction_callback: InteractionCallback | None = None,
+    ) -> Any:
+        async def _on_batch_dispatch(*, items: list[dict[str, Any]]) -> str:
+            if plan_state is not None and not plan_state.get("approved", False):
+                return (
+                    "PLAN MODE: You must first present your implementation plan and obtain "
+                    "user approval via `ask_question` before dispatching any WorkUnits."
+                )
+            if task.status == TaskStatus.PAUSED_BUDGET:
+                return (
+                    "PAUSED_BUDGET: Task budget exceeded. Wait for the user to grant "
+                    "additional budget before dispatching more WorkUnits."
+                )
+            batch_units: list[WorkUnit] = []
+            for item in items:
+                wu = await self._enqueue_work_unit(
+                    task,
+                    domain=str(item.get("domain") or ""),
+                    target=str(item.get("target") or ""),
+                    pipeline_template=str(item.get("pipeline_template") or ""),
+                    complexity=str(item.get("complexity") or ""),
+                    skills=item.get("skills") or (),
+                    prompt=str(item.get("prompt") or ""),
+                    default_complexity=default_complexity,
+                    default_skills=default_skills,
+                    event_callback=event_callback,
+                )
+                batch_units.append(wu)
+                queued_units.append(wu)
+                if item.get("fast_path") and fast_path_ids is not None:
+                    fast_path_ids.add(wu.id)
+
+            local_hist: list[str] = []
+            outcomes, batch_summary = await self._execute_work_unit_batch(
+                task,
+                batch_units,
+                stage_history=local_hist,
+                fast_path_ids=fast_path_ids,
+                model_override=model_override,
+                use_worktree=use_worktree,
+                event_callback=event_callback,
+                interaction_callback=interaction_callback,
+                allow_recovery=False,
+                scope_locks=scope_locks,
+            )
+            if stage_history is not None:
+                stage_history.extend(local_hist)
+            if executed_in_turn_ids is not None:
+                executed_in_turn_ids.update(w.id for w in batch_units)
+                executed_in_turn_ids.update(o.work_unit.id for o in outcomes)
+            if in_turn_outcomes is not None:
+                in_turn_outcomes.extend(outcomes)
+            for out in outcomes:
+                if out.work_unit.dag_node_id:
+                    node = await self._storage.get_dag_node(out.work_unit.dag_node_id)
+                    if node is not None:
+                        node.active_work_unit_id = out.work_unit.id
+                        node.status = (
+                            DagNodeStatus.COMPLETED
+                            if out.completed
+                            else (
+                                out.work_unit.status
+                                if out.work_unit.status in {"FAILED", "ESCALATED"}
+                                else DagNodeStatus.FAILED
+                            )
+                        )
+                        node.updated_at = utcnow_iso()
+                        await self._storage.upsert_dag_node(node)
+
+            wt_status = await self._get_worktree_dirty_summary(task.id)
+            ledger = format_work_unit_ledger(
+                [o.work_unit for o in outcomes] or batch_units,
+                worktree_status=wt_status,
+            )
+            return f"{batch_summary}\n\n{ledger}".strip()
+
+        return _on_batch_dispatch
 
     def _make_submit_dag_callback(
         self,
@@ -1652,12 +1895,26 @@ class SessionRunnerService:
         default_skills: Sequence[str] = (),
         plan_state: dict[str, bool] | None = None,
         event_callback: EventCallback | None = None,
+        in_turn: bool = False,
+        fast_path_ids: set[str] | None = None,
+        executed_in_turn_ids: set[str] | None = None,
+        in_turn_dag_node_ids: set[str] | None = None,
+        in_turn_outcomes: list[PipelineRunResult] | None = None,
+        stage_history: list[str] | None = None,
+        model_override: str | None = None,
+        use_worktree: bool | None = None,
+        interaction_callback: InteractionCallback | None = None,
     ) -> Any:
         async def _on_submit_dag(*, nodes: list[dict[str, Any]]) -> str:
             if plan_state is not None and not plan_state.get("approved", False):
                 return (
                     "PLAN MODE: You must first present your implementation plan and obtain "
                     "user approval via `ask_question` before submitting a WorkUnit DAG."
+                )
+            if in_turn and task.status == TaskStatus.PAUSED_BUDGET:
+                return (
+                    "PAUSED_BUDGET: Task budget exceeded. Wait for the user to grant "
+                    "additional budget before submitting a WorkUnit DAG."
                 )
             existing_nodes = await self._storage.list_dag_nodes(task.id)
             existing_by_key = {n.node_key: n for n in existing_nodes}
@@ -1752,7 +2009,38 @@ class SessionRunnerService:
                     },
                 )
             order_str = " -> ".join(n.node_key for n in ordered_new)
-            return f"Accepted DAG with {len(ordered_new)} node(s) (topological order: {order_str})."
+            if not in_turn:
+                return f"Accepted DAG with {len(ordered_new)} node(s) (topological order: {order_str})."
+
+            local_hist: list[str] = []
+            outcomes, dag_summary = await self._execute_dag_nodes(
+                task,
+                ordered_new,
+                stage_history=local_hist,
+                fast_path_ids=fast_path_ids,
+                model_override=model_override,
+                use_worktree=use_worktree,
+                event_callback=event_callback,
+                interaction_callback=interaction_callback,
+                allow_recovery=False,
+            )
+            if stage_history is not None:
+                stage_history.extend(local_hist)
+            if in_turn_dag_node_ids is not None:
+                in_turn_dag_node_ids.update(n.id for n in ordered_new)
+            if executed_in_turn_ids is not None:
+                executed_in_turn_ids.update(o.work_unit.id for o in outcomes)
+            if in_turn_outcomes is not None:
+                in_turn_outcomes.extend(outcomes)
+            wt_status = await self._get_worktree_dirty_summary(task.id)
+            ledger = format_work_unit_ledger(
+                [o.work_unit for o in outcomes],
+                worktree_status=wt_status,
+            )
+            return (
+                f"Executed DAG ({len(ordered_new)} node(s), order: {order_str}):\n"
+                f"{dag_summary}\n\n{ledger}"
+            ).strip()
 
         return _on_submit_dag
 
@@ -1789,6 +2077,54 @@ class SessionRunnerService:
             return format_work_unit_ledger(units, worktree_status=wt_status)
 
         return _on_status
+
+    def _make_focus_callback(
+        self, task_id: str, event_callback: EventCallback | None = None
+    ) -> Any:
+        async def _on_focus(*, focus: str) -> str:
+            await self._storage.append_event(
+                TaskEvent(
+                    id=new_id("evt"),
+                    task_id=task_id,
+                    source="orchestrator",
+                    event_type="ORCHESTRATOR_FOCUS",
+                    content=focus,
+                )
+            )
+            if event_callback is not None:
+                event_callback("ORCHESTRATOR_FOCUS", {"content": focus})
+            return f"Focus updated: {focus}"
+
+        return _on_focus
+
+    def _make_steps_callback(
+        self, task_id: str, event_callback: EventCallback | None = None
+    ) -> Any:
+        async def _on_steps(*, steps: list[dict[str, str]]) -> str:
+            active_titles = [s["title"] for s in steps if s.get("status") == "in_progress"]
+            done_count = sum(1 for s in steps if s.get("status") == "done")
+            summary = (
+                f"{done_count}/{len(steps)} done"
+                + (f" — {active_titles[0]}" if active_titles else "")
+            )
+            await self._storage.append_event(
+                TaskEvent(
+                    id=new_id("evt"),
+                    task_id=task_id,
+                    source="orchestrator",
+                    event_type="ORCHESTRATOR_STEPS",
+                    content=summary,
+                    metadata={"steps": steps},
+                )
+            )
+            if event_callback is not None:
+                event_callback(
+                    "ORCHESTRATOR_STEPS",
+                    {"content": summary, "steps": steps},
+                )
+            return f"Steps updated ({summary})."
+
+        return _on_steps
 
     def _make_complete_session_callback(
         self,
@@ -2630,6 +2966,7 @@ class SessionRunnerService:
         use_worktree: bool | None = None,
         event_callback: EventCallback | None = None,
         interaction_callback: InteractionCallback | None = None,
+        allow_recovery: bool = True,
     ) -> tuple[list[PipelineRunResult], str]:
         """Execute DAG nodes in topological order, parallelizing independent ready nodes."""
         if not dag_nodes:
@@ -2728,6 +3065,7 @@ class SessionRunnerService:
                         event_callback=event_callback,
                         interaction_callback=interaction_callback,
                         finalize=False,
+                        allow_escalation=allow_recovery,
                     )
             else:
                 wus, hist, ok, node_summary = await self._run_work_unit_with_recovery(
@@ -2738,6 +3076,7 @@ class SessionRunnerService:
                     event_callback=event_callback,
                     interaction_callback=interaction_callback,
                     finalize=False,
+                    allow_escalation=allow_recovery,
                 )
             return node, wus, hist, ok, node_summary
 
@@ -2877,6 +3216,11 @@ class SessionRunnerService:
 
         # On a fresh turn (no pending paused WorkUnits waiting to resume), let the unified
         # Orchestrator converse, research, plan, and dispatch single/batched WorkUnits or a DAG.
+        in_turn = bool(self._config.pipeline.in_turn_orchestration)
+        scope_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        executed_in_turn_ids: set[str] = set()
+        in_turn_outcomes: list[PipelineRunResult] = []
+        in_turn_dag_node_ids: set[str] = set()
         submitted_dag_nodes: list[DagNode] = []
         if not queued_units or is_follow_up:
             dispatched_this_turn: list[WorkUnit] = []
@@ -2995,6 +3339,34 @@ class SessionRunnerService:
                 fast_path_ids=fast_path_ids,
                 plan_state=plan_state,
                 event_callback=event_callback,
+                in_turn=in_turn,
+                scope_locks=scope_locks,
+                executed_in_turn_ids=executed_in_turn_ids,
+                in_turn_outcomes=in_turn_outcomes,
+                stage_history=stage_history,
+                model_override=model_override,
+                use_worktree=use_worktree,
+                interaction_callback=turn_interaction,
+            )
+            on_batch_dispatch = (
+                self._make_batch_dispatch_callback(
+                    task,
+                    dispatched_this_turn,
+                    default_complexity=route.complexity,
+                    default_skills=route.skills,
+                    fast_path_ids=fast_path_ids,
+                    plan_state=plan_state,
+                    event_callback=event_callback,
+                    scope_locks=scope_locks,
+                    executed_in_turn_ids=executed_in_turn_ids,
+                    in_turn_outcomes=in_turn_outcomes,
+                    stage_history=stage_history,
+                    model_override=model_override,
+                    use_worktree=use_worktree,
+                    interaction_callback=turn_interaction,
+                )
+                if in_turn
+                else None
             )
             on_submit_dag = self._make_submit_dag_callback(
                 task,
@@ -3003,6 +3375,58 @@ class SessionRunnerService:
                 default_skills=route.skills,
                 plan_state=plan_state,
                 event_callback=event_callback,
+                in_turn=in_turn,
+                fast_path_ids=fast_path_ids,
+                executed_in_turn_ids=executed_in_turn_ids,
+                in_turn_dag_node_ids=in_turn_dag_node_ids,
+                in_turn_outcomes=in_turn_outcomes,
+                stage_history=stage_history,
+                model_override=model_override,
+                use_worktree=use_worktree,
+                interaction_callback=turn_interaction,
+            )
+            on_troubleshoot = (
+                self._make_troubleshoot_callback(
+                    task,
+                    model_override=model_override,
+                    use_worktree=use_worktree,
+                    interaction_callback=turn_interaction,
+                    event_callback=event_callback,
+                )
+                if in_turn
+                else None
+            )
+            on_retry = (
+                self._make_retry_callback(
+                    task,
+                    execute_in_turn=True,
+                    scope_locks=scope_locks,
+                    executed_in_turn_ids=executed_in_turn_ids,
+                    in_turn_outcomes=in_turn_outcomes,
+                    stage_history=stage_history,
+                    model_override=model_override,
+                    use_worktree=use_worktree,
+                    interaction_callback=turn_interaction,
+                    event_callback=event_callback,
+                )
+                if in_turn
+                else None
+            )
+            on_replace = (
+                self._make_replace_callback(
+                    task,
+                    execute_in_turn=True,
+                    scope_locks=scope_locks,
+                    executed_in_turn_ids=executed_in_turn_ids,
+                    in_turn_outcomes=in_turn_outcomes,
+                    stage_history=stage_history,
+                    model_override=model_override,
+                    use_worktree=use_worktree,
+                    interaction_callback=turn_interaction,
+                    event_callback=event_callback,
+                )
+                if in_turn
+                else None
             )
             halted_reasons: list[dict[str, str]] = []
 
@@ -3014,7 +3438,11 @@ class SessionRunnerService:
                 is_follow_up=is_follow_up,
                 existing_work_units=existing,
                 dispatch_callback=on_dispatch,
+                batch_dispatch_callback=on_batch_dispatch,
                 submit_dag_callback=on_submit_dag,
+                troubleshoot_callback=on_troubleshoot,
+                retry_work_unit_callback=on_retry,
+                replace_work_unit_callback=on_replace,
                 resolve_callback=on_resolve,
                 commit_verified_callback=on_commit_verified,
                 status_callback=on_status,
@@ -3029,8 +3457,13 @@ class SessionRunnerService:
             )
 
             if task.status == TaskStatus.PAUSED_BUDGET:
-                await self._finalize_task_status(task, [], lead_text)
-                return existing, stage_history, False, lead_text
+                await self._finalize_task_status(task, in_turn_outcomes, lead_text)
+                wus_now = (
+                    await self._storage.list_work_units(task.id)
+                    if in_turn_outcomes
+                    else existing
+                )
+                return wus_now, stage_history, False, lead_text
             if not dispatched_this_turn and not submitted_dag_nodes and not queued_units:
                 refreshed = await self._storage.list_work_units(task.id)
                 summary = (
@@ -3124,14 +3557,29 @@ class SessionRunnerService:
                 )
                 turn_ok = task.status not in {TaskStatus.BLOCKED, TaskStatus.FAILED}
                 return refreshed, stage_history, turn_ok, summary
-            queued_units.extend(dispatched_this_turn)
+            queued_units.extend(
+                w for w in dispatched_this_turn if w.id not in executed_in_turn_ids
+            )
         else:
             stage_history.append("orchestrator_turn")
 
         all_dag_nodes = await self._storage.list_dag_nodes(task.id)
-        if all_dag_nodes and (
-            submitted_dag_nodes
-            or any(n.status in {"PENDING", "RUNNING"} for n in all_dag_nodes)
+        pending_dag_nodes = [
+            n
+            for n in all_dag_nodes
+            if n.id not in in_turn_dag_node_ids and n.status in {"PENDING", "RUNNING"}
+        ]
+        if (
+            in_turn
+            and not queued_units
+            and not pending_dag_nodes
+            and (in_turn_outcomes or resolved_this_turn)
+        ):
+            outcomes = list(in_turn_outcomes)
+            base_summary_batch = lead_text.strip()
+        elif all_dag_nodes and (
+            (not in_turn and submitted_dag_nodes)
+            or bool(pending_dag_nodes)
         ):
             runnable_nodes = [
                 n for n in all_dag_nodes if n.status not in {"FAILED", "ESCALATED", "BLOCKED"}
@@ -3244,6 +3692,7 @@ class SessionRunnerService:
         prompt: str,
         work_unit: WorkUnit | None = None,
         dispatch_callback: Any = None,
+        batch_dispatch_callback: Any = None,
         submit_dag_callback: Any = None,
         troubleshoot_callback: Any = None,
         retry_work_unit_callback: Any = None,
@@ -3254,6 +3703,8 @@ class SessionRunnerService:
         status_callback: Any = None,
         complete_session_callback: Any = None,
         create_pr_callback: Any = None,
+        focus_callback: Any = None,
+        steps_callback: Any = None,
         model_override: str | None = None,
         thinking_level_override: str | None = None,
         conversation_id: str | None = None,
@@ -3287,6 +3738,7 @@ class SessionRunnerService:
                 domain=domain,
                 task_id=task.id,
                 dispatch_callback=dispatch_callback,
+                batch_dispatch_callback=batch_dispatch_callback,
                 submit_dag_callback=submit_dag_callback,
                 troubleshoot_callback=troubleshoot_callback,
                 retry_work_unit_callback=retry_work_unit_callback,
@@ -3297,6 +3749,8 @@ class SessionRunnerService:
                 status_callback=status_callback,
                 complete_session_callback=complete_session_callback,
                 create_pr_callback=create_pr_callback,
+                focus_callback=focus_callback or self._make_focus_callback(task.id, event_callback),
+                steps_callback=steps_callback or self._make_steps_callback(task.id, event_callback),
                 event_callback=event_callback,
             )
         )
@@ -3462,12 +3916,18 @@ class SessionRunnerService:
         is_follow_up: bool = False,
         existing_work_units: Sequence[WorkUnit] = (),
         dispatch_callback: Any = None,
+        batch_dispatch_callback: Any = None,
         submit_dag_callback: Any = None,
+        troubleshoot_callback: Any = None,
+        retry_work_unit_callback: Any = None,
+        replace_work_unit_callback: Any = None,
         resolve_callback: Any = None,
         commit_verified_callback: Any = None,
         status_callback: Any = None,
         complete_session_callback: Any = None,
         create_pr_callback: Any = None,
+        focus_callback: Any = None,
+        steps_callback: Any = None,
         model_override: str | None = None,
         use_worktree: bool | None = None,
         interaction_callback: InteractionCallback | None = None,
@@ -3569,7 +4029,11 @@ class SessionRunnerService:
             domain=route.domain,
             prompt=prompt,
             dispatch_callback=dispatch_callback,
+            batch_dispatch_callback=batch_dispatch_callback,
             submit_dag_callback=submit_dag_callback,
+            troubleshoot_callback=troubleshoot_callback,
+            retry_work_unit_callback=retry_work_unit_callback,
+            replace_work_unit_callback=replace_work_unit_callback,
             resolve_callback=resolve_callback,
             commit_verified_callback=commit_verified_callback,
             status_callback=status_callback,
@@ -3585,6 +4049,412 @@ class SessionRunnerService:
             halted_reasons=halted_reasons,
             attachments=attachments,
         )
+
+    async def _next_attempt_for_work_unit(self, task_id: str, work_unit: WorkUnit) -> int:
+        if work_unit.dag_node_id:
+            all_wus = await self._storage.list_work_units(task_id)
+            return (
+                max(
+                    (w.attempt for w in all_wus if w.dag_node_id == work_unit.dag_node_id),
+                    default=work_unit.attempt,
+                )
+                + 1
+            )
+        return work_unit.attempt + 1
+
+    async def _execute_recovery_in_turn(
+        self,
+        task: Task,
+        wu: WorkUnit,
+        *,
+        scope_locks: dict[tuple[str, str], asyncio.Lock] | None = None,
+        executed_in_turn_ids: set[str] | None = None,
+        in_turn_outcomes: list[PipelineRunResult] | None = None,
+        stage_history: list[str] | None = None,
+        model_override: str | None = None,
+        use_worktree: bool | None = None,
+        interaction_callback: InteractionCallback | None = None,
+        event_callback: EventCallback | None = None,
+    ) -> str:
+        lock = (scope_locks if scope_locks is not None else {}).setdefault(
+            _scope_lock_key(wu.domain, wu.target), asyncio.Lock()
+        )
+        async with lock:
+            wus, hist, ok, _ = await self._run_work_unit_with_recovery(
+                task,
+                wu,
+                model_override=model_override,
+                use_worktree=use_worktree,
+                event_callback=event_callback,
+                interaction_callback=interaction_callback,
+                finalize=False,
+                allow_escalation=False,
+            )
+        final_wu = wus[-1]
+        if executed_in_turn_ids is not None:
+            executed_in_turn_ids.update(w.id for w in wus)
+        if stage_history is not None:
+            stage_history.extend(f"{wu.domain}:{s}" for s in hist)
+        if in_turn_outcomes is not None:
+            new_result = PipelineRunResult(
+                completed=ok,
+                work_unit=final_wu,
+                escalated_to_tech_lead=(final_wu.status == WorkUnitStatus.ESCALATED),
+                escalation_reason=final_wu.summary if not ok else "",
+                stage_history=hist,
+            )
+            superseded_ids = {wu.replaces_work_unit_id} if wu.replaces_work_unit_id else set()
+            replaced_idx = next(
+                (
+                    idx
+                    for idx, prev in enumerate(in_turn_outcomes)
+                    if prev.work_unit.id in superseded_ids
+                    or (wu.dag_node_id and prev.work_unit.dag_node_id == wu.dag_node_id)
+                ),
+                None,
+            )
+            if replaced_idx is not None:
+                in_turn_outcomes[replaced_idx] = new_result
+            else:
+                in_turn_outcomes.append(new_result)
+        wt_status = await self._get_worktree_dirty_summary(task.id)
+        return _format_in_turn_wu_result(
+            final_wu,
+            completed=ok,
+            stage_history=hist,
+            wt_status=wt_status,
+        )
+
+    def _make_troubleshoot_callback(
+        self,
+        task: Task,
+        *,
+        default_work_unit: WorkUnit | None = None,
+        restrict_to_default: bool = False,
+        reason: str = "",
+        model_override: str | None = None,
+        use_worktree: bool | None = None,
+        interaction_callback: InteractionCallback | None = None,
+        event_callback: EventCallback | None = None,
+    ) -> Any:
+        async def _on_troubleshoot(
+            *,
+            focus: str = "",
+            include_git_diff: bool = True,
+            work_unit_id: str = "",
+        ) -> str:
+            ts_verdict = await self._cost_controller.check_budget(task)
+            if not ts_verdict.allowed:
+                return f"Budget blocked out-of-DAG troubleshooter: {ts_verdict.reason}"
+
+            target_wu, err_msg = await self._resolve_target_work_unit(
+                task.id,
+                work_unit_id,
+                default_work_unit=default_work_unit,
+                restrict_to_default=restrict_to_default,
+                action_label="troubleshoot",
+                empty_message="No WorkUnits available to troubleshoot in this session.",
+            )
+            if err_msg or target_wu is None:
+                return err_msg or "No WorkUnits available to troubleshoot in this session."
+
+            logs = await self.get_work_unit_logs(target_wu.id)
+            diff_section = ""
+            if include_git_diff:
+                try:
+                    raw_diff = await self._worktree.get_git_diff(
+                        task.id,
+                        sub_repos=(
+                            [target_wu.domain]
+                            if target_wu.domain in self._config.workspace.sub_repos
+                            else None
+                        ),
+                    )
+                    if raw_diff and raw_diff.strip():
+                        diff_section = compact_command_output(raw_diff, max_chars=8_000)
+                    else:
+                        diff_section = "(clean — no uncommitted changes)"
+                except Exception as exc:
+                    diff_section = f"(unable to read git diff: {exc})"
+
+            await self._storage.append_event(
+                TaskEvent(
+                    id=new_id("evt"),
+                    task_id=task.id,
+                    source="session_runner",
+                    event_type="TROUBLESHOOTER_DISPATCHED",
+                    content=f"[{target_wu.id}] Dispatched out-of-DAG troubleshooter"
+                    + (f" ({focus})" if focus else ""),
+                    metadata={
+                        "work_unit_id": target_wu.id,
+                        "dag_node_id": target_wu.dag_node_id,
+                        "focus": focus,
+                    },
+                )
+            )
+            if event_callback is not None:
+                event_callback(
+                    "TROUBLESHOOTER_DISPATCHED",
+                    {
+                        "work_unit_id": target_wu.id,
+                        "dag_node_id": target_wu.dag_node_id,
+                        "focus": focus,
+                    },
+                )
+
+            effective_reason = reason or target_wu.summary or "Escalated/failed WorkUnit."
+            ts_prompt_parts = [
+                f"Out-of-DAG troubleshooting request for WorkUnit `{target_wu.id}` "
+                f"({target_wu.domain}/{target_wu.target or 'general'}, stage=`{target_wu.current_stage_name or '-'}`).",
+                f"Failure / Escalation Reason:\n{effective_reason}",
+            ]
+            if focus:
+                ts_prompt_parts.append(f"Orchestrator Focus:\n{focus}")
+            if target_wu.gate_attempts:
+                ts_prompt_parts.append(f"Gate Attempts: {target_wu.gate_attempts}")
+            if logs:
+                ts_prompt_parts.append(f"Curated Logs & Events:\n{logs}")
+            if include_git_diff:
+                ts_prompt_parts.append(f"Partial Work Git Diff:\n{diff_section}")
+            ts_prompt_parts.append(
+                "Diagnose the root cause concisely. If you apply a targeted environmental/build fix "
+                "in the worktree, state exactly what changed and whether `retry_work_unit` or "
+                "`replace_work_unit` should be used next."
+            )
+            ts_result = await self._invoke_orchestrator_turn(
+                task,
+                role=AgentRole.TROUBLESHOOTER,
+                stage_name="out_of_dag_troubleshooter",
+                domain=target_wu.domain,
+                prompt="\n\n".join(ts_prompt_parts),
+                work_unit=target_wu,
+                model_override=model_override,
+                conversation_id=None,
+                persist_conversation_id=False,
+                use_worktree=use_worktree,
+                interaction_callback=interaction_callback,
+                event_callback=event_callback,
+            )
+            await self._storage.append_event(
+                TaskEvent(
+                    id=new_id("evt"),
+                    task_id=task.id,
+                    source="session_runner",
+                    event_type="TROUBLESHOOTER_COMPLETED",
+                    content=f"[{target_wu.id}] Troubleshooter finished: {ts_result[:240]}",
+                    metadata={
+                        "work_unit_id": target_wu.id,
+                        "dag_node_id": target_wu.dag_node_id,
+                    },
+                )
+            )
+            if event_callback is not None:
+                event_callback(
+                    "TROUBLESHOOTER_COMPLETED",
+                    {
+                        "work_unit_id": target_wu.id,
+                        "dag_node_id": target_wu.dag_node_id,
+                        "content": ts_result[:240],
+                    },
+                )
+            return ts_result
+
+        return _on_troubleshoot
+
+    def _make_retry_callback(
+        self,
+        task: Task,
+        *,
+        default_work_unit: WorkUnit | None = None,
+        restrict_to_default: bool = False,
+        recovery_units: list[WorkUnit] | None = None,
+        execute_in_turn: bool = False,
+        scope_locks: dict[tuple[str, str], asyncio.Lock] | None = None,
+        executed_in_turn_ids: set[str] | None = None,
+        in_turn_outcomes: list[PipelineRunResult] | None = None,
+        stage_history: list[str] | None = None,
+        model_override: str | None = None,
+        use_worktree: bool | None = None,
+        interaction_callback: InteractionCallback | None = None,
+        event_callback: EventCallback | None = None,
+    ) -> Any:
+        async def _on_retry_work_unit(
+            *,
+            guidance: str = "",
+            from_start: bool = False,
+            work_unit_id: str = "",
+        ) -> str:
+            if execute_in_turn and task.status == TaskStatus.PAUSED_BUDGET:
+                return (
+                    "PAUSED_BUDGET: Task budget exceeded. Wait for the user to grant "
+                    "additional budget before retrying."
+                )
+            target_wu, err_msg = await self._resolve_target_work_unit(
+                task.id,
+                work_unit_id,
+                default_work_unit=default_work_unit,
+                restrict_to_default=restrict_to_default,
+                action_label="retry",
+                empty_message="No WorkUnits available to retry in this session.",
+            )
+            if err_msg or target_wu is None:
+                return err_msg or "No WorkUnits available to retry in this session."
+
+            next_attempt = await self._next_attempt_for_work_unit(task.id, target_wu)
+            clean_guidance = guidance.strip()
+            new_prompt = target_wu.prompt
+            if clean_guidance and clean_guidance not in new_prompt:
+                new_prompt = f"{new_prompt}\n\nRetry guidance: {clean_guidance}"
+            retry_wu = WorkUnit(
+                id=new_id("wu"),
+                task_id=task.id,
+                title=target_wu.title,
+                domain=target_wu.domain,
+                target=target_wu.target,
+                pipeline_template=target_wu.pipeline_template,
+                complexity=target_wu.complexity,
+                skills=list(target_wu.skills),
+                prompt=new_prompt,
+                current_stage_idx=0 if from_start else target_wu.current_stage_idx,
+                current_stage_name="" if from_start else target_wu.current_stage_name,
+                gate_attempts={},
+                last_file_modified_at=0.0 if from_start else target_wu.last_file_modified_at,
+                last_gate_passed_at=0.0 if from_start else target_wu.last_gate_passed_at,
+                commit_sha=None,
+                status=WorkUnitStatus.PENDING,
+                summary="",
+                dag_node_id=target_wu.dag_node_id,
+                attempt=next_attempt,
+                kind="retry",
+                replaces_work_unit_id=target_wu.id,
+            )
+            await self._storage.upsert_work_unit(retry_wu)
+            if target_wu.dag_node_id:
+                await self._set_dag_node_pending(target_wu.dag_node_id, retry_wu.id)
+            await self._emit_work_unit_event(
+                task.id,
+                retry_wu,
+                "WORK_UNIT_RETRY_SCHEDULED",
+                f"[{retry_wu.id}] Scheduled retry attempt #{next_attempt} on DAG node "
+                f"{target_wu.dag_node_id or '-'} (replaces {target_wu.id})",
+                event_callback=event_callback,
+            )
+            if recovery_units is not None:
+                recovery_units.append(retry_wu)
+            if execute_in_turn:
+                return await self._execute_recovery_in_turn(
+                    task,
+                    retry_wu,
+                    scope_locks=scope_locks,
+                    executed_in_turn_ids=executed_in_turn_ids,
+                    in_turn_outcomes=in_turn_outcomes,
+                    stage_history=stage_history,
+                    model_override=model_override,
+                    use_worktree=use_worktree,
+                    interaction_callback=interaction_callback,
+                    event_callback=event_callback,
+                )
+            return (
+                f"Scheduled retry WorkUnit {retry_wu.id} (attempt #{next_attempt}, "
+                f"from_start={bool(from_start)}) on DAG node {target_wu.dag_node_id or 'standalone'}."
+            )
+
+        return _on_retry_work_unit
+
+    def _make_replace_callback(
+        self,
+        task: Task,
+        *,
+        default_work_unit: WorkUnit | None = None,
+        restrict_to_default: bool = False,
+        recovery_units: list[WorkUnit] | None = None,
+        execute_in_turn: bool = False,
+        scope_locks: dict[tuple[str, str], asyncio.Lock] | None = None,
+        executed_in_turn_ids: set[str] | None = None,
+        in_turn_outcomes: list[PipelineRunResult] | None = None,
+        stage_history: list[str] | None = None,
+        model_override: str | None = None,
+        use_worktree: bool | None = None,
+        interaction_callback: InteractionCallback | None = None,
+        event_callback: EventCallback | None = None,
+    ) -> Any:
+        async def _on_replace_work_unit(
+            *,
+            prompt: str,
+            title: str = "",
+            pipeline_template: str = "",
+            complexity: str = "",
+            skills: list[str] | None = None,
+            work_unit_id: str = "",
+        ) -> str:
+            if execute_in_turn and task.status == TaskStatus.PAUSED_BUDGET:
+                return (
+                    "PAUSED_BUDGET: Task budget exceeded. Wait for the user to grant "
+                    "additional budget before replacing a WorkUnit."
+                )
+            clean_prompt = (prompt or "").strip()
+            if not clean_prompt:
+                return "Error: `replace_work_unit` requires a non-empty `prompt`."
+            target_wu, err_msg = await self._resolve_target_work_unit(
+                task.id,
+                work_unit_id,
+                default_work_unit=default_work_unit,
+                restrict_to_default=restrict_to_default,
+                action_label="replace",
+                empty_message="No WorkUnits available to replace in this session.",
+            )
+            if err_msg or target_wu is None:
+                return err_msg or "No WorkUnits available to replace in this session."
+
+            next_attempt = await self._next_attempt_for_work_unit(task.id, target_wu)
+            rep_wu = WorkUnit(
+                id=new_id("wu"),
+                task_id=task.id,
+                title=(title or "").strip() or target_wu.title,
+                domain=target_wu.domain,
+                target=target_wu.target,
+                pipeline_template=(pipeline_template or "").strip() or target_wu.pipeline_template,
+                complexity=(complexity or "").strip() or target_wu.complexity,
+                skills=list(skills) if skills is not None else list(target_wu.skills),
+                prompt=clean_prompt,
+                status=WorkUnitStatus.PENDING,
+                dag_node_id=target_wu.dag_node_id,
+                attempt=next_attempt,
+                kind="replacement",
+                replaces_work_unit_id=target_wu.id,
+            )
+            await self._storage.upsert_work_unit(rep_wu)
+            if target_wu.dag_node_id:
+                await self._set_dag_node_pending(target_wu.dag_node_id, rep_wu.id)
+            await self._emit_work_unit_event(
+                task.id,
+                rep_wu,
+                "WORK_UNIT_REPLACED",
+                f"[{rep_wu.id}] Replaced {target_wu.id} on DAG node "
+                f"{target_wu.dag_node_id or '-'} (attempt #{next_attempt})",
+                event_callback=event_callback,
+            )
+            if recovery_units is not None:
+                recovery_units.append(rep_wu)
+            if execute_in_turn:
+                return await self._execute_recovery_in_turn(
+                    task,
+                    rep_wu,
+                    scope_locks=scope_locks,
+                    executed_in_turn_ids=executed_in_turn_ids,
+                    in_turn_outcomes=in_turn_outcomes,
+                    stage_history=stage_history,
+                    model_override=model_override,
+                    use_worktree=use_worktree,
+                    interaction_callback=interaction_callback,
+                    event_callback=event_callback,
+                )
+            return (
+                f"Replaced {target_wu.id} with {rep_wu.id} (attempt #{next_attempt}) on DAG node "
+                f"{target_wu.dag_node_id or 'standalone'}."
+            )
+
+        return _on_replace_work_unit
 
     async def _run_orchestrator_escalation(
         self,
@@ -3629,222 +4499,30 @@ class SessionRunnerService:
             event_callback=event_callback,
         )
         on_status = self._make_status_callback(task.id)
-
-        async def _next_attempt_for_node() -> int:
-            all_wus = await self._storage.list_work_units(task.id)
-            if work_unit.dag_node_id:
-                return (
-                    max(
-                        (w.attempt for w in all_wus if w.dag_node_id == work_unit.dag_node_id),
-                        default=work_unit.attempt,
-                    )
-                    + 1
-                )
-            return work_unit.attempt + 1
-
-        async def _on_troubleshoot(
-            *,
-            focus: str = "",
-            include_git_diff: bool = True,
-        ) -> str:
-            ts_verdict = await self._cost_controller.check_budget(task)
-            if not ts_verdict.allowed:
-                return f"Budget blocked out-of-DAG troubleshooter: {ts_verdict.reason}"
-
-            logs = await self.get_work_unit_logs(work_unit.id)
-            diff_section = ""
-            if include_git_diff:
-                try:
-                    raw_diff = await self._worktree.get_git_diff(
-                        task.id,
-                        sub_repos=(
-                            [work_unit.domain]
-                            if work_unit.domain in self._config.workspace.sub_repos
-                            else None
-                        ),
-                    )
-                    if raw_diff and raw_diff.strip():
-                        diff_section = compact_command_output(raw_diff, max_chars=8_000)
-                    else:
-                        diff_section = "(clean — no uncommitted changes)"
-                except Exception as exc:
-                    diff_section = f"(unable to read git diff: {exc})"
-
-            await self._storage.append_event(
-                TaskEvent(
-                    id=new_id("evt"),
-                    task_id=task.id,
-                    source="session_runner",
-                    event_type="TROUBLESHOOTER_DISPATCHED",
-                    content=f"[{work_unit.id}] Dispatched out-of-DAG troubleshooter"
-                    + (f" ({focus})" if focus else ""),
-                    metadata={
-                        "work_unit_id": work_unit.id,
-                        "dag_node_id": work_unit.dag_node_id,
-                        "focus": focus,
-                    },
-                )
-            )
-            if event_callback is not None:
-                event_callback(
-                    "TROUBLESHOOTER_DISPATCHED",
-                    {
-                        "work_unit_id": work_unit.id,
-                        "dag_node_id": work_unit.dag_node_id,
-                        "focus": focus,
-                    },
-                )
-
-            ts_prompt_parts = [
-                f"Out-of-DAG troubleshooting request for WorkUnit `{work_unit.id}` "
-                f"({work_unit.domain}/{work_unit.target or 'general'}, stage=`{work_unit.current_stage_name or '-'}`).",
-                f"Failure / Escalation Reason:\n{reason}",
-            ]
-            if focus:
-                ts_prompt_parts.append(f"Orchestrator Focus:\n{focus}")
-            if work_unit.gate_attempts:
-                ts_prompt_parts.append(f"Gate Attempts: {work_unit.gate_attempts}")
-            if logs:
-                ts_prompt_parts.append(f"Curated Logs & Events:\n{logs}")
-            if include_git_diff:
-                ts_prompt_parts.append(f"Partial Work Git Diff:\n{diff_section}")
-            ts_prompt_parts.append(
-                "Diagnose the root cause concisely. If you apply a targeted environmental/build fix "
-                "in the worktree, state exactly what changed and whether `retry_work_unit` or "
-                "`replace_work_unit` should be used next."
-            )
-            ts_result = await self._invoke_orchestrator_turn(
-                task,
-                role=AgentRole.TROUBLESHOOTER,
-                stage_name="out_of_dag_troubleshooter",
-                domain=work_unit.domain,
-                prompt="\n\n".join(ts_prompt_parts),
-                work_unit=work_unit,
-                model_override=model_override,
-                conversation_id=None,
-                persist_conversation_id=False,
-                use_worktree=use_worktree,
-                interaction_callback=interaction_callback,
-                event_callback=event_callback,
-            )
-            await self._storage.append_event(
-                TaskEvent(
-                    id=new_id("evt"),
-                    task_id=task.id,
-                    source="session_runner",
-                    event_type="TROUBLESHOOTER_COMPLETED",
-                    content=f"[{work_unit.id}] Troubleshooter finished: {ts_result[:240]}",
-                    metadata={
-                        "work_unit_id": work_unit.id,
-                        "dag_node_id": work_unit.dag_node_id,
-                    },
-                )
-            )
-            if event_callback is not None:
-                event_callback(
-                    "TROUBLESHOOTER_COMPLETED",
-                    {
-                        "work_unit_id": work_unit.id,
-                        "dag_node_id": work_unit.dag_node_id,
-                        "content": ts_result[:240],
-                    },
-                )
-            return ts_result
-
-        async def _on_retry_work_unit(
-            *,
-            guidance: str = "",
-            from_start: bool = False,
-        ) -> str:
-            next_attempt = await _next_attempt_for_node()
-            clean_guidance = guidance.strip()
-            new_prompt = work_unit.prompt
-            if clean_guidance and clean_guidance not in new_prompt:
-                new_prompt = f"{new_prompt}\n\nRetry guidance: {clean_guidance}"
-            retry_wu = WorkUnit(
-                id=new_id("wu"),
-                task_id=task.id,
-                title=work_unit.title,
-                domain=work_unit.domain,
-                target=work_unit.target,
-                pipeline_template=work_unit.pipeline_template,
-                complexity=work_unit.complexity,
-                skills=list(work_unit.skills),
-                prompt=new_prompt,
-                current_stage_idx=0 if from_start else work_unit.current_stage_idx,
-                current_stage_name="" if from_start else work_unit.current_stage_name,
-                gate_attempts={},
-                last_file_modified_at=0.0 if from_start else work_unit.last_file_modified_at,
-                last_gate_passed_at=0.0 if from_start else work_unit.last_gate_passed_at,
-                commit_sha=None,
-                status="PENDING",
-                summary="",
-                dag_node_id=work_unit.dag_node_id,
-                attempt=next_attempt,
-                kind="retry",
-                replaces_work_unit_id=work_unit.id,
-            )
-            await self._storage.upsert_work_unit(retry_wu)
-            if work_unit.dag_node_id:
-                await self._set_dag_node_pending(work_unit.dag_node_id, retry_wu.id)
-            await self._emit_work_unit_event(
-                task.id,
-                retry_wu,
-                "WORK_UNIT_RETRY_SCHEDULED",
-                f"[{retry_wu.id}] Scheduled retry attempt #{next_attempt} on DAG node "
-                f"{work_unit.dag_node_id or '-'} (replaces {work_unit.id})",
-                event_callback=event_callback,
-            )
-            recovery_units.append(retry_wu)
-            return (
-                f"Scheduled retry WorkUnit {retry_wu.id} (attempt #{next_attempt}, "
-                f"from_start={bool(from_start)}) on DAG node {work_unit.dag_node_id or 'standalone'}."
-            )
-
-        async def _on_replace_work_unit(
-            *,
-            prompt: str,
-            title: str = "",
-            pipeline_template: str = "",
-            complexity: str = "",
-            skills: list[str] | None = None,
-        ) -> str:
-            clean_prompt = (prompt or "").strip()
-            if not clean_prompt:
-                return "Error: `replace_work_unit` requires a non-empty `prompt`."
-            next_attempt = await _next_attempt_for_node()
-            rep_wu = WorkUnit(
-                id=new_id("wu"),
-                task_id=task.id,
-                title=(title or "").strip() or work_unit.title,
-                domain=work_unit.domain,
-                target=work_unit.target,
-                pipeline_template=(pipeline_template or "").strip() or work_unit.pipeline_template,
-                complexity=(complexity or "").strip() or work_unit.complexity,
-                skills=list(skills) if skills is not None else list(work_unit.skills),
-                prompt=clean_prompt,
-                status="PENDING",
-                dag_node_id=work_unit.dag_node_id,
-                attempt=next_attempt,
-                kind="replacement",
-                replaces_work_unit_id=work_unit.id,
-            )
-            await self._storage.upsert_work_unit(rep_wu)
-            if work_unit.dag_node_id:
-                await self._set_dag_node_pending(work_unit.dag_node_id, rep_wu.id)
-            await self._emit_work_unit_event(
-                task.id,
-                rep_wu,
-                "WORK_UNIT_REPLACED",
-                f"[{rep_wu.id}] Replaced {work_unit.id} on DAG node "
-                f"{work_unit.dag_node_id or '-'} (attempt #{next_attempt})",
-                event_callback=event_callback,
-            )
-            recovery_units.append(rep_wu)
-            return (
-                f"Replaced {work_unit.id} with {rep_wu.id} (attempt #{next_attempt}) on DAG node "
-                f"{work_unit.dag_node_id or 'standalone'}."
-            )
+        _on_troubleshoot = self._make_troubleshoot_callback(
+            task,
+            default_work_unit=work_unit,
+            restrict_to_default=True,
+            reason=reason,
+            model_override=model_override,
+            use_worktree=use_worktree,
+            interaction_callback=interaction_callback,
+            event_callback=event_callback,
+        )
+        _on_retry_work_unit = self._make_retry_callback(
+            task,
+            default_work_unit=work_unit,
+            restrict_to_default=True,
+            recovery_units=recovery_units,
+            event_callback=event_callback,
+        )
+        _on_replace_work_unit = self._make_replace_callback(
+            task,
+            default_work_unit=work_unit,
+            restrict_to_default=True,
+            recovery_units=recovery_units,
+            event_callback=event_callback,
+        )
 
         prompt = (
             f"WorkUnit '{work_unit.title}' ({work_unit.domain}, target={work_unit.target or 'none'}, "
