@@ -395,3 +395,339 @@ async def test_plan_mode_requires_explicit_approval_for_freeform_feedback(tmp_pa
     finally:
         await container.scheduler.shutdown()
 
+
+@pytest.mark.asyncio
+async def test_plan_fields_sqlite_persistence_and_migration(tmp_path: Path) -> None:
+    import aiosqlite
+
+    from app.adapters.outbound.sqlite_storage import SQLiteStorageAdapter
+    from app.domain.models import Task
+
+    db_path = tmp_path / "fresh.db"
+    storage = SQLiteStorageAdapter(db_path)
+    await storage.initialize()
+    default_task = Task(
+        id="session_plan_defaults",
+        title="Defaults",
+        prompt="Check defaults",
+        plan_mode=True,
+    )
+    await storage.upsert_task(default_task)
+    loaded_default = await storage.get_task(default_task.id)
+    assert loaded_default is not None
+    assert loaded_default.plan_markdown is None
+    assert loaded_default.plan_approved is False
+
+    saved_task = Task(
+        id="session_plan_saved",
+        title="Saved plan",
+        prompt="Implement feature",
+        plan_mode=True,
+        plan_markdown="## Plan\n1. Step A\n2. Step B",
+        plan_approved=True,
+    )
+    await storage.upsert_task(saved_task)
+    loaded_saved = await storage.get_task(saved_task.id)
+    assert loaded_saved is not None
+    assert loaded_saved.plan_markdown == "## Plan\n1. Step A\n2. Step B"
+    assert loaded_saved.plan_approved is True
+
+    # Legacy DB without plan_markdown / plan_approved columns migrates cleanly
+    legacy_db = tmp_path / "legacy.db"
+    async with aiosqlite.connect(legacy_db) as conn:
+        await conn.executescript(
+            """
+            CREATE TABLE tasks (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                status TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                domain TEXT,
+                target TEXT,
+                pipeline_template TEXT,
+                conversation_id TEXT,
+                worktree_path TEXT,
+                branch_name TEXT,
+                touched_repos_json TEXT NOT NULL DEFAULT '[]',
+                max_usd REAL,
+                extra_usd_granted REAL NOT NULL DEFAULT 0.0,
+                review_gate INTEGER NOT NULL DEFAULT 0,
+                plan_mode INTEGER NOT NULL DEFAULT 0,
+                pending_question TEXT,
+                review_summary TEXT,
+                error_message TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO tasks (
+                id, title, prompt, status, mode, plan_mode, created_at, updated_at
+            ) VALUES (
+                'session_legacy_1', 'Legacy', 'Do work', 'WAITING_FOR_INPUT', 'multi', 1,
+                '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+            );
+            """
+        )
+        await conn.commit()
+
+    migrated = SQLiteStorageAdapter(legacy_db)
+    await migrated.initialize()
+    async with aiosqlite.connect(legacy_db) as conn:
+        cur = await conn.execute("PRAGMA table_info(tasks)")
+        cols = {row[1] for row in await cur.fetchall()}
+    assert "plan_markdown" in cols
+    assert "plan_approved" in cols
+
+    legacy_task = await migrated.get_task("session_legacy_1")
+    assert legacy_task is not None
+    assert legacy_task.plan_mode is True
+    assert legacy_task.plan_markdown is None
+    assert legacy_task.plan_approved is False
+
+
+@pytest.mark.asyncio
+async def test_plan_review_chat_qa_preserves_plan_and_stays_in_review(tmp_path: Path) -> None:
+    # Path A: fallback WAITING_FOR_INPUT (no live PendingInteraction future)
+    seen_prompts: list[str] = []
+    qa_dispatch_err: list[str] = []
+    turn_idx = 0
+
+    async def turn_runner_fallback(ctx: dict[str, Any]) -> StageTurnResult:
+        nonlocal turn_idx
+        usage = TokenUsage(prompt_tokens=40, candidate_tokens=20, total_tokens=60)
+        if ctx.get("role") == AgentRole.ORCHESTRATOR:
+            turn_idx += 1
+            seen_prompts.append(ctx.get("prompt", ""))
+            if turn_idx == 1:
+                return StageTurnResult(
+                    response_text="## Proposed Plan\n1. Inspect module\n2. Patch logic",
+                    usage=usage,
+                )
+            tools = {t.__name__: t for t in ctx.get("tools", ())}
+            err = await tools["dispatch_work_unit"](
+                domain="docs", target="", prompt="Should be blocked during Q&A"
+            )
+            qa_dispatch_err.append(str(err))
+            return StageTurnResult(
+                response_text="Step 2 only updates the validation branch without changing callers.",
+                usage=usage,
+            )
+        return StageTurnResult(response_text="Done", usage=usage)
+
+    container = await _build_container(tmp_path / "fallback", turn_runner_fallback)
+    await container.scheduler.start(enqueue_existing_queued=False)
+    try:
+        task = await container.scheduler.create_and_enqueue_session(
+            "Plan a safe change", domain="docs", mode="multi", plan_mode=True, use_worktree=False
+        )
+        for _ in range(100):
+            t = await container.storage.get_task(task.id)
+            if t and t.status == TaskStatus.WAITING_FOR_INPUT:
+                break
+            await asyncio.sleep(0.02)
+        t1 = await container.storage.get_task(task.id)
+        assert t1 is not None
+        assert t1.status == TaskStatus.WAITING_FOR_INPUT
+        assert t1.plan_markdown == "## Proposed Plan\n1. Inspect module\n2. Patch logic"
+        assert t1.plan_approved is False
+
+        await container.scheduler.send_message(task.id, "Does step 2 break callers?")
+        for _ in range(100):
+            t = await container.storage.get_task(task.id)
+            msgs = await container.storage.list_task_messages(task.id)
+            if (
+                t
+                and t.status == TaskStatus.WAITING_FOR_INPUT
+                and any("validation branch" in m.content for m in msgs)
+            ):
+                break
+            await asyncio.sleep(0.02)
+
+        t2 = await container.storage.get_task(task.id)
+        assert t2 is not None
+        assert t2.status == TaskStatus.WAITING_FOR_INPUT
+        assert t2.plan_markdown == "## Proposed Plan\n1. Inspect module\n2. Patch logic"
+        assert t2.plan_approved is False
+        assert len(seen_prompts) == 2
+        assert "[PLAN Q&A" in seen_prompts[1]
+        assert qa_dispatch_err and "PLAN MODE" in qa_dispatch_err[0]
+        msgs = await container.storage.list_task_messages(task.id)
+        user_msgs = [m.content for m in msgs if m.sender == "user"]
+        assert "Does step 2 break callers?" in user_msgs
+        assert not any(m.startswith("[Answer]") or m.startswith("[PLAN Q&A") for m in user_msgs)
+    finally:
+        await container.scheduler.shutdown()
+
+    # Path B: live PendingInteraction future while suspended in ask_question
+    live_answers: list[str] = []
+
+    async def turn_runner_live(ctx: dict[str, Any]) -> StageTurnResult:
+        usage = TokenUsage(prompt_tokens=40, candidate_tokens=20, total_tokens=60)
+        if ctx.get("role") == AgentRole.ORCHESTRATOR:
+            icb = ctx["interaction_callback"]
+            ans = await icb(
+                [
+                    {
+                        "question": "## Live Plan\n1. Add helper\n2. Add test",
+                        "options": [
+                            {"id": "approve", "text": "Approve plan and start implementation"},
+                            {"id": "revise", "text": "Revise plan"},
+                        ],
+                    }
+                ]
+            )
+            live_answers.extend(ans)
+            return StageTurnResult(
+                response_text="The helper only lives in utils.py.",
+                usage=usage,
+            )
+        return StageTurnResult(response_text="Done", usage=usage)
+
+    container_live = await _build_container(tmp_path / "live", turn_runner_live)
+    await container_live.scheduler.start(enqueue_existing_queued=False)
+    try:
+        task_live = await container_live.scheduler.create_and_enqueue_session(
+            "Plan helper", domain="docs", mode="multi", plan_mode=True, use_worktree=False
+        )
+        for _ in range(100):
+            t = await container_live.storage.get_task(task_live.id)
+            if t and t.status == TaskStatus.WAITING_FOR_INPUT:
+                break
+            await asyncio.sleep(0.02)
+        t_wait = await container_live.storage.get_task(task_live.id)
+        assert t_wait is not None
+        assert t_wait.plan_markdown == "## Live Plan\n1. Add helper\n2. Add test"
+
+        await container_live.scheduler.send_message(task_live.id, "Where does the helper live?")
+        for _ in range(100):
+            t = await container_live.storage.get_task(task_live.id)
+            msgs = await container_live.storage.list_task_messages(task_live.id)
+            if (
+                t
+                and t.status == TaskStatus.WAITING_FOR_INPUT
+                and any("utils.py" in m.content for m in msgs)
+            ):
+                break
+            await asyncio.sleep(0.02)
+
+        t_after = await container_live.storage.get_task(task_live.id)
+        assert t_after is not None
+        assert t_after.status == TaskStatus.WAITING_FOR_INPUT
+        assert t_after.plan_markdown == "## Live Plan\n1. Add helper\n2. Add test"
+        assert t_after.plan_approved is False
+        assert live_answers and live_answers[0].startswith("[PLAN Q&A")
+    finally:
+        await container_live.scheduler.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_plan_revision_updates_plan_and_approval_dispatches_work_unit(tmp_path: Path) -> None:
+    orch_turn = 0
+
+    async def turn_runner(ctx: dict[str, Any]) -> StageTurnResult:
+        nonlocal orch_turn
+        role: AgentRole = ctx["role"]
+        usage = TokenUsage(prompt_tokens=40, candidate_tokens=20, total_tokens=60)
+        if role == AgentRole.ORCHESTRATOR:
+            orch_turn += 1
+            tools = {t.__name__: t for t in ctx.get("tools", ())}
+            if orch_turn == 1:
+                return StageTurnResult(
+                    response_text="## Plan v1\n1. Initial step",
+                    usage=usage,
+                )
+            if orch_turn == 2:
+                return StageTurnResult(
+                    response_text="## Plan v2\n1. Initial step\n2. Add unit tests",
+                    usage=usage,
+                )
+            msg = await tools["dispatch_work_unit"](
+                domain="docs",
+                target="",
+                pipeline_template="standard_change",
+                prompt="Execute Plan v2",
+            )
+            assert str(msg).startswith("Dispatched wu_")
+            return StageTurnResult(response_text="Dispatched WorkUnit.", usage=usage)
+        if role in {AgentRole.JUNIOR_CODER, AgentRole.SENIOR_CODER, AgentRole.DOC_WRITER}:
+            target_md = Path(ctx["worktree_path"]) / "docs" / "README.md"
+            target_md.parent.mkdir(parents=True, exist_ok=True)
+            target_md.write_text("# Updated\n", encoding="utf-8")
+            return StageTurnResult(response_text="Updated README.", usage=usage, files_modified=True)
+        if role == AgentRole.REVIEWER:
+            return StageTurnResult(response_text="LGTM", usage=usage, files_modified=False)
+        return StageTurnResult(response_text="Done", usage=usage, files_modified=False)
+
+    async def cmd_runner(cmd: list[str], cwd: Path, env: dict[str, str]) -> tuple[int, str, str]:
+        return 0, "ok", ""
+
+    (tmp_path / "docs").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".wintermute").mkdir(parents=True, exist_ok=True)
+    default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
+    cfg = load_config(workspace_root=tmp_path, default_toml_path=default_toml)
+    container = build_container(
+        cfg,
+        turn_runner=turn_runner,
+        command_runner=cmd_runner,
+        dump_provider=lambda _ws: {
+            "recipes": {},
+            "modules": {
+                "docs": {"recipes": {}},
+                "git": {"recipes": {"status": {"name": "status", "doc": "status", "parameters": []}}},
+            },
+        },
+    )
+    await container.storage.initialize()
+    await container.scheduler.start(enqueue_existing_queued=False)
+    try:
+        task = await container.scheduler.create_and_enqueue_session(
+            "Build feature with tests",
+            domain="docs",
+            mode="multi",
+            plan_mode=True,
+            use_worktree=False,
+        )
+        for _ in range(100):
+            t = await container.storage.get_task(task.id)
+            if t and t.status == TaskStatus.WAITING_FOR_INPUT:
+                break
+            await asyncio.sleep(0.02)
+
+        t1 = await container.storage.get_task(task.id)
+        assert t1 is not None
+        assert t1.plan_markdown == "## Plan v1\n1. Initial step"
+        assert t1.plan_approved is False
+
+        await container.scheduler.answer_interaction(task.id, ["Revise plan: add unit tests"])
+        for _ in range(100):
+            t = await container.storage.get_task(task.id)
+            if t and t.status == TaskStatus.WAITING_FOR_INPUT and orch_turn >= 2:
+                break
+            await asyncio.sleep(0.02)
+
+        t2 = await container.storage.get_task(task.id)
+        assert t2 is not None
+        assert t2.status == TaskStatus.WAITING_FOR_INPUT
+        assert t2.plan_approved is False
+        assert t2.plan_markdown == "## Plan v2\n1. Initial step\n2. Add unit tests"
+
+        await container.scheduler.answer_interaction(
+            task.id, ["Approve plan and start implementation"]
+        )
+        for _ in range(100):
+            t = await container.storage.get_task(task.id)
+            if t and t.status == TaskStatus.COMPLETED:
+                break
+            await asyncio.sleep(0.02)
+
+        t3 = await container.storage.get_task(task.id)
+        assert t3 is not None
+        assert t3.status == TaskStatus.COMPLETED
+        assert t3.plan_approved is True
+        wus = await container.storage.list_work_units(task.id)
+        assert len(wus) == 1
+        assert wus[0].status == "COMPLETED"
+    finally:
+        await container.scheduler.shutdown()
+
+

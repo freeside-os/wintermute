@@ -1427,7 +1427,6 @@ async def test_web_session_pr_pending_merged_ui_and_delete_guard(tmp_path: Path)
         await app.stop()
 
 
-
 @pytest.mark.asyncio
 async def test_cancelled_session_with_open_pr_can_be_deleted_and_keeps_remote_branch(
     tmp_path: Path,
@@ -1494,5 +1493,201 @@ async def test_cancelled_session_with_open_pr_can_be_deleted_and_keeps_remote_br
 
         mock_cleanup.assert_awaited_once_with(t.id, delete_remote_branch=False)
         assert (await client.get(f"/api/sessions/{t.id}")).status == 404
+    finally:
+        await app.stop()
+
+
+@pytest.mark.asyncio
+async def test_web_plan_review_routes_and_context(tmp_path: Path) -> None:
+    from app.adapters.inbound.web.routes_sessions import _load_session_detail_context
+    from app.domain.models import Task, TaskMessage, TaskStatus
+
+    _init_git_repo(tmp_path / "docs", "README.md", "# Docs\n")
+    (tmp_path / ".wintermute").mkdir(parents=True, exist_ok=True)
+    default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
+    cfg = load_config(workspace_root=tmp_path, default_toml_path=default_toml)
+
+    orch_calls = 0
+
+    async def turn_runner(ctx: dict[str, Any]) -> StageTurnResult:
+        nonlocal orch_calls
+        role: AgentRole = ctx["role"]
+        usage = TokenUsage(prompt_tokens=100, candidate_tokens=50, total_tokens=150)
+        if role == AgentRole.ORCHESTRATOR:
+            orch_calls += 1
+            if orch_calls == 1:
+                return StageTurnResult(
+                    response_text="## Plan v1\n1. Inspect docs",
+                    usage=usage,
+                )
+            if orch_calls == 2:
+                return StageTurnResult(
+                    response_text="## Plan v2\n1. Inspect docs\n2. Add examples",
+                    usage=usage,
+                )
+            for tool in ctx["tools"]:
+                if getattr(tool, "__name__", "") == "dispatch_work_unit":
+                    msg = await tool(
+                        domain="docs",
+                        pipeline_template="standard_change",
+                        prompt="Execute Plan v2",
+                    )
+                    return StageTurnResult(response_text=f"Dispatched: {msg}", usage=usage)
+        if role in {AgentRole.JUNIOR_CODER, AgentRole.SENIOR_CODER, AgentRole.DOC_WRITER}:
+            target_md = Path(ctx["worktree_path"]) / "docs" / "README.md"
+            target_md.parent.mkdir(parents=True, exist_ok=True)
+            target_md.write_text("# Docs Updated\n", encoding="utf-8")
+            return StageTurnResult(response_text="Updated README.", usage=usage, files_modified=True)
+        if role == AgentRole.REVIEWER:
+            return StageTurnResult(response_text="LGTM", usage=usage, files_modified=False)
+        return StageTurnResult(response_text="Done", usage=usage, files_modified=False)
+
+    async def cmd_runner(cmd: list[str], cwd: Path, env: dict[str, str]) -> tuple[int, str, str]:
+        return 0, "ok", ""
+
+    container = build_container(
+        config=cfg,
+        turn_runner=turn_runner,
+        command_runner=cmd_runner,
+        dump_provider=_fake_dump,
+    )
+    app = create_app(
+        container=container,
+        sync_pricing=False,
+        enable_telemetry_middleware=False,
+    )
+    await app.start()
+    try:
+        client = TestClient(app)
+
+        # 1. Context & API flags with persisted plan_markdown + subsequent Q&A assistant reply
+        qa_task = Task(
+            id="session_plan_ctx_1",
+            title="Plan context session",
+            prompt="Add examples",
+            status=TaskStatus.WAITING_FOR_INPUT,
+            mode="multi",
+            plan_mode=True,
+            plan_markdown="## Active Plan\n1. Step One\n2. Step Two",
+            plan_approved=False,
+            pending_question="Review the proposed plan above.",
+        )
+        await container.storage.upsert_task(qa_task)
+        await container.storage.append_task_message(
+            TaskMessage(
+                id="msg_qa_reply",
+                task_id=qa_task.id,
+                sender="assistant",
+                content="Q&A chat reply that must not overwrite the active plan.",
+            )
+        )
+
+        ctx = await _load_session_detail_context(container, qa_task.id)
+        assert ctx["plan_markdown"] == "## Active Plan\n1. Step One\n2. Step Two"
+        assert ctx["is_plan_review"] is True
+        assert ctx["is_change_review"] is False
+        assert ctx["awaiting_change_approval"] is False
+        assert ctx["completion_report"]["summary"] == "## Active Plan\n1. Step One\n2. Step Two"
+
+        api_qa = await (await client.get(f"/api/sessions/{qa_task.id}")).json()
+        assert api_qa["session"]["plan_markdown"] == "## Active Plan\n1. Step One\n2. Step Two"
+        assert api_qa["session"]["plan_approved"] is False
+        assert api_qa["plan_markdown"] == "## Active Plan\n1. Step One\n2. Step Two"
+        assert api_qa["is_plan_review"] is True
+        assert api_qa["is_change_review"] is False
+        assert api_qa["awaiting_change_approval"] is False
+
+        # 2. READY_FOR_REVIEW context flags
+        change_task = Task(
+            id="session_change_review_1",
+            title="Change review session",
+            prompt="Review changes",
+            status=TaskStatus.READY_FOR_REVIEW,
+            mode="multi",
+            plan_mode=True,
+            plan_markdown="## Active Plan\n1. Done",
+            plan_approved=True,
+        )
+        await container.storage.upsert_task(change_task)
+        api_change = await (await client.get(f"/api/sessions/{change_task.id}")).json()
+        assert api_change["is_plan_review"] is False
+        assert api_change["is_change_review"] is True
+        assert api_change["awaiting_change_approval"] is True
+
+        # 3. End-to-end plan lifecycle via /plan/request-changes and /plan/approve
+        create_r = await client.post(
+            "/api/sessions",
+            content=JSONContent(
+                {
+                    "prompt": "Update docs with examples",
+                    "domain": "docs",
+                    "mode": "multi",
+                    "plan_mode": True,
+                    "use_worktree": False,
+                }
+            ),
+            headers=csrf_hdr,
+        )
+        assert create_r.status == 201
+        task_id = (await create_r.json())["session"]["id"]
+
+        for _ in range(100):
+            r = await (await client.get(f"/api/sessions/{task_id}")).json()
+            if r["session"]["status"] == "WAITING_FOR_INPUT":
+                break
+            await asyncio.sleep(0.02)
+        assert r["session"]["status"] == "WAITING_FOR_INPUT"
+        assert r["plan_markdown"] == "## Plan v1\n1. Inspect docs"
+        assert r["session"]["plan_approved"] is False
+        assert r["is_plan_review"] is True
+
+        # Empty feedback -> 400
+        bad_req = await client.post(
+            f"/api/sessions/{task_id}/plan/request-changes",
+            content=JSONContent({"feedback": "   "}),
+            headers=csrf_hdr,
+        )
+        assert bad_req.status == 400
+
+        # Valid request-changes -> revises plan and keeps plan_approved=False
+        rev_req = await client.post(
+            f"/api/sessions/{task_id}/plan/request-changes",
+            content=JSONContent({"feedback": "Please add examples"}),
+            headers=csrf_hdr,
+        )
+        assert rev_req.status == 200
+        rev_body = await rev_req.json()
+        assert rev_body["answered"] is True
+        assert rev_body["session"]["plan_approved"] is False
+
+        for _ in range(100):
+            r2 = await (await client.get(f"/api/sessions/{task_id}")).json()
+            if r2["session"]["status"] == "WAITING_FOR_INPUT" and orch_calls >= 2:
+                break
+            await asyncio.sleep(0.02)
+        assert r2["session"]["status"] == "WAITING_FOR_INPUT"
+        assert r2["plan_markdown"] == "## Plan v2\n1. Inspect docs\n2. Add examples"
+        assert r2["session"]["plan_approved"] is False
+
+        # Approve plan -> sets plan_approved=True and runs WorkUnit to completion
+        app_req = await client.post(
+            f"/api/sessions/{task_id}/plan/approve",
+            content=JSONContent({}),
+            headers=csrf_hdr,
+        )
+        assert app_req.status == 200
+        app_body = await app_req.json()
+        assert app_body["answered"] is True
+        assert app_body["session"]["plan_approved"] is True
+
+        for _ in range(100):
+            r3 = await (await client.get(f"/api/sessions/{task_id}")).json()
+            if r3["session"]["status"] == "COMPLETED":
+                break
+            await asyncio.sleep(0.02)
+        assert r3["session"]["status"] == "COMPLETED"
+        assert r3["session"]["plan_approved"] is True
+        assert len(r3["work_units"]) == 1
+        assert r3["work_units"][0]["status"] == "COMPLETED"
     finally:
         await app.stop()

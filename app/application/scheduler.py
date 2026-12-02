@@ -22,7 +22,11 @@ from app.application.ports import (
     StoragePort,
     WorktreePort,
 )
-from app.application.session_runner_service import SessionRunnerService
+from app.application.session_runner_service import (
+    PLAN_QA_INSTRUCTION_PREFIX,
+    PLAN_QA_PREFIX,
+    SessionRunnerService,
+)
 from app.bootstrap.config import WintermuteConfig
 from app.domain.models import (
     Attachment,
@@ -417,6 +421,54 @@ class SessionScheduler:
         pending = self._pending_followups.get(task_id)
         return len(pending) if pending else 0
 
+    def _is_awaiting_plan_review(self, task: Task) -> bool:
+        if not task.plan_mode or task.plan_approved:
+            return False
+        if task.status != TaskStatus.WAITING_FOR_INPUT:
+            return False
+        if (task.plan_markdown or "").strip():
+            return True
+        pending = self._pending_interactions.get(task.id)
+        if pending is not None:
+            for q in pending.questions:
+                if not isinstance(q, dict):
+                    continue
+                opts = q.get("options") or ()
+                opt_texts = [
+                    str(o.get("text") or o.get("id") or "").strip().lower()
+                    for o in opts
+                    if isinstance(o, dict)
+                ]
+                if any("approve" in t for t in opt_texts) and any("revise" in t for t in opt_texts):
+                    return True
+        return False
+
+    @staticmethod
+    def _is_plan_approval_answer(
+        answers: Sequence[str], questions: Sequence[dict[str, Any]] = ()
+    ) -> bool:
+        if not answers:
+            return False
+        joined = " ".join(str(a).strip() for a in answers if str(a).strip())
+        norm = " ".join(joined.lower().split())
+        if not norm or "revise" in norm or norm.startswith(PLAN_QA_PREFIX.lower()):
+            return False
+        if norm.startswith("approve"):
+            return True
+        for q in questions:
+            if not isinstance(q, dict):
+                continue
+            for opt in q.get("options") or ():
+                if not isinstance(opt, dict):
+                    continue
+                opt_text = " ".join(str(opt.get("text") or "").strip().lower().split())
+                opt_id = " ".join(str(opt.get("id") or "").strip().lower().split())
+                if "approve" in opt_text and "revise" not in opt_text and norm == opt_text:
+                    return True
+                if opt_id == "approve" and norm == opt_id:
+                    return True
+        return False
+
     async def send_message(
         self,
         task_id: str,
@@ -431,6 +483,98 @@ class SessionScheduler:
             raise ValueError("Message cannot be empty.")
         task = await self.session_runner.resolve_session(task_id)
         if task.status == TaskStatus.WAITING_FOR_INPUT:
+            if self._is_awaiting_plan_review(task):
+                saved_opts = self._task_options.get(task.id, {})
+                use_wt = saved_opts.get("use_worktree")
+                if use_wt is None and task.worktree_path:
+                    use_wt = (
+                        os.path.abspath(task.worktree_path)
+                        != os.path.abspath(self.config.workspace.workspace_root)
+                    )
+                msg_id = new_id("msg")
+                saved_attachments: list[Attachment] = []
+                if attachments:
+                    saved_attachments = persist_uploads_to_disk(
+                        self.config.workspace.app_data_dir,
+                        task.id,
+                        attachments,
+                        message_id=msg_id,
+                    )
+                    await self.storage.save_attachments(saved_attachments)
+                await self.storage.append_task_message(
+                    TaskMessage(
+                        id=msg_id,
+                        task_id=task.id,
+                        sender="user",
+                        content=clean,
+                        attachments=list(saved_attachments),
+                    )
+                )
+                qa_prompt = f"{PLAN_QA_INSTRUCTION_PREFIX}{clean or 'See attached screenshot.'}"
+                pending = self._pending_interactions.get(task.id)
+                if pending is not None and not pending.future.done():
+                    self._pending_interactions.pop(task.id, None)
+                    task.status = TaskStatus.RUNNING
+                    task.pending_question = None
+                    task.plan_approved = False
+                    task.updated_at = utcnow_iso()
+                    await self.storage.upsert_task(task)
+                    await self.storage.append_event(
+                        TaskEvent(
+                            id=new_id("evt"),
+                            task_id=task.id,
+                            source="scheduler",
+                            event_type="TASK_INPUT_RECEIVED",
+                            content=(clean or "See attached screenshot.")[:400],
+                            metadata={"plan_qa": True, "message_id": msg_id},
+                        )
+                    )
+                    pending.future.set_result([qa_prompt])
+                    self._emit_scheduler_update(task.id)
+                    return task
+
+                task.status = TaskStatus.QUEUED
+                task.pending_question = None
+                task.error_message = None
+                task.completion_report = None
+                task.plan_approved = False
+                task.updated_at = utcnow_iso()
+                await self.storage.upsert_task(task)
+                preview = clean[:120] if clean else f"{len(saved_attachments)} attachment(s)"
+                await self.storage.append_event(
+                    TaskEvent(
+                        id=new_id("evt"),
+                        task_id=task.id,
+                        source="scheduler",
+                        event_type="TASK_QUEUED",
+                        content=f"Queued plan Q&A turn: {preview}",
+                        metadata={"follow_up": True, "plan_qa": True, "message_id": msg_id},
+                    )
+                )
+                await self._enqueue_job(
+                    ScheduledJob(
+                        task_id=task.id,
+                        prompt=qa_prompt,
+                        domain=task.domain,
+                        target=task.target,
+                        pipeline_template=task.pipeline_template,
+                        complexity=saved_opts.get("complexity"),
+                        skills=tuple(saved_opts.get("skills", ())),
+                        fast_path=(
+                            bool(fast_path)
+                            if fast_path is not None
+                            else bool(saved_opts.get("fast_path", False))
+                        ),
+                        mode=task.mode,
+                        review_gate=task.review_gate,
+                        plan_mode=task.plan_mode,
+                        model_override=model_override or saved_opts.get("model_override"),
+                        use_worktree=use_wt,
+                        attachments=tuple(saved_attachments),
+                        message_persisted=True,
+                    )
+                )
+                return task
             return await self.answer_interaction(task.id, [clean or "See attached screenshot."])
         if task.status == TaskStatus.CANCELLED:
             raise RuntimeError(f"Session '{task.id}' is CANCELLED; resume it before sending messages.")
@@ -444,7 +588,7 @@ class SessionScheduler:
             )
 
         msg_id = new_id("msg")
-        saved_attachments: list[Attachment] = []
+        saved_attachments = []
         if attachments:
             saved_attachments = persist_uploads_to_disk(
                 self.config.workspace.app_data_dir,
@@ -465,6 +609,7 @@ class SessionScheduler:
             fast_path=bool(fast_path) if fast_path is not None else bool(saved_opts.get("fast_path", False)),
             mode=task.mode,
             review_gate=task.review_gate,
+            plan_mode=task.plan_mode,
             model_override=model_override or saved_opts.get("model_override"),
             use_worktree=use_wt,
             attachments=tuple(saved_attachments),
@@ -543,6 +688,11 @@ class SessionScheduler:
         pending = self._pending_interactions.get(task.id)
         if pending is not None and not pending.future.done():
             self._pending_interactions.pop(task.id, None)
+            if task.plan_mode:
+                if self._is_plan_approval_answer(cleaned_answers, pending.questions):
+                    task.plan_approved = True
+                elif any("revise" in a.lower() for a in cleaned_answers):
+                    task.plan_approved = False
             task.status = TaskStatus.RUNNING
             task.pending_question = None
             task.updated_at = utcnow_iso()
@@ -582,6 +732,11 @@ class SessionScheduler:
                 content=f"[Answer] {answer_text}",
             )
         )
+        if task.plan_mode:
+            if self._is_plan_approval_answer(cleaned_answers):
+                task.plan_approved = True
+            elif any("revise" in a.lower() for a in cleaned_answers):
+                task.plan_approved = False
         task.pending_question = None
         task.status = TaskStatus.QUEUED
         task.error_message = None
@@ -610,6 +765,7 @@ class SessionScheduler:
                 fast_path=bool(saved_opts.get("fast_path", False)),
                 mode=task.mode,
                 review_gate=task.review_gate,
+                plan_mode=task.plan_mode,
                 model_override=saved_opts.get("model_override"),
                 use_worktree=saved_opts.get("use_worktree"),
                 message_persisted=True,
@@ -719,6 +875,7 @@ class SessionScheduler:
                 fast_path=bool(saved_opts.get("fast_path", False)),
                 mode=task.mode,
                 review_gate=task.review_gate,
+                plan_mode=task.plan_mode,
                 model_override=saved_opts.get("model_override"),
                 use_worktree=use_wt,
             )

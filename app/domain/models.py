@@ -188,6 +188,8 @@ class Task:
     extra_usd_granted: float = 0.0
     review_gate: bool = False
     plan_mode: bool = False
+    plan_markdown: str | None = None
+    plan_approved: bool = False
     pending_question: str | None = None
     review_summary: str | None = None
     completion_report: dict[str, Any] | None = None

@@ -61,6 +61,38 @@ class OpenPullRequestsError(ValueError):
     """Raised when attempting to delete a session that still has open pull requests."""
 
 
+PLAN_QA_PREFIX = "[PLAN Q&A"
+PLAN_QA_INSTRUCTION_PREFIX = (
+    "[PLAN Q&A — The user is asking a follow-up question about the current plan in chat. "
+    "Answer concisely in chat. Do NOT modify the plan, do NOT dispatch WorkUnits, "
+    "and do NOT approve the plan. Keep the existing plan active for review.]\n\n"
+)
+
+
+def _is_explicit_plan_approval(text: str) -> bool:
+    norm = " ".join((text or "").strip().lower().split())
+    if not norm or "revise" in norm or norm.startswith(PLAN_QA_PREFIX.lower()):
+        return False
+    if norm.startswith("approve"):
+        return True
+    return norm in {"yes", "lgtm", "proceed", "go ahead", "looks good"}
+
+
+def _is_plan_approval_questions(questions: Sequence[dict[str, Any]]) -> bool:
+    for q in questions:
+        if not isinstance(q, dict):
+            continue
+        opts = q.get("options") or ()
+        opt_texts = [
+            str(o.get("text") or o.get("id") or "").strip().lower()
+            for o in opts
+            if isinstance(o, dict)
+        ]
+        if any("approve" in t for t in opt_texts) and any("revise" in t for t in opt_texts):
+            return True
+    return False
+
+
 _KNOWN_DOMAINS: tuple[str, ...] = (
     "packages",
     "straylight",
@@ -581,13 +613,18 @@ class SessionRunnerService:
                 bool(prior_wus)
                 or bool(task.review_summary)
                 or bool(task.completion_report)
+                or bool(task.plan_markdown)
                 or any(m.sender != "user" for m in prior_msgs)
                 or sum(1 for m in prior_msgs if m.sender == "user") > 1
                 or (bool(effective_prompt) and effective_prompt != task.prompt)
                 or bool(attachments and prior_msgs)
             )
             is_follow_up = has_prior_turn
-            if effective_prompt and effective_prompt != task.prompt:
+            if (
+                effective_prompt
+                and effective_prompt != task.prompt
+                and not effective_prompt.lstrip().startswith(PLAN_QA_PREFIX)
+            ):
                 task.prompt = f"{task.prompt}\n\nFollow-up: {effective_prompt}"
             if mode in {"single", "multi", "ask"}:
                 task.mode = mode
@@ -776,6 +813,11 @@ class SessionRunnerService:
             except asyncio.CancelledError:
                 raise
             else:
+                fresh = await self._storage.get_task(task.id)
+                if fresh is not None:
+                    task.plan_approved = fresh.plan_approved
+                    if fresh.plan_markdown is not None:
+                        task.plan_markdown = fresh.plan_markdown
                 task.status = TaskStatus.RUNNING
                 task.pending_question = None
                 task.updated_at = utcnow_iso()
@@ -2829,38 +2871,109 @@ class SessionRunnerService:
         submitted_dag_nodes: list[DagNode] = []
         if not queued_units or is_follow_up:
             dispatched_this_turn: list[WorkUnit] = []
-            def _is_explicit_plan_approval(text: str) -> bool:
-                norm = " ".join((text or "").strip().lower().split())
-                if not norm or "revise" in norm:
-                    return False
-                if norm.startswith("approve"):
-                    return True
-                return norm in {"yes", "lgtm", "proceed", "go ahead", "looks good"}
+            turn_prompt_str = turn_prompt or ""
+            is_plan_qa_turn = turn_prompt_str.lstrip().startswith(PLAN_QA_PREFIX)
 
-            turn_answer_text = (turn_prompt or "").strip()
+            turn_answer_text = turn_prompt_str.strip()
             if turn_answer_text.lower().startswith("user answered your question") and "):" in turn_answer_text:
                 turn_answer_text = turn_answer_text.split("):", 1)[1].strip()
             is_explicit_approval_followup = bool(
-                is_follow_up and _is_explicit_plan_approval(turn_answer_text)
+                is_follow_up
+                and not is_plan_qa_turn
+                and _is_explicit_plan_approval(turn_answer_text)
             )
+            if (
+                bool(task.plan_mode)
+                and not task.plan_approved
+                and is_explicit_approval_followup
+            ):
+                task.plan_approved = True
+                task.updated_at = utcnow_iso()
+                await self._storage.upsert_task(task)
             require_plan_approval = (
                 bool(task.plan_mode)
+                and not task.plan_approved
                 and not existing
-                and (not is_follow_up or not is_explicit_approval_followup)
-            )
+                and (is_plan_qa_turn or not is_follow_up or not is_explicit_approval_followup)
+            ) or is_plan_qa_turn
             plan_state: dict[str, bool] | None = (
-                {"approved": False} if require_plan_approval else None
+                {"approved": False, "saw_qa": is_plan_qa_turn}
+                if require_plan_approval
+                else None
             )
             turn_interaction = interaction_callback
             if plan_state is not None and interaction_callback is not None:
                 async def _plan_aware_interaction(questions: list[dict[str, Any]]) -> list[str]:
-                    answers = await interaction_callback(questions)
+                    is_plan_prompt = _is_plan_approval_questions(questions)
                     if (
+                        bool(task.plan_mode)
+                        and is_plan_prompt
+                        and not is_plan_qa_turn
+                        and not (plan_state.get("saw_qa") and (task.plan_markdown or "").strip())
+                    ):
+                        q_parts = [
+                            str(q.get("question", "")).strip()
+                            for q in questions
+                            if isinstance(q, dict) and str(q.get("question", "")).strip()
+                        ]
+                        combined_q = "\n\n".join(q_parts).strip()
+                        lower_q = combined_q.lower()
+                        is_short_prompt = (
+                            not combined_q
+                            or lower_q.startswith("review the proposed plan above")
+                            or (
+                                "\n" not in combined_q
+                                and len(combined_q) < 120
+                                and not combined_q.lstrip().startswith("#")
+                            )
+                        )
+                        captured = ""
+                        if not is_short_prompt:
+                            captured = combined_q.split("### WorkUnit Status Ledger", 1)[0].strip()
+                        else:
+                            msgs = await self._storage.list_task_messages(task.id)
+                            latest_non_user = next(
+                                (
+                                    m.content
+                                    for m in reversed(msgs)
+                                    if m.sender != "user" and m.content.strip()
+                                ),
+                                "",
+                            )
+                            if latest_non_user:
+                                captured = latest_non_user.split(
+                                    "### WorkUnit Status Ledger", 1
+                                )[0].strip()
+                            elif combined_q and not lower_q.startswith("review the proposed plan above"):
+                                captured = combined_q
+                        if captured:
+                            task.plan_markdown = captured
+                        task.plan_approved = False
+                        task.updated_at = utcnow_iso()
+                        await self._storage.upsert_task(task)
+
+                    answers = await interaction_callback(questions)
+                    is_qa_answer = any(
+                        str(a).lstrip().startswith(PLAN_QA_PREFIX)
+                        for a in (answers or [])
+                    )
+                    if is_qa_answer:
+                        plan_state["saw_qa"] = True
+                    elif (
                         answers
                         and any(_is_explicit_plan_approval(str(a)) for a in answers)
                         and not any("revise" in str(a).lower() for a in answers)
                     ):
                         plan_state["approved"] = True
+                        plan_state["saw_qa"] = False
+                        task.plan_approved = True
+                        task.updated_at = utcnow_iso()
+                        await self._storage.upsert_task(task)
+                    else:
+                        plan_state["saw_qa"] = False
+                        task.plan_approved = False
+                        task.updated_at = utcnow_iso()
+                        await self._storage.upsert_task(task)
                     return answers
 
                 turn_interaction = _plan_aware_interaction
@@ -2940,6 +3053,18 @@ class SessionRunnerService:
                     and not halted_reasons
                     and task.status not in {TaskStatus.PAUSED_BUDGET, TaskStatus.PAUSED, TaskStatus.CANCELLED}
                 ):
+                    is_qa_context = is_plan_qa_turn or bool(plan_state.get("saw_qa"))
+                    if is_qa_context and (task.plan_markdown or "").strip():
+                        # Preserve the active plan untouched when answering a Q&A turn in chat.
+                        task.plan_approved = False
+                    elif not is_qa_context:
+                        captured_plan = summary.split("### WorkUnit Status Ledger", 1)[0].strip()
+                        if captured_plan and captured_plan != "Session turn completed.":
+                            task.plan_markdown = captured_plan
+                        task.plan_approved = False
+                        task.review_summary = summary[:1000]
+                    else:
+                        task.plan_approved = False
                     plan_q_text = (
                         "Review the proposed plan above. Approve to start implementation, "
                         "or reply with requested changes."
@@ -2956,7 +3081,8 @@ class SessionRunnerService:
                     ]
                     task.status = TaskStatus.WAITING_FOR_INPUT
                     task.pending_question = plan_q_text
-                    task.review_summary = summary[:1000]
+                    if not (is_qa_context and (task.plan_markdown or "").strip()):
+                        task.review_summary = summary[:1000]
                     task.error_message = None
                     task.updated_at = utcnow_iso()
                     await self._storage.upsert_task(task)
@@ -3350,14 +3476,29 @@ class SessionRunnerService:
         if is_follow_up:
             plan_followup_block = ""
             if task.plan_mode and not existing_work_units:
-                plan_followup_block = (
-                    "\n\nPLAN MODE IS ACTIVE:\n"
-                    "- If the user approved the plan, dispatch the planned `WorkUnit`s immediately.\n"
-                    "- If the user requested changes or a revision, update the plan and call "
-                    "`ask_question` with the **complete, self-contained revised markdown plan** inside "
-                    "the `question` text (prose outside `ask_question` is not visible while waiting) "
-                    "before dispatching any `WorkUnit`s."
-                )
+                if msg.lstrip().startswith(PLAN_QA_PREFIX):
+                    active_plan_ctx = (
+                        f"\n\nCurrent active plan under review:\n{task.plan_markdown}"
+                        if task.plan_markdown
+                        else ""
+                    )
+                    plan_followup_block = (
+                        "\n\nPLAN MODE Q&A:\n"
+                        "- The user is asking a follow-up question about the current plan in chat.\n"
+                        "- Answer concisely in chat based on the existing plan and read-only inspection.\n"
+                        "- Do NOT modify the plan, do NOT call `ask_question`, do NOT dispatch "
+                        "`WorkUnit`s, and do NOT approve the plan."
+                        f"{active_plan_ctx}"
+                    )
+                else:
+                    plan_followup_block = (
+                        "\n\nPLAN MODE IS ACTIVE:\n"
+                        "- If the user approved the plan, dispatch the planned `WorkUnit`s immediately.\n"
+                        "- If the user requested changes or a revision, update the plan and call "
+                        "`ask_question` with the **complete, self-contained revised markdown plan** inside "
+                        "the `question` text (prose outside `ask_question` is not visible while waiting) "
+                        "before dispatching any `WorkUnit`s."
+                    )
             prompt = (
                 f"User follow-up in this session:\n{msg}{ledger_context}{plan_followup_block}\n\n"
                 f"Respond directly if this is Q&A/clarification or status reporting, call "
