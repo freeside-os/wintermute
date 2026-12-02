@@ -286,6 +286,26 @@ def _resolve_wu_agent(wu: Any, tpl: Any, config: Any) -> str:
     return str(raw_role)
 
 
+def _resolve_agent_model_and_thinking(
+    role_name: str,
+    config: Any,
+    latest_run: Any = None,
+) -> tuple[str, str]:
+    """Resolve display model ID/alias and thinking level for an agent role."""
+    role_cfg = config.agents.get(role_name) if role_name else None
+    model = ""
+    if latest_run is not None:
+        model = str(
+            getattr(latest_run, "model_id", "") or getattr(latest_run, "model_alias", "") or ""
+        ).strip()
+    if not model and role_cfg is not None:
+        model_alias = str(getattr(role_cfg, "model", "") or "").strip()
+        profile = config.models.get(model_alias) if model_alias else None
+        model = str(getattr(profile, "model", "") or model_alias).strip()
+    thinking_level = str(getattr(role_cfg, "thinking_level", "") or "").strip() if role_cfg else ""
+    return model, thinking_level
+
+
 def _work_unit_to_dict(
     wu: Any,
     *,
@@ -293,6 +313,8 @@ def _work_unit_to_dict(
     total_tokens: int = 0,
     stages: list[str] | None = None,
     agent: str = "",
+    model: str = "",
+    thinking_level: str = "",
 ) -> dict[str, Any]:
     return {
         "id": wu.id,
@@ -313,6 +335,8 @@ def _work_unit_to_dict(
         "total_tokens": total_tokens,
         "stages": stages or [],
         "agent": agent,
+        "model": model,
+        "thinking_level": thinking_level,
         "dag_node_id": getattr(wu, "dag_node_id", None),
         "attempt": getattr(wu, "attempt", 1),
         "kind": getattr(wu, "kind", "execution"),
@@ -416,6 +440,8 @@ def _build_subtask_views(
             commit_sha = active_wu.get("commit_sha")
             summary = active_wu.get("summary") or ""
             agent = active_wu.get("agent") or ""
+            model = active_wu.get("model") or ""
+            thinking_level = active_wu.get("thinking_level") or ""
         else:
             eff_status = node_status or "PENDING"
             progress_done = total_stages if str(eff_status).upper() == "COMPLETED" else 0
@@ -424,6 +450,21 @@ def _build_subtask_views(
             commit_sha = None
             summary = ""
             agent = ""
+            first_agent_stage = next(
+                (s for s in getattr(tpl, "stages", ()) or () if s.kind == StageKind.AGENT),
+                None,
+            )
+            if first_agent_stage is not None:
+                raw_role = first_agent_stage.role or "coder"
+                if raw_role == "coder":
+                    agent = (
+                        AgentRole.DOC_WRITER.value
+                        if domain == "docs" and AgentRole.DOC_WRITER.value in config.agents
+                        else AgentRole.JUNIOR_CODER.value
+                    )
+                else:
+                    agent = str(raw_role)
+            model, thinking_level = _resolve_agent_model_and_thinking(agent, config)
 
         # If any attempt completed, ensure the sub-task status reflects COMPLETED
         if any(str(a.get("status") or "").upper() == "COMPLETED" for a in ordered_attempts):
@@ -480,6 +521,8 @@ def _build_subtask_views(
             "commit_sha": commit_sha,
             "summary": summary,
             "agent": agent,
+            "model": model,
+            "thinking_level": thinking_level,
             "usd_cost": total_usd,
             "total_tokens": total_tokens,
             "active_work_unit": active_wu,
@@ -685,19 +728,35 @@ async def _load_session_detail_context(
     effective_limit = base_limit + task.extra_usd_granted
     remaining_usd = max(0.0, effective_limit - total_usd)
 
+    latest_run_by_wu: dict[str, Any] = {}
+    for r in subagent_runs:
+        if r.work_unit_id:
+            prev = latest_run_by_wu.get(r.work_unit_id)
+            if prev is None or (prev.role == AgentRole.TROUBLESHOOTER and r.role != AgentRole.TROUBLESHOOTER):
+                latest_run_by_wu[r.work_unit_id] = r
+            elif r.role != AgentRole.TROUBLESHOOTER:
+                latest_run_by_wu[r.work_unit_id] = r
+
     wu_items: list[dict[str, Any]] = []
     for wu in work_units:
         tpl = container.config.resolve_template_for_domain(
             wu.domain, override=wu.pipeline_template or None
         )
         wu_usd, wu_tokens = per_wu_costs.get(wu.id, (0.0, 0))
+        agent_name = _resolve_wu_agent(wu, tpl, container.config)
+        latest_run = latest_run_by_wu.get(wu.id)
+        model_name, thinking_level = _resolve_agent_model_and_thinking(
+            agent_name, container.config, latest_run=latest_run
+        )
         wu_items.append(
             _work_unit_to_dict(
                 wu,
                 usd_cost=wu_usd,
                 total_tokens=wu_tokens,
                 stages=[s.name for s in tpl.stages],
-                agent=_resolve_wu_agent(wu, tpl, container.config),
+                agent=agent_name,
+                model=model_name,
+                thinking_level=thinking_level,
             )
         )
 
@@ -971,10 +1030,19 @@ async def _load_session_detail_context(
             else ("Waiting for execution slot" if orch_status == "QUEUED" else orch_status.lower().replace("_", " "))
         )
     )
+    latest_orch_run = next(
+        (r for r in reversed(subagent_runs) if r.work_unit_id is None),
+        None,
+    )
+    orch_model, orch_thinking = _resolve_agent_model_and_thinking(
+        AgentRole.ORCHESTRATOR.value, container.config, latest_run=latest_orch_run
+    )
     orchestrator_view = {
         "id": "orchestrator",
         "status": orch_status,
         "phase": orch_phase,
+        "model": orch_model,
+        "thinking_level": orch_thinking,
         "active_tool": latest_tool if orch_status == "RUNNING" else "",
         "tool_calls": orch_tool_calls,
         "intents": orch_intents[-12:],

@@ -11,6 +11,7 @@
         <span class="wm-wu-cost">{% if orchestrator.usd_cost %}{{ orchestrator.usd_cost | usd2 }}{% endif %}</span>
         <span class="wm-wu-sub">
           <span class="wm-truncate">{{ orchestrator.phase | compact(48) }}</span>
+          {% if orchestrator.model %}<span class="wm-wu-badge wm-faint" title="Model / Thinking">{{ orchestrator.model }}{% if orchestrator.thinking_level %} · {{ orchestrator.thinking_level }}{% endif %}</span>{% endif %}
         </span>
       </button>
     </li>
@@ -31,6 +32,7 @@
             {% endfor %}
           </span>
           <span>{{ st.status | lower }}</span>
+          {% if st.model %}<span class="wm-wu-badge wm-faint" title="Model{% if st.thinking_level %} ({{ st.thinking_level }}){% endif %}">{{ st.model }}{% if st.thinking_level %} · {{ st.thinking_level }}{% endif %}</span>{% endif %}
           {% if st.attempt_count > 1 %}<span class="wm-wu-badge" title="{{ st.attempt_count }} execution attempts">{{ st.attempt_count }}x</span>{% endif %}
           {% if st.troubleshooter_count > 0 %}<span class="wm-wu-badge wm-tone-warn" title="{{ st.troubleshooter_count }} troubleshooter run(s)">TS:{{ st.troubleshooter_count }}</span>{% endif %}
           {% if st.depends_on %}<span class="wm-wu-badge wm-faint" title="Depends on {{ st.depends_on | join(', ') }}">deps:{{ st.depends_on | length }}</span>{% endif %}

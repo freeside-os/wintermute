@@ -1427,3 +1427,72 @@ async def test_web_session_pr_pending_merged_ui_and_delete_guard(tmp_path: Path)
         await app.stop()
 
 
+
+@pytest.mark.asyncio
+async def test_cancelled_session_with_open_pr_can_be_deleted_and_keeps_remote_branch(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock, patch
+
+    from app.domain.models import SessionPullRequest, Task, TaskStatus
+
+    container, _state = _make_web_container(tmp_path)
+    app = create_app(
+        container=container,
+        sync_pricing=False,
+        enable_telemetry_middleware=False,
+        start_scheduler=False,
+    )
+    await app.start()
+    try:
+        client = TestClient(app)
+        headers = await _get_csrf_headers(client)
+
+        t = Task(
+            id="session_cancelled_open_pr",
+            title="Cancelled session with pending PR",
+            prompt="Add pkg",
+            status=TaskStatus.CANCELLED,
+            mode="multi",
+            domain="packages",
+            worktree_path=str(tmp_path / "wt_cancelled"),
+            branch_name="wintermute/session_cancelled_open_pr",
+        )
+        await container.storage.upsert_task(t)
+        await container.storage.upsert_session_pull_request(
+            SessionPullRequest(
+                id="pr_cancelled_open",
+                task_id=t.id,
+                repo="packages",
+                owner="freeside-os",
+                gh_repo="packages",
+                number=202,
+                url="https://github.com/freeside-os/packages/pull/202",
+                title="packages: pending PR",
+                state="open",
+                branch="wintermute/session_cancelled_open_pr",
+                base="main",
+                head_sha="sha-202",
+            )
+        )
+
+        # 1. List and detail pages show pending PR badge AND enabled delete buttons
+        list_html = await (await client.get("/sessions")).text()
+        assert "1 pending" in list_html
+        assert "Close or merge all open PRs before deleting this session" not in list_html
+
+        detail_html = await (await client.get(f"/sessions/{t.id}")).text()
+        assert "1 pending" in detail_html
+        assert 'commandfor="delete-session-dialog"' in detail_html
+        assert "Close or merge all open PRs before deleting this session" not in detail_html
+
+        # 2. DELETE succeeds and calls cleanup_worktree(delete_remote_branch=False)
+        mock_cleanup = AsyncMock()
+        with patch.object(container.worktree_manager, "cleanup_worktree", mock_cleanup):
+            del_r = await client.delete(f"/api/sessions/{t.id}", headers=headers)
+            assert del_r.status == 200
+
+        mock_cleanup.assert_awaited_once_with(t.id, delete_remote_branch=False)
+        assert (await client.get(f"/api/sessions/{t.id}")).status == 404
+    finally:
+        await app.stop()

@@ -791,3 +791,38 @@ async def test_promote_built_packages_survives_worktree_cleanup_and_prunes_super
     assert not (host_pkgs / "zlib-1.3.2-1.tar.gz").exists()
 
 
+
+
+@pytest.mark.asyncio
+async def test_cleanup_worktree_can_preserve_remote_branch(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    bare_root = tmp_path / "remotes"
+    bare_docs = _init_repo_with_origin(ws, bare_root, "docs", "README.md", "# Docs\n")
+
+    default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
+    cfg = load_config(workspace_root=ws, default_toml_path=default_toml)
+    wt = WorktreeManagerAdapter(config=cfg)
+
+    task_id = "session_preserve_remote"
+    info = await wt.ensure_materialized(task_id, ["docs"])
+    (Path(info.root_path) / "docs" / "README.md").write_text("# Docs v2\n", encoding="utf-8")
+    await wt.commit_changes(task_id, "docs: update readme", ["docs"])
+    push_res = await wt.push_worktree(task_id)
+    assert push_res[0]["pushed"] is True
+
+    await wt.cleanup_worktree(task_id, delete_branch=True, delete_remote_branch=False)
+
+    # Local worktree and local branch are gone, but remote branch remains intact
+    assert not Path(info.root_path).exists()
+    local_branches = subprocess.run(
+        ["git", "branch", "--list", f"wintermute/{task_id}"],
+        cwd=ws / "docs",
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert local_branches == ""
+    remote_refs = subprocess.run(
+        ["git", "show-ref", "--heads"], cwd=bare_docs, check=True, capture_output=True, text=True
+    ).stdout
+    assert f"refs/heads/wintermute/{task_id}" in remote_refs

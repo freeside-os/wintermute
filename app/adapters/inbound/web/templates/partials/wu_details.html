@@ -8,6 +8,8 @@
         <h2>Orchestrator <span class="wm-faint" style="font-weight: 400;">· {{ task.domain or "auto" }}</span></h2>
         <div class="wm-kv">
           {{ ui.status(orchestrator.status) }}
+          {% if orchestrator.model %}<span>Model <strong class="wm-mono">{{ orchestrator.model }}</strong></span>{% endif %}
+          {% if orchestrator.thinking_level %}<span>Thinking <strong class="wm-mono">{{ orchestrator.thinking_level }}</strong></span>{% endif %}
           {% if orchestrator.active_tool %}<span class="wm-chip wm-tone-run"><span class="wm-dot wm-pulse"></span><span class="wm-mono">{{ orchestrator.active_tool }}</span></span>{% endif %}
           <span>Dispatched <strong>{{ orchestrator.dispatched_count }}</strong></span>
           <span>Tools <strong>{{ orchestrator.tool_calls }}</strong></span>
@@ -75,6 +77,8 @@
           <span class="wm-chip wm-mono" title="DAG node key">{{ st.node_key }}</span>
           <span>Stage <strong>{{ st.progress_done }}/{{ st.progress_total }}</strong></span>
           {% if st.agent %}<span>Agent <strong class="wm-mono">{{ st.agent }}</strong></span>{% endif %}
+          {% if st.model %}<span>Model <strong class="wm-mono">{{ st.model }}</strong></span>{% endif %}
+          {% if st.thinking_level %}<span>Thinking <strong class="wm-mono">{{ st.thinking_level }}</strong></span>{% endif %}
           <span>Attempts <strong>{{ st.attempt_count }}</strong></span>
           <span>Cost <strong>{{ st.usd_cost | usd }}</strong></span>
           <span>Tokens <strong>{{ st.total_tokens | tokens_short }}</strong></span>
@@ -162,6 +166,7 @@
           <strong class="wm-mono">#{{ att.attempt }}</strong>
           <span class="wm-chip">{{ att.kind }}</span>
           {{ ui.status(att.status) }}
+          {% if att.model %}<span class="wm-mono wm-faint">{{ att.model }}{% if att.thinking_level %} ({{ att.thinking_level }}){% endif %}</span>{% endif %}
           <span class="wm-mono wm-faint">{{ att.id }}</span>
           {% if att.commit_sha %}<span class="wm-mono wm-faint">{{ att.commit_sha[:7] }}</span>{% endif %}
           <span class="wm-grow"></span>

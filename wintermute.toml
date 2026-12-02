@@ -222,9 +222,9 @@ max_total_tokens = 2_000_000
 [agents.senior_coder]
 model = "hydrogen"
 thinking_level = "high"
-max_model_calls = 30
-max_tool_calls = 60
-max_total_tokens = 300_000
+max_model_calls = 50
+max_tool_calls = 100
+max_total_tokens = 500_000
 
 [agents.junior_coder]
 model = "hydrogen"
@@ -250,9 +250,9 @@ max_total_tokens = 150_000
 [agents.reviewer]
 model = "hydrogen"
 thinking_level = "high"
-max_model_calls = 12
-max_tool_calls = 20
-max_total_tokens = 120_000
+max_model_calls = 20
+max_tool_calls = 50
+max_total_tokens = 500_000
 
 [agents.doc_writer]
 model = "hydrogen"

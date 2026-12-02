@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import re
 import time
 from collections.abc import Sequence
@@ -4130,7 +4131,10 @@ class SessionRunnerService:
         return task
 
     async def check_no_open_pull_requests(self, task_id: str) -> None:
-        """Raise OpenPullRequestsError(ValueError) if any linked PR for task_id is open."""
+        """Raise OpenPullRequestsError(ValueError) if any linked PR for task_id is open (except CANCELLED sessions)."""
+        task = await self._storage.get_task(task_id)
+        if task is not None and task.status == TaskStatus.CANCELLED:
+            return
         prs = await self._storage.list_session_pull_requests(task_id)
         open_prs = [pr for pr in prs if pr.state == "open"]
         if open_prs:
@@ -4161,7 +4165,19 @@ class SessionRunnerService:
                     cand.unlink(missing_ok=True)
         if cleanup_worktree and task.worktree_path:
             try:
-                await self._worktree.cleanup_worktree(task.id)
+                prs = await self._storage.list_session_pull_requests(task.id)
+                has_open_prs = any(pr.state == "open" for pr in prs)
+                sig = inspect.signature(self._worktree.cleanup_worktree)
+                supports_remote_flag = "delete_remote_branch" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                )
+                if has_open_prs and supports_remote_flag:
+                    await self._worktree.cleanup_worktree(
+                        task.id, delete_remote_branch=False
+                    )
+                else:
+                    await self._worktree.cleanup_worktree(task.id)
             except Exception:
                 pass
         delete_task_attachments_dir(self._config.workspace.app_data_dir, task.id)

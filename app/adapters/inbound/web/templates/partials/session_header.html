@@ -71,7 +71,7 @@
           <button type="button" class="wm-menu-item wm-danger" hx-confirm="Cancel this session? Running agents will be stopped."
                   hx-post="/api/sessions/{{ task.id }}/cancel" hx-target="#session-header" hx-swap="outerHTML">{{ ui.icon("x", 14) }} Cancel session</button>
           {% endif %}
-          {% if open_pr_count | default(0) > 0 %}
+          {% if open_pr_count | default(0) > 0 and task.status.value != "CANCELLED" %}
           <button type="button" class="wm-menu-item wm-danger" disabled aria-disabled="true"
                   title="Close or merge all open PRs before deleting this session">{{ ui.icon("trash", 14) }} Delete…</button>
           {% else %}

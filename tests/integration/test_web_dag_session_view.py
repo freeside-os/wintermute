@@ -167,17 +167,21 @@ async def test_web_session_view_groups_work_units_and_troubleshooter_under_dag_n
         st1 = next(s for s in api_j["subtasks"] if s["node_key"] == "step_docs")
         assert st1["attempt_count"] == 2
         assert st1["retry_count"] == 1
+        assert st1["model"]
+        assert st1["thinking_level"]
         assert len(st1["troubleshooter_runs"]) == 1
         st2 = next(s for s in api_j["subtasks"] if s["node_key"] == "step_verify")
         assert st2["depends_on"] == ["step_docs"]
 
-        # 2. Session detail HTML renders sub-task grouping, dependencies, attempts, and troubleshooter
+        # 2. Session detail HTML renders sub-task grouping, dependencies, attempts, model/thinking, and troubleshooter
         page_r = await client.get(f"/sessions/{task.id}")
         assert page_r.status == 200
         html = await page_r.text()
         assert "Sub-tasks" in html
         assert "step_docs" in html
         assert "step_verify" in html
+        assert st1["model"] in html
+        assert st1["thinking_level"] in html
         assert "Execution attempts (2)" in html
         assert "Out-of-DAG Troubleshooter runs (1)" in html
         assert "Found trailing whitespace in README.md" in html

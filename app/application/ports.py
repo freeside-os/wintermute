@@ -325,7 +325,11 @@ class WorktreePort(Protocol):
     async def list_disk_worktrees(self) -> list[dict[str, Any]]: ...
 
     async def cleanup_worktree(
-        self, task_id: str, *, delete_branch: bool = True
+        self,
+        task_id: str,
+        *,
+        delete_branch: bool = True,
+        delete_remote_branch: bool = True,
     ) -> None: ...
 
     async def promote_built_packages(

@@ -1091,7 +1091,11 @@ class WorktreeManagerAdapter(WorktreePort):
         )
 
     async def cleanup_worktree(
-        self, task_id: str, *, delete_branch: bool = True
+        self,
+        task_id: str,
+        *,
+        delete_branch: bool = True,
+        delete_remote_branch: bool = True,
     ) -> None:
         is_direct = task_id in self._direct_tasks
         self._direct_tasks.discard(task_id)
@@ -1129,13 +1133,14 @@ class WorktreeManagerAdapter(WorktreePort):
                     await _run_cmd(
                         ["git", "-C", str(src_repo), "branch", "-D", branch_name]
                     )
-                    rc_rem, _, _ = await _run_cmd(
-                        ["git", "-C", str(src_repo), "rev-parse", "--verify", f"refs/remotes/origin/{branch_name}"]
-                    )
-                    if rc_rem == 0:
-                        await _run_cmd(
-                            ["git", "-C", str(src_repo), "push", "origin", "--delete", branch_name]
+                    if delete_remote_branch:
+                        rc_rem, _, _ = await _run_cmd(
+                            ["git", "-C", str(src_repo), "rev-parse", "--verify", f"refs/remotes/origin/{branch_name}"]
                         )
+                        if rc_rem == 0:
+                            await _run_cmd(
+                                ["git", "-C", str(src_repo), "push", "origin", "--delete", branch_name]
+                            )
 
         if wt_root.exists():
             shutil.rmtree(wt_root, ignore_errors=True)
