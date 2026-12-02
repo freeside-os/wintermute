@@ -36,20 +36,24 @@ class EventBus:
     def closed(self) -> bool:
         return self._closed
 
+    @staticmethod
+    def _push_nowait(q: asyncio.Queue[StreamEvent | None], item: StreamEvent | None) -> None:
+        if q.full():
+            try:
+                q.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            q.put_nowait(item)
+        except asyncio.QueueFull:
+            pass
+
     def close(self) -> None:
         """Signal all active SSE subscribers to close their streams promptly."""
         self._closed = True
         for bucket in list(self._subscribers.values()):
             for q in list(bucket):
-                if q.full():
-                    try:
-                        q.get_nowait()
-                    except asyncio.QueueEmpty:
-                        pass
-                try:
-                    q.put_nowait(None)
-                except asyncio.QueueFull:
-                    pass
+                self._push_nowait(q, None)
 
     def publish(
         self,
@@ -72,15 +76,7 @@ class EventBus:
             + list(self._subscribers.get("*", ()))
         )
         for q in targets:
-            if q.full():
-                try:
-                    q.get_nowait()
-                except asyncio.QueueEmpty:
-                    pass
-            try:
-                q.put_nowait(evt)
-            except asyncio.QueueFull:
-                pass
+            self._push_nowait(q, evt)
         return evt
 
     @asynccontextmanager

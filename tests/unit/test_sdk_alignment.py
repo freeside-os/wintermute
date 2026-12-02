@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from pathlib import Path
 from typing import Any, ClassVar
 from unittest.mock import patch
@@ -408,7 +409,13 @@ async def test_scheduler_pause_calls_harness_cancel_task(tmp_path: Path) -> None
     container.harness.cancel_task = _fake_cancel  # type: ignore[method-assign]
     task = Task(id="session_pause1", title="Pause", prompt="Run", status=TaskStatus.RUNNING)
     await container.storage.upsert_task(task)
-    container.scheduler._running_tasks[task.id] = asyncio.create_task(asyncio.sleep(10))
-
-    await container.scheduler.pause_session(task.id)
-    assert cancelled == [task.id]
+    bg = asyncio.create_task(asyncio.sleep(10))
+    container.scheduler._running_tasks[task.id] = bg
+    try:
+        await container.scheduler.pause_session(task.id)
+        assert cancelled == [task.id]
+    finally:
+        if not bg.done():
+            bg.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await bg

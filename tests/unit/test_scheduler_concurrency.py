@@ -211,7 +211,7 @@ async def test_parallel_work_unit_fanout_serialized_commits_and_atomic_costs(tmp
         "Update zlib, curl, and openssl in packages",
         mode="multi",
     )
-    assert res.task.status == TaskStatus.COMPLETED
+    assert res.task.status == TaskStatus.READY_FOR_REVIEW
     assert len(res.work_units) == 3
     assert all(wu.status == "COMPLETED" and wu.commit_sha for wu in res.work_units)
     assert max_concurrent_stages == 2  # Honored max_concurrent_subagents_per_task = 2

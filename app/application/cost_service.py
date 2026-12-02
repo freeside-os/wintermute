@@ -9,8 +9,11 @@ from typing import Any
 from app.application.ports import BudgetScope, PricingCatalogPort, StoragePort
 from app.bootstrap.config import ModelProfile, WintermuteConfig
 from app.bootstrap.telemetry import wintermute_metrics
-from app.domain.cost import BudgetVerdict, CostLedgerEntry, TokenUsage
+from app.domain.cost import BudgetPolicy, BudgetVerdict, CostLedgerEntry, TokenUsage
 from app.domain.models import AgentRole, Task, TaskEvent, TaskStatus, new_id, utcnow_iso
+
+_MAX_DAILY_USD_SETTING_KEY = "max_daily_usd"
+_DEFAULT_MAX_DAILY_USD = BudgetPolicy().max_daily_usd
 
 
 @dataclass(slots=True)
@@ -112,7 +115,7 @@ class CostController:
                     id=new_id("evt"),
                     task_id=task.id,
                     source="cost_controller",
-                    event_type="PAUSED_BUDGET",
+                    event_type="TASK_PAUSED_BUDGET",
                     content=verdict.reason,
                     metadata={
                         "task_usd_spent": verdict.task_usd_spent,
@@ -169,7 +172,7 @@ class CostController:
 
     async def sync_daily_limit_from_storage(self) -> float:
         """Load any persisted daily USD limit override from storage into runtime config."""
-        raw = await self.storage.get_setting("max_daily_usd")
+        raw = await self.storage.get_setting(_MAX_DAILY_USD_SETTING_KEY)
         if raw is not None:
             try:
                 parsed = float(raw)
@@ -186,7 +189,7 @@ class CostController:
         current = self.config.cost.policy.max_daily_usd
         new_limit = (current + amount) if additive else amount
         self._apply_daily_limit(new_limit)
-        await self.storage.set_setting("max_daily_usd", f"{new_limit:.6f}")
+        await self.storage.set_setting(_MAX_DAILY_USD_SETTING_KEY, f"{new_limit:.6f}")
         return new_limit
 
     async def reset_current_month_budget(
@@ -198,11 +201,11 @@ class CostController:
         baseline_daily = float(
             os.environ.get(
                 "WINTERMUTE_MAX_DAILY_USD",
-                cost_raw.get("max_daily_usd", 25.0),
+                cost_raw.get(_MAX_DAILY_USD_SETTING_KEY, _DEFAULT_MAX_DAILY_USD),
             )
         )
         self._apply_daily_limit(baseline_daily)
-        summary["max_daily_usd"] = baseline_daily
+        summary[_MAX_DAILY_USD_SETTING_KEY] = baseline_daily
         summary["max_task_usd"] = self.config.cost.policy.max_task_usd
         return summary
 

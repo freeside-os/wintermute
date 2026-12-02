@@ -8,6 +8,7 @@
      data-session-id="{{ task.id }}"
      x-data="wmSession({ taskId: '{{ task.id }}', defaultWu: '{{ default_wu }}', defaultDiffOpen: {{ 'true' if default_diff_open else 'false' }}, waitingForInput: {{ 'true' if task.status.value == 'WAITING_FOR_INPUT' else 'false' }} })"
      x-on:wm:open-review.window="diffOpen = true"
+     x-on:wm:close-review.window="diffOpen = false"
      x-on:wm:toggle-chat.window="toggleChat()"
      x-on:wm:toggle-review.window="diffOpen = !diffOpen"
      x-on:keydown.escape.window="if (diffOpen && !['TEXTAREA', 'INPUT'].includes(document.activeElement?.tagName)) diffOpen = false">
@@ -54,14 +55,16 @@
       </div>
     </aside>
 
+    {%- set drawer_title = "Plan review" if is_plan_review else ("Review changes" if task.status.value == "READY_FOR_REVIEW" else "Review & report") -%}
     <div class="wm-diff-backdrop" x-show="diffOpen" {% if not default_diff_open %}x-cloak{% endif %}
          x-on:click="diffOpen = false" aria-hidden="true"></div>
-    <aside id="wm-diff-drawer" class="wm-diff-drawer" aria-label="Review and report"
+    <aside id="wm-diff-drawer" class="wm-diff-drawer" aria-label="{{ drawer_title }}"
            x-show="diffOpen" {% if not default_diff_open %}x-cloak{% endif %}>
       <div class="wm-pane-head wm-diff-drawer-head">
-        <h2>
-          {{ ui.icon("git", 13) }} Review &amp; report
-          {% if diff_changes %}<span class="wm-count wm-tone-warn">{{ diff_changes }}</span>{% endif %}
+        <h2 id="wm-diff-drawer-title">
+          {{ ui.icon("git", 13) }}
+          <span data-drawer-title-text>{{ drawer_title }}</span>
+          {% if not is_plan_review and diff_changes %}<span class="wm-count wm-tone-warn" data-drawer-diff-badge>{{ diff_changes }}</span>{% endif %}
         </h2>
         <button type="button" class="wm-btn-ghost wm-btn-icon wm-btn-sm"
                 x-on:click="diffOpen = false" aria-label="Close review panel" title="Close (Esc)">{{ ui.icon("x", 14) }}</button>

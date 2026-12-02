@@ -8,6 +8,12 @@ from typing import Any
 
 import httpx
 
+DEFAULT_GITHUB_API_BASE = "https://api.github.com"
+DEFAULT_GITHUB_TIMEOUT_S = 10.0
+GITHUB_API_VERSION = "2022-11-28"
+GITHUB_USER_AGENT = "wintermute-agent"
+_DEFAULT_PER_PAGE = 100
+
 _GITHUB_REMOTE_RE = re.compile(
     r"^(?:https?://(?:[^@]+@)?github\.com/|ssh://git@github\.com/|git@github\.com:)"
     r"([^/\s]+)/([^/\s]+?)(?:\.git)?/?$"
@@ -20,12 +26,46 @@ _GITHUB_PR_URL_RE = re.compile(
 def _build_github_headers(token: str | None = None) -> dict[str, str]:
     headers = {
         "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "wintermute-agent",
+        "X-GitHub-Api-Version": GITHUB_API_VERSION,
+        "User-Agent": GITHUB_USER_AGENT,
     }
     if token and token.strip():
         headers["Authorization"] = f"Bearer {token.strip()}"
     return headers
+
+
+def _extract_user(item: dict[str, Any]) -> dict[str, Any]:
+    user = item.get("user")
+    return user if isinstance(user, dict) else {}
+
+
+async def _github_get_json(
+    path: str,
+    *,
+    owner: str,
+    repo: str,
+    context: str,
+    token: str | None = None,
+    api_base: str = DEFAULT_GITHUB_API_BASE,
+    timeout_seconds: float = DEFAULT_GITHUB_TIMEOUT_S,
+    params: dict[str, Any] | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    allow_404: bool = False,
+) -> Any:
+    base_url = api_base.rstrip("/")
+    headers = _build_github_headers(token)
+    async with httpx.AsyncClient(
+        timeout=timeout_seconds, transport=transport
+    ) as client:
+        resp = await client.get(
+            f"{base_url}{path}",
+            headers=headers,
+            params=params,
+        )
+    if allow_404 and resp.status_code == 404:
+        return None
+    _check_github_response(resp, owner=owner, repo=repo, context=context)
+    return resp.json()
 
 
 def _check_github_response(
@@ -208,22 +248,23 @@ async def get_github_pull_request(
     number: int,
     *,
     token: str | None = None,
-    api_base: str = "https://api.github.com",
-    timeout_seconds: float = 10.0,
+    api_base: str = DEFAULT_GITHUB_API_BASE,
+    timeout_seconds: float = DEFAULT_GITHUB_TIMEOUT_S,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     """Fetch metadata for a single GitHub pull request."""
-    base_url = api_base.rstrip("/")
-    headers = _build_github_headers(token)
-
-    async with httpx.AsyncClient(
-        timeout=timeout_seconds, transport=transport
-    ) as client:
-        resp = await client.get(
-            f"{base_url}/repos/{owner}/{repo}/pulls/{int(number)}",
-            headers=headers,
-        )
-    if resp.status_code == 404:
+    data = await _github_get_json(
+        f"/repos/{owner}/{repo}/pulls/{int(number)}",
+        owner=owner,
+        repo=repo,
+        context=f"fetching PR #{number}",
+        token=token,
+        api_base=api_base,
+        timeout_seconds=timeout_seconds,
+        transport=transport,
+        allow_404=True,
+    )
+    if data is None:
         return {
             "number": int(number),
             "title": "",
@@ -237,13 +278,9 @@ async def get_github_pull_request(
             "author": "",
             "deleted": True,
         }
-    _check_github_response(
-        resp, owner=owner, repo=repo, context=f"fetching PR #{number}"
-    )
-    data = resp.json()
     if not isinstance(data, dict):
         data = {}
-    user = data.get("user") if isinstance(data.get("user"), dict) else {}
+    user = _extract_user(data)
     head = data.get("head") if isinstance(data.get("head"), dict) else {}
     base = data.get("base") if isinstance(data.get("base"), dict) else {}
     merged_at = data.get("merged_at")
@@ -268,29 +305,25 @@ async def list_github_pr_check_runs(
     ref: str,
     *,
     token: str | None = None,
-    api_base: str = "https://api.github.com",
-    timeout_seconds: float = 10.0,
+    api_base: str = DEFAULT_GITHUB_API_BASE,
+    timeout_seconds: float = DEFAULT_GITHUB_TIMEOUT_S,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> list[dict[str, Any]]:
     """List GitHub Actions / Check Runs for commit ``ref``."""
     clean_ref = (ref or "").strip()
     if not clean_ref:
         return []
-    base_url = api_base.rstrip("/")
-    headers = _build_github_headers(token)
-
-    async with httpx.AsyncClient(
-        timeout=timeout_seconds, transport=transport
-    ) as client:
-        resp = await client.get(
-            f"{base_url}/repos/{owner}/{repo}/commits/{clean_ref}/check-runs",
-            headers=headers,
-            params={"per_page": 100},
-        )
-    _check_github_response(
-        resp, owner=owner, repo=repo, context=f"listing check-runs for {clean_ref}"
+    data = await _github_get_json(
+        f"/repos/{owner}/{repo}/commits/{clean_ref}/check-runs",
+        owner=owner,
+        repo=repo,
+        context=f"listing check-runs for {clean_ref}",
+        token=token,
+        api_base=api_base,
+        timeout_seconds=timeout_seconds,
+        params={"per_page": _DEFAULT_PER_PAGE},
+        transport=transport,
     )
-    data = resp.json()
     items = data.get("check_runs") if isinstance(data, dict) else []
     if not isinstance(items, list):
         return []
@@ -320,28 +353,24 @@ async def get_github_commit_status(
     ref: str,
     *,
     token: str | None = None,
-    api_base: str = "https://api.github.com",
-    timeout_seconds: float = 10.0,
+    api_base: str = DEFAULT_GITHUB_API_BASE,
+    timeout_seconds: float = DEFAULT_GITHUB_TIMEOUT_S,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     """Fetch combined GitHub commit status for ``ref``."""
     clean_ref = (ref or "").strip()
     if not clean_ref:
         return {"state": "", "statuses": []}
-    base_url = api_base.rstrip("/")
-    headers = _build_github_headers(token)
-
-    async with httpx.AsyncClient(
-        timeout=timeout_seconds, transport=transport
-    ) as client:
-        resp = await client.get(
-            f"{base_url}/repos/{owner}/{repo}/commits/{clean_ref}/status",
-            headers=headers,
-        )
-    _check_github_response(
-        resp, owner=owner, repo=repo, context=f"getting commit status for {clean_ref}"
+    data = await _github_get_json(
+        f"/repos/{owner}/{repo}/commits/{clean_ref}/status",
+        owner=owner,
+        repo=repo,
+        context=f"getting commit status for {clean_ref}",
+        token=token,
+        api_base=api_base,
+        timeout_seconds=timeout_seconds,
+        transport=transport,
     )
-    data = resp.json()
     if not isinstance(data, dict):
         return {"state": "", "statuses": []}
     raw_statuses = data.get("statuses")
@@ -371,33 +400,29 @@ async def list_github_pr_issue_comments(
     number: int,
     *,
     token: str | None = None,
-    api_base: str = "https://api.github.com",
-    timeout_seconds: float = 10.0,
+    api_base: str = DEFAULT_GITHUB_API_BASE,
+    timeout_seconds: float = DEFAULT_GITHUB_TIMEOUT_S,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> list[dict[str, Any]]:
     """List top-level issue/PR conversation comments on PR ``number``."""
-    base_url = api_base.rstrip("/")
-    headers = _build_github_headers(token)
-
-    async with httpx.AsyncClient(
-        timeout=timeout_seconds, transport=transport
-    ) as client:
-        resp = await client.get(
-            f"{base_url}/repos/{owner}/{repo}/issues/{int(number)}/comments",
-            headers=headers,
-            params={"per_page": 100},
-        )
-    _check_github_response(
-        resp, owner=owner, repo=repo, context=f"listing issue comments for PR #{number}"
+    items = await _github_get_json(
+        f"/repos/{owner}/{repo}/issues/{int(number)}/comments",
+        owner=owner,
+        repo=repo,
+        context=f"listing issue comments for PR #{number}",
+        token=token,
+        api_base=api_base,
+        timeout_seconds=timeout_seconds,
+        params={"per_page": _DEFAULT_PER_PAGE},
+        transport=transport,
     )
-    items = resp.json()
     if not isinstance(items, list):
         return []
     comments: list[dict[str, Any]] = []
     for item in items:
         if not isinstance(item, dict):
             continue
-        user = item.get("user") if isinstance(item.get("user"), dict) else {}
+        user = _extract_user(item)
         comments.append(
             {
                 "id": int(item.get("id") or 0),
@@ -418,33 +443,29 @@ async def list_github_pr_review_comments(
     number: int,
     *,
     token: str | None = None,
-    api_base: str = "https://api.github.com",
-    timeout_seconds: float = 10.0,
+    api_base: str = DEFAULT_GITHUB_API_BASE,
+    timeout_seconds: float = DEFAULT_GITHUB_TIMEOUT_S,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> list[dict[str, Any]]:
     """List inline diff review comments on PR ``number``."""
-    base_url = api_base.rstrip("/")
-    headers = _build_github_headers(token)
-
-    async with httpx.AsyncClient(
-        timeout=timeout_seconds, transport=transport
-    ) as client:
-        resp = await client.get(
-            f"{base_url}/repos/{owner}/{repo}/pulls/{int(number)}/comments",
-            headers=headers,
-            params={"per_page": 100},
-        )
-    _check_github_response(
-        resp, owner=owner, repo=repo, context=f"listing review comments for PR #{number}"
+    items = await _github_get_json(
+        f"/repos/{owner}/{repo}/pulls/{int(number)}/comments",
+        owner=owner,
+        repo=repo,
+        context=f"listing review comments for PR #{number}",
+        token=token,
+        api_base=api_base,
+        timeout_seconds=timeout_seconds,
+        params={"per_page": _DEFAULT_PER_PAGE},
+        transport=transport,
     )
-    items = resp.json()
     if not isinstance(items, list):
         return []
     comments: list[dict[str, Any]] = []
     for item in items:
         if not isinstance(item, dict):
             continue
-        user = item.get("user") if isinstance(item.get("user"), dict) else {}
+        user = _extract_user(item)
         raw_line = item.get("line")
         if raw_line is None:
             raw_line = item.get("original_line")
@@ -470,33 +491,29 @@ async def list_github_pr_reviews(
     number: int,
     *,
     token: str | None = None,
-    api_base: str = "https://api.github.com",
-    timeout_seconds: float = 10.0,
+    api_base: str = DEFAULT_GITHUB_API_BASE,
+    timeout_seconds: float = DEFAULT_GITHUB_TIMEOUT_S,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> list[dict[str, Any]]:
     """List submitted PR reviews on PR ``number``."""
-    base_url = api_base.rstrip("/")
-    headers = _build_github_headers(token)
-
-    async with httpx.AsyncClient(
-        timeout=timeout_seconds, transport=transport
-    ) as client:
-        resp = await client.get(
-            f"{base_url}/repos/{owner}/{repo}/pulls/{int(number)}/reviews",
-            headers=headers,
-            params={"per_page": 100},
-        )
-    _check_github_response(
-        resp, owner=owner, repo=repo, context=f"listing reviews for PR #{number}"
+    items = await _github_get_json(
+        f"/repos/{owner}/{repo}/pulls/{int(number)}/reviews",
+        owner=owner,
+        repo=repo,
+        context=f"listing reviews for PR #{number}",
+        token=token,
+        api_base=api_base,
+        timeout_seconds=timeout_seconds,
+        params={"per_page": _DEFAULT_PER_PAGE},
+        transport=transport,
     )
-    items = resp.json()
     if not isinstance(items, list):
         return []
     reviews: list[dict[str, Any]] = []
     for item in items:
         if not isinstance(item, dict):
             continue
-        user = item.get("user") if isinstance(item.get("user"), dict) else {}
+        user = _extract_user(item)
         reviews.append(
             {
                 "id": int(item.get("id") or 0),

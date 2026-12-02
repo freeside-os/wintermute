@@ -1,7 +1,8 @@
 {% import "partials/_ui.html" as ui %}
 {%- set st = task.status.value -%}
+{%- set in_plan_review = is_plan_review | default(false) -%}
 {%- set resumable = st in ["PAUSED", "PAUSED_BUDGET", "BLOCKED", "FAILED", "CANCELLED"] -%}
-<header id="session-header" class="wm-session-header">
+<header id="session-header" class="wm-session-header" data-task-status="{{ st }}" data-plan-review="{{ '1' if in_plan_review else '0' }}">
   <div class="wm-row-between">
     <div class="wm-session-title wm-grow">
       <a class="wm-back" href="/sessions" title="All sessions" aria-label="Back to sessions">{{ ui.icon("chevron-left", 18) }}</a>
@@ -47,11 +48,12 @@
       {% endif %}
       {% set report_blockers = (completion_report.blockers | length) if (completion_report and completion_report.blockers) else 0 %}
       {% set review_badge = report_blockers + (diff_changes or 0) %}
+      {% set review_btn_label = "Review plan" if in_plan_review else ("Review changes" if st == "READY_FOR_REVIEW" else "Review & report") %}
       <button type="button" class="wm-btn-ghost wm-btn-sm" x-on:click="diffOpen = !diffOpen"
               x-bind:aria-expanded="diffOpen" aria-controls="wm-diff-drawer"
               title="Toggle review &amp; report (d)" aria-keyshortcuts="d">
-        {{ ui.icon("git", 13) }} Review &amp; report
-        {% if review_badge %}<span class="wm-count wm-tone-warn">{{ review_badge }}</span>{% endif %}
+        {{ ui.icon("git", 13) }} {{ review_btn_label }}
+        {% if review_badge and not in_plan_review %}<span class="wm-count wm-tone-warn">{{ review_badge }}</span>{% endif %}
       </button>
       {% if resumable %}
       <button type="button" class="wm-btn-sm"
@@ -129,11 +131,11 @@
   <div class="wm-banner wm-tone-err" role="alert">{{ ui.icon("alert") }}<span class="wm-grow">{{ task.error_message | compact(400) }}</span></div>
   {% endif %}
   {% if st == "WAITING_FOR_INPUT" %}
-  <div class="wm-banner wm-tone-warn">{{ ui.icon("message") }}<span class="wm-grow">{% if task.plan_mode %}Plan mode: waiting for your approval or requested changes — review the plan in the conversation panel.{% else %}The agent is waiting for your answer — see the conversation panel.{% endif %}</span>
-    {% if has_completion_report %}<button type="button" class="wm-btn-ghost wm-btn-sm" x-on:click="diffOpen = true">Review &amp; report</button>{% endif %}</div>
+  <div class="wm-banner wm-tone-warn">{{ ui.icon("message") }}<span class="wm-grow">{% if task.plan_mode %}Plan mode: waiting for your approval or requested changes — {% if in_plan_review %}open the Review drawer to inspect and approve the plan.{% else %}review the plan in the conversation panel.{% endif %}{% else %}The agent is waiting for your answer — see the conversation panel.{% endif %}</span>
+    {% if in_plan_review or has_completion_report %}<button type="button" class="{% if in_plan_review %}wm-btn-sm{% else %}wm-btn-ghost wm-btn-sm{% endif %}" x-on:click="diffOpen = true">{{ "Review plan" if in_plan_review else "Review & report" }}</button>{% endif %}</div>
   {% elif st == "READY_FOR_REVIEW" %}
-  <div class="wm-banner wm-tone-warn">{{ ui.icon("git") }}<span class="wm-grow">Changes are ready for review.</span>
-    <button type="button" class="wm-btn-sm" x-on:click="diffOpen = true">Review &amp; report</button></div>
+  <div class="wm-banner wm-tone-warn">{{ ui.icon("git") }}<span class="wm-grow">Changes are ready for review.{% if completion_report and completion_report.approval_error %} Approval failed — check the Review drawer.{% endif %}</span>
+    <button type="button" class="wm-btn-sm" x-on:click="diffOpen = true">Review changes</button></div>
   {% elif st == "BLOCKED" %}
   <div class="wm-banner wm-tone-err">{{ ui.icon("alert") }}<span class="wm-grow">{% if task.plan_mode and completion_report and completion_report.awaiting_plan_approval %}Plan mode: session is blocked waiting for your approval or requested changes.{% else %}Session is blocked and needs attention before it can complete.{% endif %}</span>
     <button type="button" class="wm-btn-ghost wm-btn-sm" x-on:click="diffOpen = true">Review &amp; report</button></div>

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -14,19 +13,18 @@ from app.application.ports import StageTurnResult
 from app.bootstrap.config import load_config
 from app.bootstrap.container import build_container
 from app.domain.cost import TokenUsage
-from app.domain.dag import DagValidationError, validate_dag
-from app.domain.models import AgentRole, DagNode, Task, TaskStatus, WorkUnit
+from app.domain.dag import (
+    DagValidationError,
+    compute_blocked_downstream,
+    compute_ready_nodes,
+    validate_dag,
+)
+from app.domain.models import AgentRole, DagNode, TaskStatus, WorkUnit
+from tests.helpers import fake_just_dump, init_git_repo
 
 
 def _init_repo(ws: Path, name: str, filename: str = "README.md", content: str = "# Init\n") -> None:
-    repo_dir = ws / name
-    repo_dir.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.email", "test@freeside.local"], cwd=repo_dir, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.name", "Freeside Test"], cwd=repo_dir, check=True, capture_output=True)
-    (repo_dir / filename).write_text(content, encoding="utf-8")
-    subprocess.run(["git", "add", "."], cwd=repo_dir, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "--no-gpg-sign", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+    init_git_repo(ws / name, {filename: content})
 
 
 def _node(
@@ -288,25 +286,17 @@ async def test_out_of_dag_troubleshooter_retry_and_replacement_recovery(tmp_path
     async def cmd_runner(_cmd: list[str], _cwd: Path, _env: dict[str, str]) -> tuple[int, str, str]:
         return 0, "ok", ""
 
-    fake_dump = lambda _: {
-        "recipes": {},
-        "modules": {
-            "docs": {"recipes": {}},
-            "git": {"recipes": {"status": {"name": "status", "doc": "status", "parameters": []}}},
-        },
-    }
-
     container = build_container(
         config=cfg,
         turn_runner=turn_runner_retry,
         command_runner=cmd_runner,
-        dump_provider=fake_dump,
+        dump_provider=fake_just_dump,
     )
     await container.initialize(sync_pricing=False)
 
     res = await container.session_runner.execute_prompt("Run DAG with retry", mode="multi", use_worktree=True)
     assert res.completed is True
-    assert res.task.status == TaskStatus.COMPLETED
+    assert res.task.status == TaskStatus.READY_FOR_REVIEW
     assert len(troubleshooter_prompts) == 1
     assert "Partial Work Git Diff:" in troubleshooter_prompts[0]
     assert "README.md" in troubleshooter_prompts[0]
@@ -459,3 +449,60 @@ async def test_completion_gate_blocks_when_any_dag_node_incomplete(tmp_path: Pat
     assert by_key["n_blocked"].status == "BLOCKED"
     assert res.task.completion_report is not None
     assert any("n_fail" in b or "n_blocked" in b for b in res.task.completion_report["blockers"])
+
+
+def test_validate_dag_edge_cases_and_helpers() -> None:
+    # Empty node list
+    with pytest.raises(DagValidationError, match="at least one node"):
+        validate_dag([])
+
+    # Blank node_key, blank domain, unknown domain, empty depends_on
+    bad_nodes = [
+        DagNode(id="1", task_id="t", node_key="", title="Blank key", domain="docs"),
+        DagNode(id="2", task_id="t", node_key="a", title="Blank dom", domain=""),
+        DagNode(
+            id="3",
+            task_id="t",
+            node_key="b",
+            title="Unknown dom",
+            domain="bogus",
+            depends_on=[""],
+        ),
+    ]
+    with pytest.raises(DagValidationError) as exc_info:
+        validate_dag(bad_nodes, known_domains=["docs", "packages"])
+    msg = str(exc_info.value)
+    assert "node_key" in msg
+    assert "domain" in msg
+    assert "unknown domain" in msg.lower()
+    assert "empty depends_on" in msg.lower()
+
+    # Packages domain mixing target with file_scopes overlapping that package
+    pkg_overlap = [
+        DagNode(id="p1", task_id="t", node_key="p1", title="P1", domain="packages", target="zlib"),
+        DagNode(
+            id="p2",
+            task_id="t",
+            node_key="p2",
+            title="P2",
+            domain="packages",
+            file_scopes=["packages/zlib/package.manifest"],
+        ),
+    ]
+    with pytest.raises(DagValidationError, match="Scope conflict"):
+        validate_dag(pkg_overlap)
+
+    # compute_ready_nodes and multi-hop transitive compute_blocked_downstream
+    chain = validate_dag(
+        [
+            DagNode(id="n1", task_id="t", node_key="n1", title="N1", domain="docs", file_scopes=["a.md"]),
+            DagNode(id="n2", task_id="t", node_key="n2", title="N2", domain="docs", file_scopes=["b.md"], depends_on=["n1"]),
+            DagNode(id="n3", task_id="t", node_key="n3", title="N3", domain="docs", file_scopes=["c.md"], depends_on=["n2"]),
+            DagNode(id="n4", task_id="t", node_key="n4", title="N4", domain="docs", file_scopes=["d.md"]),
+        ]
+    )
+    ready = compute_ready_nodes(chain, completed_keys=set(), active_keys=set(), failed_keys=set())
+    assert [n.node_key for n in ready] == ["n1", "n4"]
+
+    blocked = compute_blocked_downstream(chain, failed_keys={"n1"})
+    assert blocked == {"n2", "n3"}

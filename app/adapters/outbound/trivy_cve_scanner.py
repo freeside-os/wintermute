@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import shutil
@@ -12,11 +11,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from app.adapters.outbound._subprocess import run_subprocess
 from app.bootstrap.config import WintermuteConfig
 from app.domain.package_watch import CveStatus, PackageCveRecord
 
 SbomGenerator = Callable[[Path, Path], Awaitable[dict[str, Any]]]
 TrivyRunner = Callable[[list[str]], Awaitable[tuple[int, str, str]]]
+
+_IGNORE_CVES_PROP = "freeside:ignore_cves"
+_MAX_TITLE_LEN = 240
+_SBOM_TMP_PREFIX = "wintermute-sbom-"
+_SBOM_FILENAME = "freeside.cdx.json"
 
 _SEVERITY_LEVELS = {
     "critical": "CRITICAL",
@@ -25,20 +30,7 @@ _SEVERITY_LEVELS = {
     "low": "CRITICAL,HIGH,MEDIUM,LOW",
 }
 
-
-async def _run_subprocess(cmd: list[str], *, env: dict[str, str] | None = None) -> tuple[int, str, str]:
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=env,
-    )
-    out_b, err_b = await proc.communicate()
-    return (
-        int(proc.returncode or 0),
-        out_b.decode("utf-8", errors="replace"),
-        err_b.decode("utf-8", errors="replace"),
-    )
+_run_subprocess = run_subprocess
 
 
 async def _default_sbom_generator(workspace_root: Path, sbom_path: Path) -> dict[str, Any]:
@@ -70,10 +62,6 @@ async def _default_sbom_generator(workspace_root: Path, sbom_path: Path) -> dict
     return json.loads(sbom_path.read_text(encoding="utf-8"))
 
 
-async def _default_trivy_runner(cmd: list[str]) -> tuple[int, str, str]:
-    return await _run_subprocess(cmd)
-
-
 @dataclass(slots=True)
 class TrivyCveScannerAdapter:
     """Generates an SBOM with `fstools pkg sbom` and scans it with `trivy sbom`."""
@@ -98,7 +86,7 @@ class TrivyCveScannerAdapter:
             for prop in comp.get("properties", []) or []:
                 if (
                     isinstance(prop, dict)
-                    and prop.get("name") == "freeside:ignore_cves"
+                    and prop.get("name") == _IGNORE_CVES_PROP
                     and prop.get("value")
                 ):
                     ignore_map[name] = {
@@ -143,7 +131,7 @@ class TrivyCveScannerAdapter:
                         severity=str(vuln.get("Severity") or "UNKNOWN").upper(),
                         installed_version=str(vuln.get("InstalledVersion") or "").strip(),
                         fixed_version=str(vuln.get("FixedVersion") or "").strip(),
-                        title=str(vuln.get("Title") or vuln.get("Description") or "").strip()[:240],
+                        title=str(vuln.get("Title") or vuln.get("Description") or "").strip()[:_MAX_TITLE_LEN],
                         url=str(vuln.get("PrimaryURL") or "").strip(),
                         status=CveStatus.OPEN,
                     )
@@ -155,8 +143,8 @@ class TrivyCveScannerAdapter:
         ws_root = self.config.workspace.workspace_root
         trivy_bin = self.config.package_watch.trivy_bin or "trivy"
 
-        with tempfile.TemporaryDirectory(prefix="wintermute-sbom-") as tmp_dir:
-            sbom_path = Path(tmp_dir) / "freeside.cdx.json"
+        with tempfile.TemporaryDirectory(prefix=_SBOM_TMP_PREFIX) as tmp_dir:
+            sbom_path = Path(tmp_dir) / _SBOM_FILENAME
             if self.sbom_generator is not None:
                 sbom = await self.sbom_generator(ws_root, sbom_path)
                 if not sbom_path.is_file():
@@ -178,12 +166,15 @@ class TrivyCveScannerAdapter:
             if self.trivy_runner is not None:
                 rc, stdout, stderr = await self.trivy_runner(cmd)
             else:
-                rc, stdout, stderr = await _default_trivy_runner(cmd)
+                rc, stdout, stderr = await _run_subprocess(cmd)
 
             if rc != 0:
                 raise RuntimeError(f"trivy sbom failed (exit {rc}): {stderr.strip()}")
 
-            payload = json.loads(stdout) if stdout.strip() else {}
+            try:
+                payload = json.loads(stdout) if stdout.strip() else {}
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"trivy sbom returned invalid JSON: {exc}") from exc
             ignore_map = self._extract_ignore_map(sbom)
             findings = self._parse_trivy_output(
                 payload,

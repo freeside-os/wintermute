@@ -28,13 +28,27 @@ _PYPI_URL_RE = re.compile(r"^https?://files\.pythonhosted\.org/packages/.+/([^/]
 _GITLAB_URL_RE = re.compile(r"^https?://([^/]*gitlab[^/]*)/(.+?)/-/.*$", re.IGNORECASE)
 
 
+_USER_AGENT = "wintermute-package-watch/1.0"
+_ANITYA_SCORE_EXACT_URL = 100
+_ANITYA_SCORE_GITHUB_MATCH = 80
+_ANITYA_SCORE_SAME_HOST = 40
+_ANITYA_SCORE_REF_HOST = 30
+_ANITYA_SCORE_GNU_BACKEND = 25
+_ANITYA_SCORE_REF_BASE = 20
+
+
+def _base_domain(host: str) -> str:
+    parts = host.split(".")
+    return ".".join(parts[-2:]) if len(parts) >= 2 else host
+
+
 async def _default_http_getter(
     url: str,
     headers: dict[str, str],
     *,
     timeout_seconds: float,
 ) -> tuple[int, Any]:
-    merged_headers = {"User-Agent": "wintermute-package-watch/1.0", **headers}
+    merged_headers = {"User-Agent": _USER_AGENT, **headers}
     async with httpx.AsyncClient(
         timeout=timeout_seconds,
         follow_redirects=True,
@@ -309,8 +323,7 @@ class UpstreamCheckerAdapter:
             if not src_lower:
                 continue
             src_host = (urlparse(src_lower).hostname or "").lower()
-            parts = src_host.split(".")
-            src_base = ".".join(parts[-2:]) if len(parts) >= 2 else src_host
+            src_base = _base_domain(src_host)
             parsed_sources.append((src_lower, src_host, src_base))
 
         if not parsed_sources:
@@ -327,12 +340,12 @@ class UpstreamCheckerAdapter:
                 if version_url.startswith(("http://", "https://", "ftp://")):
                     v_prefix = version_url.rstrip("/") + "/"
                     if src_lower.startswith(v_prefix) or src_lower == version_url:
-                        score += 100
+                        score += _ANITYA_SCORE_EXACT_URL
                     elif src_host and (urlparse(version_url).hostname or "").lower() == src_host:
-                        score += 40
+                        score += _ANITYA_SCORE_SAME_HOST
                 elif version_url and backend == "github" and src_host == "github.com":
                     if f"github.com/{version_url}" in src_lower:
-                        score += 80
+                        score += _ANITYA_SCORE_GITHUB_MATCH
 
                 for ref_url in (homepage, ecosystem):
                     if not ref_url.startswith(("http://", "https://", "ftp://")):
@@ -341,15 +354,12 @@ class UpstreamCheckerAdapter:
                     if not ref_host:
                         continue
                     if src_host and ref_host == src_host:
-                        score += 30
-                    else:
-                        ref_parts = ref_host.split(".")
-                        ref_base = ".".join(ref_parts[-2:]) if len(ref_parts) >= 2 else ref_host
-                        if src_base and ref_base == src_base:
-                            score += 20
+                        score += _ANITYA_SCORE_REF_HOST
+                    elif src_base and _base_domain(ref_host) == src_base:
+                        score += _ANITYA_SCORE_REF_BASE
 
                 if src_host.endswith("gnu.org") and backend == "gnu project":
-                    score += 25
+                    score += _ANITYA_SCORE_GNU_BACKEND
 
             return score
 

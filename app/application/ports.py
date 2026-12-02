@@ -81,6 +81,8 @@ class AgentHarnessPort(Protocol):
 
     async def cancel_task(self, task_id: str) -> None: ...
 
+    def uncancel_task(self, task_id: str) -> None: ...
+
 
 @runtime_checkable
 class StoragePort(Protocol):

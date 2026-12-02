@@ -274,3 +274,16 @@ def test_dotenv_loads_gemini_api_key_without_clobbering_shell_env(
     if not isinstance(sdk_cfg_reloaded, dict):
         assert sdk_cfg_reloaded.api_key == "shell-override-key"
 
+
+def test_config_reload_updates_session_templates_and_save_override_raw(tmp_path: Path) -> None:
+    default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
+    cfg = load_config(workspace_root=tmp_path, default_toml_path=default_toml)
+    assert "upgrade_package" in cfg.session_templates
+
+    cfg.save_override_raw(
+        '[sessions.templates.custom_audit]\ntitle = "Custom Audit"\nprompt = "Audit {target}"\n'
+    )
+    assert "custom_audit" in cfg.session_templates
+    assert cfg.session_templates["custom_audit"].title == "Custom Audit"
+    assert "custom_audit" in cfg.raw_data.get("sessions", {}).get("templates", {})
+

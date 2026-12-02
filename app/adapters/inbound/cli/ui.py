@@ -13,6 +13,7 @@ from rich.text import Text
 from app.bootstrap.config import WintermuteConfig
 from app.domain.cost import ModelPricing, TokenUsage
 from app.domain.models import (
+    WORK_UNIT_LEDGER_MARKER,
     KnowledgeEntry,
     SessionSummary,
     Task,
@@ -85,31 +86,19 @@ def render_cost_panel(
             "[dim]No active session yet.[/dim]",
             _format_budget_line("Session Budget", spent=0.0, limit=max_task_usd),
         ]
-        if max_daily_usd is not None:
-            lines.append(
-                _format_budget_line("Daily Budget", spent=daily_usd_spent, limit=max_daily_usd)
-            )
-        lines.append(
-            f"[dim]Monthly Spend{month_suffix}:[/dim] [medium_purple2]${monthly_usd_spent:.4f}[/medium_purple2] [dim]USD[/dim]"
-        )
-        return Panel(
-            "\n".join(lines),
-            title="[medium_purple3]Cost & Budget[/medium_purple3]",
-            border_style="medium_purple4",
-            box=box.ROUNDED,
-        )
-    base_limit = task.max_usd if task.max_usd is not None else max_task_usd
-    effective_limit = base_limit + task.extra_usd_granted
-    topup_note = f"+${task.extra_usd_granted:.2f} top-up" if task.extra_usd_granted > 0 else ""
-    lines = [
-        f"[dim]Session:[/dim] [medium_purple2]{task.id}[/medium_purple2] [dim]({task.status.value})[/dim]",
-        _format_budget_line(
-            "Session Budget",
-            spent=total_usd,
-            limit=effective_limit,
-            extra_note=topup_note,
-        ),
-    ]
+    else:
+        base_limit = task.max_usd if task.max_usd is not None else max_task_usd
+        effective_limit = base_limit + task.extra_usd_granted
+        topup_note = f"+${task.extra_usd_granted:.2f} top-up" if task.extra_usd_granted > 0 else ""
+        lines = [
+            f"[dim]Session:[/dim] [medium_purple2]{task.id}[/medium_purple2] [dim]({task.status.value})[/dim]",
+            _format_budget_line(
+                "Session Budget",
+                spent=total_usd,
+                limit=effective_limit,
+                extra_note=topup_note,
+            ),
+        ]
     if max_daily_usd is not None:
         lines.append(
             _format_budget_line("Daily Budget", spent=daily_usd_spent, limit=max_daily_usd)
@@ -117,16 +106,17 @@ def render_cost_panel(
     lines.append(
         f"[dim]Monthly Spend{month_suffix}:[/dim] [medium_purple2]${monthly_usd_spent:.4f}[/medium_purple2] [dim]USD[/dim]"
     )
-    lines.append(
-        f"[dim]Tokens: total={usage.total_tokens:,} "
-        f"(in={usage.prompt_tokens:,}, cached={usage.cached_tokens:,}, "
-        f"out={usage.candidate_tokens:,}, think={usage.thoughts_tokens:,})[/dim]"
-    )
-    if per_role_usd:
-        breakdown = ", ".join(
-            f"{role}: ${cost:.4f}" for role, cost in sorted(per_role_usd.items())
+    if task is not None:
+        lines.append(
+            f"[dim]Tokens: total={usage.total_tokens:,} "
+            f"(in={usage.prompt_tokens:,}, cached={usage.cached_tokens:,}, "
+            f"out={usage.candidate_tokens:,}, think={usage.thoughts_tokens:,})[/dim]"
         )
-        lines.append(f"[dim]By Role: {breakdown}[/dim]")
+        if per_role_usd:
+            breakdown = ", ".join(
+                f"{role}: ${cost:.4f}" for role, cost in sorted(per_role_usd.items())
+            )
+            lines.append(f"[dim]By Role: {breakdown}[/dim]")
     return Panel(
         "\n".join(lines),
         title="[medium_purple3]Cost & Budget[/medium_purple3]",
@@ -135,17 +125,66 @@ def render_cost_panel(
     )
 
 
+def render_packages_table(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    title: str = "Package Upstream Status",
+    include_provider: bool = False,
+) -> Table:
+    """Render a Rich table of package upstream check rows."""
+    table = Table(title=title)
+    table.add_column("Package")
+    table.add_column("Group")
+    table.add_column("Current")
+    table.add_column("Upstream")
+    if include_provider:
+        table.add_column("Provider")
+    table.add_column("Status")
+    for row in rows:
+        cols = [
+            str(row["package_name"]),
+            str(row.get("group_name") or "-"),
+            str(row.get("current_version") or "-"),
+            str(row.get("latest_version") or "-"),
+        ]
+        if include_provider:
+            cols.append(str(row.get("provider") or "-"))
+        cols.append(str(row["status"]))
+        table.add_row(*cols)
+    return table
+
+
+def render_package_cves_table(cves: Sequence[Any]) -> Table:
+    """Render a Rich table of active package CVEs."""
+    table = Table(title="Package CVEs")
+    table.add_column("CVE")
+    table.add_column("Package")
+    table.add_column("Severity")
+    table.add_column("Installed")
+    table.add_column("Fixed")
+    table.add_column("Status")
+    for c in cves:
+        table.add_row(
+            c.cve_id,
+            c.package_name,
+            c.severity,
+            c.installed_version or "-",
+            c.fixed_version or "-",
+            str(c.status),
+        )
+    return table
+
+
 def split_summary_and_question(summary: str) -> tuple[str, str | None, str | None]:
     """Separate conversational body from any WorkUnit ledger table and extract a trailing agent question."""
     raw = (summary or "").strip()
     if not raw:
         return "", None, None
 
-    ledger_marker = "### WorkUnit Status Ledger"
-    if ledger_marker in raw:
-        before, after = raw.split(ledger_marker, 1)
+    if WORK_UNIT_LEDGER_MARKER in raw:
+        before, after = raw.split(WORK_UNIT_LEDGER_MARKER, 1)
         body = before.strip()
-        ledger = f"{ledger_marker}\n{after.strip()}"
+        ledger = f"{WORK_UNIT_LEDGER_MARKER}\n{after.strip()}"
     else:
         body = raw
         ledger = None

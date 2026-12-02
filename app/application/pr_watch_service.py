@@ -23,9 +23,12 @@ from app.application.event_bus import EventBus
 from app.application.ports import StoragePort
 from app.application.scheduler import SessionScheduler
 from app.bootstrap.config import WintermuteConfig
-from app.domain.models import SessionPullRequest, TaskStatus
+from app.domain.models import PullRequestState, SessionPullRequest, TaskStatus
 
 logger = logging.getLogger(__name__)
+
+_STARTUP_GRACE_SECONDS = 5.0
+_MIN_POLL_INTERVAL_SECONDS = 5.0
 
 _FAILING_CHECK_CONCLUSIONS = frozenset({"failure", "timed_out", "action_required"})
 _PASSING_CHECK_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
@@ -196,6 +199,19 @@ def format_pr_watch_prompt(bundles: list[_PRUpdateBundle]) -> str:
     return "\n".join(lines).strip()
 
 
+def _collect_new_event(
+    seen_keys: set[str],
+    bundle: _PRUpdateBundle,
+    key: str,
+    target_list: list[dict[str, Any]],
+    item: dict[str, Any],
+) -> None:
+    if key not in seen_keys:
+        seen_keys.add(key)
+        bundle.new_keys.append(key)
+        target_list.append(item)
+
+
 @dataclass(slots=True)
 class PRWatchService:
     """Polls GitHub for open session PRs and dispatches failures/comments back to sessions."""
@@ -250,6 +266,49 @@ class PRWatchService:
                 "head_sha": head_sha,
             },
         )
+
+    async def _persist_pr_update(
+        self,
+        pr: SessionPullRequest,
+        *,
+        new_state: str,
+        checks_status: str | None,
+        head_sha: str,
+        new_title: str,
+        new_base: str,
+        new_url: str,
+    ) -> tuple[SessionPullRequest, bool]:
+        status_changed = (
+            new_state != pr.state
+            or (checks_status is not None and checks_status != pr.checks_status)
+            or head_sha != pr.head_sha
+        )
+        if not (
+            status_changed
+            or new_title != pr.title
+            or new_base != pr.base
+            or new_url != pr.url
+        ):
+            return pr, False
+
+        saved = await self.storage.update_session_pull_request_state(
+            pr.id,
+            state=new_state,
+            checks_status=checks_status,
+            head_sha=head_sha,
+            title=new_title,
+            base=new_base,
+            url=new_url,
+        )
+        current_pr = saved if saved is not None else pr
+        if status_changed:
+            self._emit_pr_status_event(
+                current_pr,
+                state=current_pr.state,
+                checks_status=current_pr.checks_status,
+                head_sha=current_pr.head_sha,
+            )
+        return current_pr, True
 
     async def poll_once(
         self,
@@ -326,116 +385,119 @@ class PRWatchService:
                     new_base = str(pr_meta.get("base") or "").strip() or pr.base
                     new_url = str(pr_meta.get("url") or "").strip() or pr.url
 
-                    if new_state != "open":
-                        state_changed = (
-                            new_state != pr.state or head_sha != pr.head_sha
+                    if new_state != PullRequestState.OPEN:
+                        _, did_update = await self._persist_pr_update(
+                            pr,
+                            new_state=new_state,
+                            checks_status=None,
+                            head_sha=head_sha,
+                            new_title=new_title,
+                            new_base=new_base,
+                            new_url=new_url,
                         )
-                        if (
-                            state_changed
-                            or new_title != pr.title
-                            or new_base != pr.base
-                            or new_url != pr.url
-                        ):
-                            saved = await self.storage.update_session_pull_request_state(
-                                pr.id,
-                                state=new_state,
-                                head_sha=head_sha,
-                                title=new_title,
-                                base=new_base,
-                                url=new_url,
-                            )
+                        if did_update:
                             updated += 1
-                            if state_changed and saved is not None:
-                                self._emit_pr_status_event(
-                                    saved,
-                                    state=saved.state,
-                                    checks_status=saved.checks_status,
-                                    head_sha=saved.head_sha,
-                                )
                         continue
 
-                    check_runs: list[dict[str, Any]] = []
-                    commit_status: dict[str, Any] = {"state": "", "statuses": []}
                     if head_sha:
-                        check_runs = await list_github_pr_check_runs(
-                            pr.owner,
-                            pr.gh_repo,
-                            head_sha,
-                            token=token,
-                            api_base=api_base,
-                            timeout_seconds=timeout,
-                            transport=eff_transport,
+                        (
+                            check_runs,
+                            commit_status,
+                            issue_comments,
+                            review_comments,
+                            reviews,
+                        ) = await asyncio.gather(
+                            list_github_pr_check_runs(
+                                pr.owner,
+                                pr.gh_repo,
+                                head_sha,
+                                token=token,
+                                api_base=api_base,
+                                timeout_seconds=timeout,
+                                transport=eff_transport,
+                            ),
+                            get_github_commit_status(
+                                pr.owner,
+                                pr.gh_repo,
+                                head_sha,
+                                token=token,
+                                api_base=api_base,
+                                timeout_seconds=timeout,
+                                transport=eff_transport,
+                            ),
+                            list_github_pr_issue_comments(
+                                pr.owner,
+                                pr.gh_repo,
+                                pr.number,
+                                token=token,
+                                api_base=api_base,
+                                timeout_seconds=timeout,
+                                transport=eff_transport,
+                            ),
+                            list_github_pr_review_comments(
+                                pr.owner,
+                                pr.gh_repo,
+                                pr.number,
+                                token=token,
+                                api_base=api_base,
+                                timeout_seconds=timeout,
+                                transport=eff_transport,
+                            ),
+                            list_github_pr_reviews(
+                                pr.owner,
+                                pr.gh_repo,
+                                pr.number,
+                                token=token,
+                                api_base=api_base,
+                                timeout_seconds=timeout,
+                                transport=eff_transport,
+                            ),
                         )
-                        commit_status = await get_github_commit_status(
-                            pr.owner,
-                            pr.gh_repo,
-                            head_sha,
-                            token=token,
-                            api_base=api_base,
-                            timeout_seconds=timeout,
-                            transport=eff_transport,
+                    else:
+                        check_runs = []
+                        commit_status = {"state": "", "statuses": []}
+                        issue_comments, review_comments, reviews = await asyncio.gather(
+                            list_github_pr_issue_comments(
+                                pr.owner,
+                                pr.gh_repo,
+                                pr.number,
+                                token=token,
+                                api_base=api_base,
+                                timeout_seconds=timeout,
+                                transport=eff_transport,
+                            ),
+                            list_github_pr_review_comments(
+                                pr.owner,
+                                pr.gh_repo,
+                                pr.number,
+                                token=token,
+                                api_base=api_base,
+                                timeout_seconds=timeout,
+                                transport=eff_transport,
+                            ),
+                            list_github_pr_reviews(
+                                pr.owner,
+                                pr.gh_repo,
+                                pr.number,
+                                token=token,
+                                api_base=api_base,
+                                timeout_seconds=timeout,
+                                transport=eff_transport,
+                            ),
                         )
+
                     checks_status = compute_checks_status(check_runs, commit_status)
-
-                    issue_comments = await list_github_pr_issue_comments(
-                        pr.owner,
-                        pr.gh_repo,
-                        pr.number,
-                        token=token,
-                        api_base=api_base,
-                        timeout_seconds=timeout,
-                        transport=eff_transport,
+                    current_pr, did_update = await self._persist_pr_update(
+                        pr,
+                        new_state=new_state,
+                        checks_status=checks_status,
+                        head_sha=head_sha,
+                        new_title=new_title,
+                        new_base=new_base,
+                        new_url=new_url,
                     )
-                    review_comments = await list_github_pr_review_comments(
-                        pr.owner,
-                        pr.gh_repo,
-                        pr.number,
-                        token=token,
-                        api_base=api_base,
-                        timeout_seconds=timeout,
-                        transport=eff_transport,
-                    )
-                    reviews = await list_github_pr_reviews(
-                        pr.owner,
-                        pr.gh_repo,
-                        pr.number,
-                        token=token,
-                        api_base=api_base,
-                        timeout_seconds=timeout,
-                        transport=eff_transport,
-                    )
-
-                    status_changed = (
-                        new_state != pr.state
-                        or checks_status != pr.checks_status
-                        or head_sha != pr.head_sha
-                    )
-                    current_pr = pr
-                    if (
-                        status_changed
-                        or new_title != pr.title
-                        or new_base != pr.base
-                        or new_url != pr.url
-                    ):
-                        saved = await self.storage.update_session_pull_request_state(
-                            pr.id,
-                            state=new_state,
-                            checks_status=checks_status,
-                            head_sha=head_sha,
-                            title=new_title,
-                            base=new_base,
-                            url=new_url,
-                        )
-                        if saved is not None:
-                            current_pr = saved
+                    if did_update:
                         updated += 1
-                        if status_changed:
-                            self._emit_pr_status_event(
-                                current_pr,
-                                state=current_pr.state,
-                                checks_status=current_pr.checks_status,
-                                head_sha=current_pr.head_sha,
-                            )
 
                     seen_keys = set(current_pr.dispatched_event_keys)
                     bundle = _PRUpdateBundle(pr=current_pr, head_sha=head_sha)
@@ -445,11 +507,13 @@ class PRWatchService:
                             conclusion = str(cr.get("conclusion") or "").lower()
                             if conclusion not in _FAILING_CHECK_CONCLUSIONS:
                                 continue
-                            key = f"check_run:{cr.get('id')}:{head_sha}"
-                            if key not in seen_keys:
-                                seen_keys.add(key)
-                                bundle.new_keys.append(key)
-                                bundle.failed_checks.append(cr)
+                            _collect_new_event(
+                                seen_keys,
+                                bundle,
+                                f"check_run:{cr.get('id')}:{head_sha}",
+                                bundle.failed_checks,
+                                cr,
+                            )
 
                         for st in commit_status.get("statuses") or []:
                             if not isinstance(st, dict):
@@ -457,29 +521,35 @@ class PRWatchService:
                             st_state = str(st.get("state") or "").lower()
                             if st_state not in _FAILING_COMMIT_STATES:
                                 continue
-                            key = f"commit_status:{st.get('id')}:{head_sha}"
-                            if key not in seen_keys:
-                                seen_keys.add(key)
-                                bundle.new_keys.append(key)
-                                bundle.failed_statuses.append(st)
+                            _collect_new_event(
+                                seen_keys,
+                                bundle,
+                                f"commit_status:{st.get('id')}:{head_sha}",
+                                bundle.failed_statuses,
+                                st,
+                            )
 
                     for ic in issue_comments:
                         if not str(ic.get("body") or "").strip():
                             continue
-                        key = f"issue_comment:{ic.get('id')}"
-                        if key not in seen_keys:
-                            seen_keys.add(key)
-                            bundle.new_keys.append(key)
-                            bundle.issue_comments.append(ic)
+                        _collect_new_event(
+                            seen_keys,
+                            bundle,
+                            f"issue_comment:{ic.get('id')}",
+                            bundle.issue_comments,
+                            ic,
+                        )
 
                     for rc in review_comments:
                         if not str(rc.get("body") or "").strip():
                             continue
-                        key = f"review_comment:{rc.get('id')}"
-                        if key not in seen_keys:
-                            seen_keys.add(key)
-                            bundle.new_keys.append(key)
-                            bundle.review_comments.append(rc)
+                        _collect_new_event(
+                            seen_keys,
+                            bundle,
+                            f"review_comment:{rc.get('id')}",
+                            bundle.review_comments,
+                            rc,
+                        )
 
                     for rev in reviews:
                         rev_state = str(rev.get("state") or "").upper()
@@ -488,11 +558,13 @@ class PRWatchService:
                             continue
                         if not rev_body and rev_state != "CHANGES_REQUESTED":
                             continue
-                        key = f"review:{rev.get('id')}"
-                        if key not in seen_keys:
-                            seen_keys.add(key)
-                            bundle.new_keys.append(key)
-                            bundle.reviews.append(rev)
+                        _collect_new_event(
+                            seen_keys,
+                            bundle,
+                            f"review:{rev.get('id')}",
+                            bundle.reviews,
+                            rev,
+                        )
 
                     if bundle.has_events:
                         bundles_by_task.setdefault(current_pr.task_id, []).append(
@@ -567,7 +639,7 @@ class PRWatchService:
             return
 
         async def _loop() -> None:
-            await asyncio.sleep(5.0)
+            await asyncio.sleep(_STARTUP_GRACE_SECONDS)
             while True:
                 try:
                     await self.poll_once()
@@ -576,7 +648,7 @@ class PRWatchService:
                 except Exception as exc:
                     logger.warning("Periodic PR watch iteration failed: %s", exc)
                 await asyncio.sleep(
-                    max(5.0, float(self.config.pr_watch.interval_seconds))
+                    max(_MIN_POLL_INTERVAL_SECONDS, float(self.config.pr_watch.interval_seconds))
                 )
 
         self._periodic_task = asyncio.create_task(

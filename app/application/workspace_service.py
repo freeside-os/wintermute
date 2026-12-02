@@ -10,7 +10,6 @@ import shlex
 import shutil
 import time
 import tomllib
-import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -19,7 +18,7 @@ from typing import Any
 
 from app.adapters.outbound.just_synthesizer import CommandRunner, JustToolSynthesizer
 from app.bootstrap.config import WintermuteConfig
-from app.domain.models import JustRecipeSpec, utcnow_iso
+from app.domain.models import JustRecipeSpec, new_id, utcnow_iso
 
 _PKG_TARBALL_RE = re.compile(
     r"^([a-z0-9][a-z0-9._+-]*?)-(\d[0-9a-zA-Z._+-]*)-(\d+)\.tar\.gz$"
@@ -391,22 +390,25 @@ class WorkspaceService:
         self._jobs: dict[str, WorkspaceJob] = {}
         self._job_order: list[str] = []
 
-    async def get_repo_statuses(self) -> list[dict[str, Any]]:
-        """Collect git status for the root workspace and configured sub-repositories."""
-        coros: list[Any] = []
+    def _iter_git_repos(self) -> list[tuple[str, str, Path, bool]]:
+        """Return `(display_name, rel_path, repo_dir, is_root)` for all initialized git repos."""
+        repos: list[tuple[str, str, Path, bool]] = []
         if (self.workspace_root / ".git").exists():
-            coros.append(
-                _inspect_repo(
-                    self.workspace_root.name or "workspace",
-                    ".",
-                    self.workspace_root,
-                    is_root=True,
-                )
+            repos.append(
+                (self.workspace_root.name or "workspace", ".", self.workspace_root, True)
             )
         for repo in self.config.workspace.sub_repos:
             repo_dir = self.workspace_root / repo
             if repo_dir.is_dir() and (repo_dir / ".git").exists():
-                coros.append(_inspect_repo(repo, repo, repo_dir, is_root=False))
+                repos.append((repo, repo, repo_dir, False))
+        return repos
+
+    async def get_repo_statuses(self) -> list[dict[str, Any]]:
+        """Collect git status for the root workspace and configured sub-repositories."""
+        coros = [
+            _inspect_repo(name, rel_path, repo_dir, is_root=is_root)
+            for name, rel_path, repo_dir, is_root in self._iter_git_repos()
+        ]
         if not coros:
             return []
         return list(await asyncio.gather(*coros))
@@ -434,13 +436,7 @@ class WorkspaceService:
                 resolved_token = None
                 token_configured = False
 
-        candidates: list[tuple[str, Path]] = []
-        if (self.workspace_root / ".git").exists():
-            candidates.append((self.workspace_root.name or "workspace", self.workspace_root))
-        for repo in self.config.workspace.sub_repos:
-            repo_dir = self.workspace_root / repo
-            if repo_dir.is_dir() and (repo_dir / ".git").exists():
-                candidates.append((repo, repo_dir))
+        candidates = [(name, repo_dir) for name, _, repo_dir, _ in self._iter_git_repos()]
 
         seen_slugs: set[tuple[str, str]] = set()
         targets: list[tuple[str, str, str]] = []
@@ -577,11 +573,14 @@ class WorkspaceService:
 
     def _build_env(self) -> dict[str, str]:
         env = os.environ.copy()
-        env.setdefault("STRAYLIGHT_PACKAGES_ROOT", str(self.workspace_root / "packages"))
+        env.setdefault(
+            "STRAYLIGHT_PACKAGES_ROOT",
+            str(_resolve_packages_src_dir(self.workspace_root)),
+        )
         env.setdefault("STRAYLIGHT_BUILDER_ROOT", str(self.workspace_root / "build"))
         env.setdefault(
             "STRAYLIGHT_BUILDER_OUTPUT_ROOT",
-            str(self.workspace_root / "build" / "packages"),
+            str(_resolve_packages_output_dir(self.workspace_root)),
         )
         return env
 
@@ -600,7 +599,7 @@ class WorkspaceService:
 
         resolved_args = resolve_recipe_args(spec, params=params, args=args)
         cmd_display = " ".join(["just", spec.name, *(shlex.quote(a) for a in resolved_args)])
-        job_id = f"job_{uuid.uuid4().hex[:10]}"
+        job_id = new_id("job")
         job = WorkspaceJob(
             id=job_id,
             recipe=spec.name,

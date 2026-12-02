@@ -13,8 +13,11 @@ from urllib.parse import quote, urlparse
 from blacksheep import Cookie, CookieSameSiteMode, Request, Response, redirect
 from blacksheep import json as json_response
 
+from app.adapters.inbound.web.http import request_path
+
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_SAFE_PKG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}$")
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
 _PUBLIC_PATHS = frozenset({"/health", "/login"})
 
@@ -42,6 +45,16 @@ def validate_safe_id(raw_id: str, *, label: str = "identifier") -> str:
         raise ValueError(f"Invalid {label}: path traversal or separator rejected.")
     if not _SAFE_ID_RE.match(cleaned):
         raise ValueError(f"Invalid {label}: must match ^[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}}$.")
+    return cleaned
+
+
+def validate_package_name(raw_name: str) -> str:
+    """Validate a package or group name against traversal and unsafe characters."""
+    cleaned = (raw_name or "").strip()
+    if not cleaned or ".." in cleaned or "/" in cleaned or "\\" in cleaned:
+        raise ValueError("Invalid package name.")
+    if not _SAFE_PKG_NAME_RE.match(cleaned):
+        raise ValueError("Invalid package name.")
     return cleaned
 
 
@@ -80,7 +93,7 @@ def _extract_bearer_token(request: Request) -> str | None:
 
 
 def _is_api_request(request: Request) -> bool:
-    path = request.url.path.decode("utf-8", errors="replace") if isinstance(request.url.path, bytes) else str(request.url.path)
+    path = request_path(request)
     if path.startswith("/api/"):
         return True
     accept = request.get_first_header(b"accept")
@@ -117,11 +130,7 @@ def make_auth_middleware(token: str | None, cookie_secret: str) -> Callable[...,
         if not token:
             return await handler(request)
 
-        path = (
-            request.url.path.decode("utf-8", errors="replace")
-            if isinstance(request.url.path, bytes)
-            else str(request.url.path)
-        )
+        path = request_path(request)
         if path in _PUBLIC_PATHS or path.startswith("/static/"):
             return await handler(request)
 
@@ -151,11 +160,7 @@ def make_csrf_middleware() -> Callable[..., Awaitable[Response]]:
         request: Request, handler: Callable[[Request], Awaitable[Response]]
     ) -> Response:
         method = (request.method or "GET").upper()
-        path = (
-            request.url.path.decode("utf-8", errors="replace")
-            if isinstance(request.url.path, bytes)
-            else str(request.url.path)
-        )
+        path = request_path(request)
         csrf_cookie = request.get_cookie(CSRF_COOKIE_NAME)
 
         if method in _SAFE_METHODS:

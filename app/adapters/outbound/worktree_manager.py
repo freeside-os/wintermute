@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from app.adapters.outbound._subprocess import run_subprocess
 from app.application.ports import WorktreePort
 from app.bootstrap.config import WintermuteConfig
 from app.bootstrap.telemetry import (
@@ -19,8 +20,11 @@ from app.bootstrap.telemetry import (
     record_span_exception,
     wintermute_metrics,
 )
-from app.domain.models import WorktreeInfo
+from app.domain.dag import normalize_package_target
+from app.domain.models import WorktreeInfo, default_branch_name
 from app.domain.text_compaction import compact_diff_output
+
+_DIFF_MAX_CHARS = 24_000
 
 _IGNORED_MTIME_DIRS = frozenset(
     {".git", "__pycache__", ".pytest_cache", ".venv", "target", "build", ".wintermute"}
@@ -94,21 +98,18 @@ def _promote_built_packages_sync(
     return {"promoted": promoted, "pruned": pruned, "errors": errors}
 
 
-async def _run_cmd(
-    args: Sequence[str], *, cwd: Path | None = None
-) -> tuple[int, str, str]:
-    proc = await asyncio.create_subprocess_exec(
-        *args,
-        cwd=str(cwd) if cwd else None,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    stdout_b, stderr_b = await proc.communicate()
-    return (
-        proc.returncode or 0,
-        stdout_b.decode("utf-8", errors="replace"),
-        stderr_b.decode("utf-8", errors="replace"),
-    )
+_run_cmd = run_subprocess
+
+
+async def _git(repo_dir: Path, *args: str) -> tuple[int, str, str]:
+    return await run_subprocess(["git", "-C", str(repo_dir), *args])
+
+
+async def _git_rev_list_count(repo_dir: Path, rev_range: str) -> int:
+    rc, out, _ = await _git(repo_dir, "rev-list", "--count", rev_range)
+    if rc == 0 and out.strip().isdigit():
+        return int(out.strip())
+    return 0
 
 
 def _dir_size_bytes(path: Path) -> int:
@@ -334,7 +335,7 @@ class WorktreeManagerAdapter(WorktreePort):
                 return self._worktrees[task_id]
             ws_root = self.config.workspace.workspace_root
             wt_root = self._task_root(task_id)
-            branch_name = f"wintermute/{task_id}"
+            branch_name = default_branch_name(task_id)
             tracer = get_tracer()
             with tracer.start_as_current_span("wintermute.worktree.ensure") as span:
                 span.set_attribute("wintermute.task_id", task_id)
@@ -459,10 +460,11 @@ class WorktreeManagerAdapter(WorktreePort):
             and (wt_root / "packages").exists()
             and not (wt_root / "packages").is_symlink()
         ):
-            pkg_name = target.strip().strip("/").removeprefix("packages/")
-            pkg_dir = wt_root / "packages" / pkg_name
-            if pkg_dir.exists():
-                scan_roots.append(pkg_dir)
+            pkg_name = normalize_package_target(target)
+            if pkg_name:
+                pkg_dir = wt_root / "packages" / pkg_name
+                if pkg_dir.exists():
+                    scan_roots.append(pkg_dir)
         if (
             not scan_roots
             and domain
@@ -555,8 +557,8 @@ class WorktreeManagerAdapter(WorktreePort):
                         )
                         branch_diff = bdiff
             status_lines = [ln.rstrip() for ln in status_out.splitlines() if ln.strip()]
-            compacted_working = compact_diff_output(working_diff, max_chars=24_000)
-            compacted_branch = compact_diff_output(branch_diff, max_chars=24_000)
+            compacted_working = compact_diff_output(working_diff, max_chars=_DIFF_MAX_CHARS)
+            compacted_branch = compact_diff_output(branch_diff, max_chars=_DIFF_MAX_CHARS)
             results.append(
                 {
                     "repo": repo,
@@ -589,7 +591,7 @@ class WorktreeManagerAdapter(WorktreePort):
                     async with self._get_repo_lock(task_id, repo_name):
                         pathspec: list[str] = []
                         if repo_name == "packages" and target:
-                            clean_target = target.strip().strip("/").removeprefix("packages/")
+                            clean_target = normalize_package_target(target)
                             if clean_target and (repo_dir / clean_target).exists():
                                 pathspec = ["--", clean_target]
                         _, status_out, _ = await _run_cmd(
@@ -896,6 +898,45 @@ class WorktreeManagerAdapter(WorktreePort):
             "blockers": blockers,
         }
 
+    async def _execute_git_push(
+        self,
+        *,
+        task_id: str,
+        repo: str,
+        repo_dir: Path,
+        branch: str,
+        remote: str,
+        push_args: Sequence[str],
+        span_name: str,
+        operation: str,
+        commits: int | None = None,
+    ) -> dict[str, Any]:
+        tracer = get_tracer()
+        async with self._get_repo_lock(task_id, repo):
+            t0 = time.perf_counter()
+            with tracer.start_as_current_span(span_name) as span:
+                span.set_attribute("wintermute.task_id", task_id)
+                span.set_attribute("wintermute.repo", repo)
+                span.set_attribute("wintermute.branch", branch)
+                rc, out, err = await _git(repo_dir, "push", *push_args)
+                ok = rc == 0
+                wintermute_metrics.record_worktree_op(
+                    operation=operation,
+                    success=ok,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+                result: dict[str, Any] = {
+                    "repo": repo,
+                    "branch": branch,
+                    "remote": remote,
+                    "pushed": ok,
+                    "skipped": False,
+                    "message": (err or out or ("Pushed." if ok else "Push failed.")).strip(),
+                }
+                if commits is not None:
+                    result["commits"] = commits
+                return result
+
     async def push_worktree(
         self,
         task_id: str,
@@ -908,7 +949,6 @@ class WorktreeManagerAdapter(WorktreePort):
         status = await self.verify_git_completion(task_id, sub_repos=sub_repos)
         repo_dirs = dict(self._target_repo_dirs(info, sub_repos))
         outcomes: list[dict[str, Any]] = []
-        tracer = get_tracer()
 
         for rep in status["repos"]:
             repo = rep["repo"]
@@ -943,40 +983,19 @@ class WorktreeManagerAdapter(WorktreePort):
                 )
                 continue
 
-            async with self._get_repo_lock(task_id, repo):
-                t0 = time.perf_counter()
-                with tracer.start_as_current_span("wintermute.worktree.push") as span:
-                    span.set_attribute("wintermute.task_id", task_id)
-                    span.set_attribute("wintermute.repo", repo)
-                    span.set_attribute("wintermute.branch", branch)
-                    rc, out, err = await _run_cmd(
-                        [
-                            "git",
-                            "-C",
-                            str(repo_dir),
-                            "push",
-                            "-u",
-                            remote,
-                            f"HEAD:refs/heads/{branch}",
-                        ]
-                    )
-                    ok = rc == 0
-                    wintermute_metrics.record_worktree_op(
-                        operation="push",
-                        success=ok,
-                        duration_ms=(time.perf_counter() - t0) * 1000.0,
-                    )
-                    outcomes.append(
-                        {
-                            "repo": repo,
-                            "branch": branch,
-                            "remote": remote,
-                            "pushed": ok,
-                            "skipped": False,
-                            "commits": rep["unpushed_count"],
-                            "message": (err or out or ("Pushed." if ok else "Push failed.")).strip(),
-                        }
-                    )
+            outcomes.append(
+                await self._execute_git_push(
+                    task_id=task_id,
+                    repo=repo,
+                    repo_dir=repo_dir,
+                    branch=branch,
+                    remote=remote,
+                    push_args=("-u", remote, f"HEAD:refs/heads/{branch}"),
+                    span_name="wintermute.worktree.push",
+                    operation="push",
+                    commits=rep["unpushed_count"],
+                )
+            )
         return outcomes
 
     async def push_main(
@@ -989,17 +1008,12 @@ class WorktreeManagerAdapter(WorktreePort):
         """Push the landed main workspace branch to `remote` for each merged sub-repo."""
         ws_root = self.config.workspace.workspace_root
         outcomes: list[dict[str, Any]] = []
-        tracer = get_tracer()
         for repo in sorted(set(repos)):
             main_repo = ws_root / repo
             if not (main_repo / ".git").exists():
                 continue
-            rc_remote, _, _ = await _run_cmd(
-                ["git", "-C", str(main_repo), "remote", "get-url", remote]
-            )
-            _, branch_out, _ = await _run_cmd(
-                ["git", "-C", str(main_repo), "rev-parse", "--abbrev-ref", "HEAD"]
-            )
+            rc_remote, _, _ = await _git(main_repo, "remote", "get-url", remote)
+            _, branch_out, _ = await _git(main_repo, "rev-parse", "--abbrev-ref", "HEAD")
             branch = branch_out.strip() or "main"
             if rc_remote != 0:
                 outcomes.append(
@@ -1013,31 +1027,18 @@ class WorktreeManagerAdapter(WorktreePort):
                     }
                 )
                 continue
-            async with self._get_repo_lock(task_id, repo):
-                t0 = time.perf_counter()
-                with tracer.start_as_current_span("wintermute.worktree.push_main") as span:
-                    span.set_attribute("wintermute.task_id", task_id)
-                    span.set_attribute("wintermute.repo", repo)
-                    span.set_attribute("wintermute.branch", branch)
-                    rc, out, err = await _run_cmd(
-                        ["git", "-C", str(main_repo), "push", remote, branch]
-                    )
-                    ok = rc == 0
-                    wintermute_metrics.record_worktree_op(
-                        operation="push_main",
-                        success=ok,
-                        duration_ms=(time.perf_counter() - t0) * 1000.0,
-                    )
-                    outcomes.append(
-                        {
-                            "repo": repo,
-                            "branch": branch,
-                            "remote": remote,
-                            "pushed": ok,
-                            "skipped": False,
-                            "message": (err or out or ("Pushed." if ok else "Push failed.")).strip(),
-                        }
-                    )
+            outcomes.append(
+                await self._execute_git_push(
+                    task_id=task_id,
+                    repo=repo,
+                    repo_dir=main_repo,
+                    branch=branch,
+                    remote=remote,
+                    push_args=(remote, branch),
+                    span_name="wintermute.worktree.push_main",
+                    operation="push_main",
+                )
+            )
         return outcomes
 
     async def list_disk_worktrees(self) -> list[dict[str, Any]]:
@@ -1105,7 +1106,7 @@ class WorktreeManagerAdapter(WorktreePort):
             return
         wt_root = Path(info.root_path) if info else self._task_root(task_id)
         build_root = Path(info.build_root) if info else self._task_build_root(task_id)
-        branch_name = info.branch_name if info else f"wintermute/{task_id}"
+        branch_name = info.branch_name if info else default_branch_name(task_id)
 
         repos_to_clean: set[str] = (
             set(info.materialized_sub_repos)

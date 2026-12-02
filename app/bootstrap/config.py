@@ -110,8 +110,9 @@ class ModelProfile:
 
 def _parse_yaml_scalar(raw: str) -> Any:
     val = raw.strip()
-    if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
-        return val[1:-1]
+    unquoted = _strip_matching_quotes(val)
+    if unquoted != val:
+        return unquoted
     lowered = val.lower()
     if lowered == "true":
         return True
@@ -120,6 +121,16 @@ def _parse_yaml_scalar(raw: str) -> Any:
     if val.isdigit():
         return int(val)
     return val
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes"}
+
+
+DEFAULT_OTLP_ENDPOINT = "otlp.duck-hamlet.ts.net"
 
 
 def _parse_yaml_inline_list(raw: str) -> list[Any]:
@@ -290,7 +301,7 @@ class ServerConfig:
 class TelemetryConfig:
     enabled: bool = True
     service_name: str = "wintermute"
-    otlp_endpoint: str = "otlp.duck-hamlet.ts.net"
+    otlp_endpoint: str = DEFAULT_OTLP_ENDPOINT
     otlp_protocol: str = "grpc"
     otlp_insecure: bool = True
     export_interval_ms: int = 15_000
@@ -611,15 +622,15 @@ class WintermuteConfig:
         self.retry = reloaded.retry
         self.tool_output_max_tokens = reloaded.tool_output_max_tokens
         self.skills = reloaded.skills
+        self.session_templates = reloaded.session_templates
         self.raw_data = reloaded.raw_data
         return self
 
     def save_override_raw(self, raw_toml_text: str) -> None:
-        parsed = tomllib.loads(raw_toml_text)
+        tomllib.loads(raw_toml_text)
         self.override_toml_path.parent.mkdir(parents=True, exist_ok=True)
         self.override_toml_path.write_text(raw_toml_text, encoding="utf-8")
         self.reload()
-        self.raw_data = _deep_merge(self.raw_data, parsed)
 
     def save_override_dict(self, updates: dict[str, Any]) -> None:
         existing: dict[str, Any] = {}
@@ -964,22 +975,18 @@ def load_config(
     )
 
     tel_raw = data.get("telemetry", {})
-    otel_disabled_env = os.environ.get("OTEL_SDK_DISABLED", "").strip().lower()
-    tel_enabled_env = os.environ.get("WINTERMUTE_OTEL_ENABLED")
-    if otel_disabled_env in {"1", "true", "yes"}:
+    if _env_bool("OTEL_SDK_DISABLED", default=False):
         tel_enabled = False
-    elif tel_enabled_env is not None:
-        tel_enabled = tel_enabled_env.strip().lower() in {"1", "true", "yes"}
+    elif os.environ.get("WINTERMUTE_OTEL_ENABLED") is not None:
+        tel_enabled = _env_bool("WINTERMUTE_OTEL_ENABLED")
     else:
         tel_enabled = bool(tel_raw.get("enabled", True))
-    insecure_env = os.environ.get("WINTERMUTE_OTLP_INSECURE") or os.environ.get(
-        "OTEL_EXPORTER_OTLP_INSECURE"
-    )
-    tel_insecure = (
-        insecure_env.strip().lower() in {"1", "true", "yes"}
-        if insecure_env is not None
-        else bool(tel_raw.get("otlp_insecure", True))
-    )
+    if os.environ.get("WINTERMUTE_OTLP_INSECURE") is not None:
+        tel_insecure = _env_bool("WINTERMUTE_OTLP_INSECURE")
+    elif os.environ.get("OTEL_EXPORTER_OTLP_INSECURE") is not None:
+        tel_insecure = _env_bool("OTEL_EXPORTER_OTLP_INSECURE")
+    else:
+        tel_insecure = bool(tel_raw.get("otlp_insecure", True))
     telemetry = TelemetryConfig(
         enabled=tel_enabled,
         service_name=str(
@@ -990,7 +997,7 @@ def load_config(
         otlp_endpoint=str(
             os.environ.get("WINTERMUTE_OTLP_ENDPOINT")
             or os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT")
-            or tel_raw.get("otlp_endpoint", "otlp.duck-hamlet.ts.net")
+            or tel_raw.get("otlp_endpoint", DEFAULT_OTLP_ENDPOINT)
         ).strip(),
         otlp_protocol=str(
             os.environ.get("WINTERMUTE_OTLP_PROTOCOL")
@@ -1028,9 +1035,8 @@ def load_config(
     pw_upgrade_raw = pw_raw.get("upgrade", {}) if isinstance(pw_raw, dict) else {}
     pw_cve_raw = pw_raw.get("cve", {}) if isinstance(pw_raw, dict) else {}
 
-    pw_enabled_env = os.environ.get("WINTERMUTE_PACKAGE_WATCH_ENABLED")
-    if pw_enabled_env is not None:
-        pw_enabled = pw_enabled_env.strip().lower() in {"1", "true", "yes"}
+    if os.environ.get("WINTERMUTE_PACKAGE_WATCH_ENABLED") is not None:
+        pw_enabled = _env_bool("WINTERMUTE_PACKAGE_WATCH_ENABLED")
     else:
         pw_enabled = bool(pw_raw.get("enabled", True))
     pw_interval_env = os.environ.get("WINTERMUTE_PACKAGE_WATCH_INTERVAL_HOURS")
@@ -1165,9 +1171,8 @@ def load_config(
     prw_raw = data.get("pr_watch", {})
     if not isinstance(prw_raw, dict):
         prw_raw = {}
-    prw_enabled_env = os.environ.get("WINTERMUTE_PR_WATCH_ENABLED")
-    if prw_enabled_env is not None:
-        prw_enabled = prw_enabled_env.strip().lower() in {"1", "true", "yes"}
+    if os.environ.get("WINTERMUTE_PR_WATCH_ENABLED") is not None:
+        prw_enabled = _env_bool("WINTERMUTE_PR_WATCH_ENABLED")
     else:
         prw_enabled = bool(prw_raw.get("enabled", True))
     prw_interval_env = os.environ.get("WINTERMUTE_PR_WATCH_INTERVAL_SECONDS")

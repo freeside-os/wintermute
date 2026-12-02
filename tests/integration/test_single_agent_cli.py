@@ -1477,6 +1477,75 @@ def test_tui_violet_palette_question_callout_compact_ledger_and_thinking_progres
     assert progress.active is False
 
 
+def test_cli_packages_check_status_and_cve_check(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import json
+
+    from tests.helpers import DEFAULT_TOML_PATH
+
+    pkg_dir = tmp_path / "packages" / "curl"
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / "package.manifest").write_text(
+        '[package]\nname = "curl"\nversion = "8.10.0"\ngroup = "net"\n'
+        '[[sources]]\nurl = "https://github.com/curl/curl/archive/v8.10.0.tar.gz"\n',
+        encoding="utf-8",
+    )
+
+    cfg = load_config(workspace_root=tmp_path, default_toml_path=DEFAULT_TOML_PATH)
+
+    async def _fake_http(_url: str, _hdrs: dict[str, str]) -> tuple[int, Any]:
+        return 200, [{"tag_name": "v8.11.0", "prerelease": False, "draft": False}]
+
+    async def _fake_sbom(_ws: Path, sbom_path: Path) -> dict[str, Any]:
+        payload = {"components": [{"name": "curl", "version": "8.10.0"}]}
+        sbom_path.write_text(json.dumps(payload), encoding="utf-8")
+        return payload
+
+    async def _fake_trivy(_cmd: list[str]) -> tuple[int, str, str]:
+        out = {
+            "Results": [
+                {
+                    "Vulnerabilities": [
+                        {
+                            "VulnerabilityID": "CVE-2026-9999",
+                            "PkgName": "curl",
+                            "Severity": "HIGH",
+                            "InstalledVersion": "8.10.0",
+                            "FixedVersion": "8.11.0",
+                            "Title": "Test curl CVE",
+                        }
+                    ]
+                }
+            ]
+        }
+        return 0, json.dumps(out), ""
+
+    container = build_container(
+        config=cfg,
+        upstream_http_getter=_fake_http,
+        sbom_generator=_fake_sbom,
+        trivy_runner=_fake_trivy,
+    )
+    asyncio.run(container.initialize(sync_pricing=False))
+
+    runner = CliRunner()
+    res_check = runner.invoke(cli, ["packages", "check", "--json"], obj=container)
+    assert res_check.exit_code == 0, res_check.output
+    check_data = json.loads(res_check.output)
+    assert check_data["summary"]["update_available"] == 1
+
+    res_status = runner.invoke(cli, ["packages", "status"], obj=container)
+    assert res_status.exit_code == 0, res_status.output
+    assert "curl" in res_status.output
+
+    res_cve = runner.invoke(cli, ["packages", "cve-check"], obj=container)
+    assert res_cve.exit_code == 0, res_cve.output
+    assert "CVE-2026-9999" in res_cve.output
+    container.shutdown()
+
+
 
 
 

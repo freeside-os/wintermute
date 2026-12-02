@@ -1,6 +1,14 @@
 (function () {
   "use strict";
 
+  const WM_CONFIG = {
+    TOAST_DURATION_MS: 6000,
+    POLL_INTERVAL_MS: 5000,
+    CHAT_MIN_WIDTH_PX: 320,
+    CHAT_RESERVED_WIDTH_PX: 520,
+    CHAT_MAX_VIEWPORT_RATIO: 0.7,
+  };
+
   // ---------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------
@@ -53,7 +61,7 @@
     el.className = "wm-toast wm-tone-" + (tone || "err");
     el.textContent = message;
     host.appendChild(el);
-    setTimeout(() => el.remove(), 6000);
+    setTimeout(() => el.remove(), WM_CONFIG.TOAST_DURATION_MS);
   }
 
   // ---------------------------------------------------------------------------
@@ -145,6 +153,33 @@
     window.dispatchEvent(new CustomEvent("wm:open-review"));
   }
 
+  function syncDrawerHeaderFromPanel() {
+    const panel = document.getElementById("diff-review-panel");
+    const drawer = document.getElementById("wm-diff-drawer");
+    if (!panel || !drawer) return;
+    const title = panel.dataset.drawerTitle || "Review & report";
+    const inPlan = panel.dataset.planReview === "1";
+    drawer.setAttribute("aria-label", title);
+    const titleText = document.querySelector("#wm-diff-drawer-title [data-drawer-title-text]");
+    if (titleText) titleText.textContent = title;
+    const badge = document.querySelector("#wm-diff-drawer-title [data-drawer-diff-badge]");
+    if (badge) badge.hidden = inPlan;
+  }
+
+  function refreshDiffPanelIfStale(nextStatus, nextPlanReview) {
+    const panel = document.getElementById("diff-review-panel");
+    const id = sessionId();
+    if (!panel || !id || !window.htmx || busyIn("#diff-review-panel")) return;
+    const curStatus = panel.dataset.taskStatus || "";
+    const curPlan = panel.dataset.planReview || "0";
+    if (
+      (nextStatus && curStatus !== nextStatus) ||
+      (nextPlanReview !== undefined && curPlan !== nextPlanReview)
+    ) {
+      runAjaxPartial("diff", "/api/sessions/" + encodeURIComponent(id) + "/diff", "#diff-review-panel");
+    }
+  }
+
   document.addEventListener("htmx:afterSwap", function (event) {
     const target = event.detail && event.detail.target;
     if (target) {
@@ -163,8 +198,21 @@
         }
       } else if (target.id === "completion-report-body") {
         const body = document.getElementById("completion-report-body");
-        if (body) body.scrollTop = reportScrollState.prevScrollTop;
+        if (body) {
+          body.scrollTop = reportScrollState.prevScrollTop;
+          refreshDiffPanelIfStale(
+            (body.dataset.reportStatus || "").toUpperCase(),
+            body.dataset.planReview
+          );
+        }
         maybeAutoOpenReport();
+      } else if (target.id === "diff-review-panel") {
+        syncDrawerHeaderFromPanel();
+      } else if (target.id === "session-header") {
+        refreshDiffPanelIfStale(
+          (target.dataset.taskStatus || "").toUpperCase(),
+          target.dataset.planReview
+        );
       } else if (target.id === "workspace-job-detail") {
         const pre = document.getElementById("workspace-job-output");
         if (pre) {
@@ -189,6 +237,19 @@
     ) {
       htmx.trigger("#wm-shell-status", "wm:refresh");
       refreshPanels();
+    }
+  });
+
+  document.addEventListener("htmx:afterRequest", function (event) {
+    const cfg = event.detail && event.detail.requestConfig;
+    const path = cfg && typeof cfg.path === "string" ? cfg.path : "";
+    if (!path || !window.htmx) return;
+    if (path.endsWith("/approve") || path.endsWith("/plan/approve")) {
+      const id = sessionId();
+      if (id && document.getElementById("diff-review-panel")) {
+        runAjaxPartial("diff", "/api/sessions/" + encodeURIComponent(id) + "/diff", "#diff-review-panel");
+      }
+      refreshPanels(true);
     }
   });
 
@@ -313,8 +374,8 @@
   let pendingChat = false;
   let refreshTimer = null;
   let lastRefreshAt = 0;
-  const inFlight = { header: false, work_units: false, chat_log: false, report: false };
-  const dirtyPartials = { header: false, work_units: false, chat_log: false, report: false };
+  const inFlight = { header: false, work_units: false, chat_log: false, report: false, diff: false };
+  const dirtyPartials = { header: false, work_units: false, chat_log: false, report: false, diff: false };
 
   function sessionId() {
     const root = document.querySelector("[data-session-id]");
@@ -352,6 +413,13 @@
       inFlight[key] = false;
       if (dirtyPartials[key]) {
         dirtyPartials[key] = false;
+        if (key === "diff") {
+          const id = sessionId();
+          if (id && document.getElementById("diff-review-panel")) {
+            runAjaxPartial("diff", "/api/sessions/" + encodeURIComponent(id) + "/diff", "#diff-review-panel");
+          }
+          return;
+        }
         if (key === "chat_log") pendingChat = true;
         refreshPanels();
       }
@@ -540,14 +608,15 @@
               this.applyChatWidth(this.clampChatWidth(savedWidth));
             }
           } catch (_e) { /* storage disabled */ }
-          window.addEventListener("resize", () => {
+          this._onResize = () => {
             try {
               const savedWidth = parseFloat(localStorage.getItem(chatWidthKey) || "");
               if (Number.isFinite(savedWidth) && savedWidth > 0) {
                 this.applyChatWidth(this.clampChatWidth(savedWidth));
               }
             } catch (_e) { /* ignore */ }
-          });
+          };
+          window.addEventListener("resize", this._onResize);
           const hash = (location.hash.match(/wu=([\w-]+)/) || [])[1];
           let saved = null;
           try { saved = localStorage.getItem(storeKey); } catch (_e) { /* storage disabled */ }
@@ -558,12 +627,22 @@
             maybeAutoOpenReport();
           });
           // Safety-net poll for cross-process / missed-SSE state transitions while visible.
-          setInterval(() => {
+          this._pollTimer = setInterval(() => {
             if (!document.hidden && sessionId() === opts.taskId) {
               pendingChat = true;
               refreshPanels();
             }
-          }, 5000);
+          }, WM_CONFIG.POLL_INTERVAL_MS);
+        },
+        destroy() {
+          if (this._onResize) {
+            window.removeEventListener("resize", this._onResize);
+            this._onResize = null;
+          }
+          if (this._pollTimer) {
+            clearInterval(this._pollTimer);
+            this._pollTimer = null;
+          }
         },
         sessionBodyEl() {
           return this.$refs.sessionBody || this.$el.querySelector(".wm-session-body");
@@ -571,8 +650,14 @@
         clampChatWidth(px) {
           const body = this.sessionBodyEl();
           const containerWidth = (body && body.getBoundingClientRect().width) || window.innerWidth;
-          const maxW = Math.max(320, Math.min(window.innerWidth * 0.7, containerWidth - 520));
-          return Math.round(Math.max(320, Math.min(maxW, px)));
+          const maxW = Math.max(
+            WM_CONFIG.CHAT_MIN_WIDTH_PX,
+            Math.min(
+              window.innerWidth * WM_CONFIG.CHAT_MAX_VIEWPORT_RATIO,
+              containerWidth - WM_CONFIG.CHAT_RESERVED_WIDTH_PX
+            )
+          );
+          return Math.round(Math.max(WM_CONFIG.CHAT_MIN_WIDTH_PX, Math.min(maxW, px)));
         },
         applyChatWidth(px) {
           const body = this.sessionBodyEl();
@@ -664,13 +749,20 @@
           const lines = this.$el.querySelectorAll(".wm-event-line");
           this.total = lines.length;
           this.errors = this.$el.querySelectorAll(".wm-ev-error").length;
-          document.addEventListener("wm:event", (e) => {
+          this._onWmEvent = (e) => {
             this.total += 1;
             if (e.detail.cat === "error") {
               this.errors += 1;
               this.$el.open = true; // errors pop the drawer
             }
-          });
+          };
+          document.addEventListener("wm:event", this._onWmEvent);
+        },
+        destroy() {
+          if (this._onWmEvent) {
+            document.removeEventListener("wm:event", this._onWmEvent);
+            this._onWmEvent = null;
+          }
         },
         toggle(id) {
           this.hidden[id] = !this.hidden[id];
@@ -825,6 +917,89 @@
   // ---------------------------------------------------------------------------
   // Inline diff review comments (persisted per session, batch-submitted)
   // ---------------------------------------------------------------------------
+  function createReviewStore(keyPrefix) {
+    return {
+      key(id) {
+        return keyPrefix + id;
+      },
+      load(id) {
+        if (!id) return [];
+        try {
+          const raw = localStorage.getItem(this.key(id));
+          const arr = raw ? JSON.parse(raw) : [];
+          return Array.isArray(arr) ? arr : [];
+        } catch (_e) {
+          return [];
+        }
+      },
+      save(id, list) {
+        if (!id) return;
+        try {
+          if (list.length) localStorage.setItem(this.key(id), JSON.stringify(list));
+          else localStorage.removeItem(this.key(id));
+        } catch (_e) { /* storage disabled */ }
+      },
+    };
+  }
+
+  function createReviewCard({ id, labelText, bodyText, idAttr, editAttr, removeAttr }) {
+    const card = document.createElement("div");
+    card.className = "wm-dc-card";
+    card.dataset[idAttr] = id;
+
+    const head = document.createElement("div");
+    head.className = "wm-dc-card-head";
+    const loc = document.createElement("span");
+    loc.className = "wm-mono";
+    loc.textContent = labelText;
+    const btns = document.createElement("span");
+    btns.className = "wm-dc-actions";
+
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "wm-btn-ghost wm-btn-sm";
+    editBtn.textContent = "Edit";
+    editBtn.dataset[editAttr] = id;
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "wm-btn-ghost wm-btn-sm";
+    delBtn.textContent = "Remove";
+    delBtn.dataset[removeAttr] = id;
+
+    btns.append(editBtn, delBtn);
+    head.append(loc, btns);
+
+    const body = document.createElement("div");
+    body.className = "wm-dc-card-body";
+    body.textContent = bodyText;
+
+    card.append(head, body);
+    return card;
+  }
+
+  async function postReviewFeedback({ url, payload, fallbackErr }) {
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CSRF-Token": getCsrfToken(),
+      },
+      body: JSON.stringify(payload),
+    });
+    if (!resp.ok) {
+      let errMsg = fallbackErr + " (" + resp.status + ")";
+      try {
+        const errJson = await resp.json();
+        if (errJson && errJson.error) errMsg = errJson.error;
+      } catch (_e) { /* non-JSON */ }
+      toast(errMsg, "err");
+      return false;
+    }
+    return true;
+  }
+
+  const diffStore = createReviewStore("wm:diff-comments:");
   const DiffReview = {
     panel() {
       return document.getElementById("diff-review-panel");
@@ -833,26 +1008,9 @@
       const p = this.panel();
       return p ? p.getAttribute("data-diff-review") : null;
     },
-    key(id) {
-      return "wm:diff-comments:" + id;
-    },
-    load(id) {
-      if (!id) return [];
-      try {
-        const raw = localStorage.getItem(this.key(id));
-        const arr = raw ? JSON.parse(raw) : [];
-        return Array.isArray(arr) ? arr : [];
-      } catch (_e) {
-        return [];
-      }
-    },
-    save(id, list) {
-      if (!id) return;
-      try {
-        if (list.length) localStorage.setItem(this.key(id), JSON.stringify(list));
-        else localStorage.removeItem(this.key(id));
-      } catch (_e) { /* storage disabled */ }
-    },
+    key: diffStore.key,
+    load: diffStore.load,
+    save: diffStore.save,
     locLabel(c) {
       const path = c.repo ? c.repo + "/" + c.file : c.file;
       return c.line ? path + ":" + c.line : path;
@@ -872,39 +1030,14 @@
       return null;
     },
     makeCard(c) {
-      const card = document.createElement("div");
-      card.className = "wm-dc-card";
-      card.dataset.dcId = c.id;
-
-      const head = document.createElement("div");
-      head.className = "wm-dc-card-head";
-      const loc = document.createElement("span");
-      loc.className = "wm-mono";
-      loc.textContent = this.locLabel(c) + (c.side === "old" ? " (removed)" : "");
-      const btns = document.createElement("span");
-      btns.className = "wm-dc-actions";
-
-      const editBtn = document.createElement("button");
-      editBtn.type = "button";
-      editBtn.className = "wm-btn-ghost wm-btn-sm";
-      editBtn.textContent = "Edit";
-      editBtn.dataset.dcEdit = c.id;
-
-      const delBtn = document.createElement("button");
-      delBtn.type = "button";
-      delBtn.className = "wm-btn-ghost wm-btn-sm";
-      delBtn.textContent = "Remove";
-      delBtn.dataset.dcRemove = c.id;
-
-      btns.append(editBtn, delBtn);
-      head.append(loc, btns);
-
-      const body = document.createElement("div");
-      body.className = "wm-dc-card-body";
-      body.textContent = c.body;
-
-      card.append(head, body);
-      return card;
+      return createReviewCard({
+        id: c.id,
+        labelText: this.locLabel(c) + (c.side === "old" ? " (removed)" : ""),
+        bodyText: c.body,
+        idAttr: "dcId",
+        editAttr: "dcEdit",
+        removeAttr: "dcRemove",
+      });
     },
     hydrate() {
       const panel = this.panel();
@@ -1063,23 +1196,12 @@
       btn.disabled = true;
       btn.textContent = "Submitting…";
       try {
-        const resp = await fetch("/api/sessions/" + encodeURIComponent(id) + "/request-changes", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-CSRF-Token": getCsrfToken(),
-          },
-          body: JSON.stringify({ feedback: feedback }),
+        const ok = await postReviewFeedback({
+          url: "/api/sessions/" + encodeURIComponent(id) + "/request-changes",
+          payload: { feedback: feedback },
+          fallbackErr: "Failed to submit review",
         });
-        if (!resp.ok) {
-          let errMsg = "Failed to submit review (" + resp.status + ")";
-          try {
-            const errJson = await resp.json();
-            if (errJson && errJson.error) errMsg = errJson.error;
-          } catch (_e) { /* non-JSON */ }
-          toast(errMsg, "err");
-          return;
-        }
+        if (!ok) return;
         const n = list.length;
         this.save(id, []);
         if (noteInput) noteInput.value = "";
@@ -1151,6 +1273,350 @@
     },
   };
 
+  // ---------------------------------------------------------------------------
+  // Inline plan review comments (persisted per session, batch-submitted)
+  // ---------------------------------------------------------------------------
+  const planStore = createReviewStore("wm:plan-comments:");
+  const PlanReview = {
+    container() {
+      return document.getElementById("wm-plan-review-content");
+    },
+    taskId() {
+      const c = this.container();
+      return c ? c.getAttribute("data-plan-review") : null;
+    },
+    key: planStore.key,
+    load: planStore.load,
+    save: planStore.save,
+    blocks(root) {
+      if (!root) return [];
+      return Array.from(root.querySelectorAll("h2, h3, p, li, pre")).filter(
+        (el) => !el.matches("li > p")
+      );
+    },
+    enhanceBlocks(root) {
+      this.blocks(root).forEach((el, idx) => {
+        if (!el.dataset.planBlockText) {
+          el.dataset.planBlockText = (el.textContent || "").trim().slice(0, 240);
+        }
+        el.dataset.planBlockIdx = String(idx);
+        el.classList.add("wm-pr-block");
+        const hasBtn = Array.from(el.children || []).some(
+          (ch) => ch.classList && ch.classList.contains("wm-pr-comment-btn")
+        );
+        if (!hasBtn) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "wm-pr-comment-btn";
+          btn.setAttribute("data-add-plan-comment", "1");
+          btn.setAttribute("aria-label", "Add comment on plan section");
+          btn.title = "Comment on this section";
+          btn.textContent = "+ Comment";
+          el.appendChild(btn);
+        }
+      });
+    },
+    findBlock(root, c) {
+      const list = this.blocks(root);
+      if (typeof c.blockIdx === "number" && list[c.blockIdx]) {
+        const candidate = list[c.blockIdx];
+        if (!c.quote || candidate.dataset.planBlockText === c.quote) {
+          return candidate;
+        }
+      }
+      if (c.quote) {
+        const exact = list.find((el) => el.dataset.planBlockText === c.quote);
+        if (exact) return exact;
+        const prefix = c.quote.slice(0, 80);
+        const partial = list.find(
+          (el) => el.dataset.planBlockText && el.dataset.planBlockText.startsWith(prefix)
+        );
+        if (partial) return partial;
+      }
+      return null;
+    },
+    makeCard(c) {
+      const card = document.createElement("div");
+      card.className = "wm-dc-card wm-pr-card";
+      card.dataset.prId = c.id;
+
+      const head = document.createElement("div");
+      head.className = "wm-dc-card-head";
+      const loc = document.createElement("span");
+      loc.className = "wm-mono wm-truncate";
+      const snippet = (c.quote || "Plan section").replace(/\s+/g, " ").slice(0, 64);
+      loc.textContent = (c.tag ? "<" + c.tag + "> " : "") + snippet;
+      const btns = document.createElement("span");
+      btns.className = "wm-dc-actions";
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "wm-btn-ghost wm-btn-sm";
+      editBtn.textContent = "Edit";
+      editBtn.dataset.prEdit = c.id;
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "wm-btn-ghost wm-btn-sm";
+      delBtn.textContent = "Remove";
+      delBtn.dataset.prRemove = c.id;
+
+      btns.append(editBtn, delBtn);
+      head.append(loc, btns);
+
+      const body = document.createElement("div");
+      body.className = "wm-dc-card-body";
+      body.textContent = c.body;
+
+      card.append(head, body);
+      return card;
+    },
+    insertNodeForBlock(anchor, node) {
+      if (anchor.tagName === "LI") {
+        anchor.appendChild(node);
+      } else {
+        let after = anchor;
+        while (after.nextElementSibling && after.nextElementSibling.classList.contains("wm-pr-saved")) {
+          after = after.nextElementSibling;
+        }
+        after.insertAdjacentElement("afterend", node);
+      }
+    },
+    hydrate() {
+      const root = this.container();
+      const id = this.taskId();
+      if (!root || !id) return;
+
+      const panel = document.getElementById("diff-review-panel") || root;
+      panel.querySelectorAll(".wm-pr-saved").forEach((el) => el.remove());
+      this.enhanceBlocks(root);
+
+      const list = this.load(id);
+      const orphans = [];
+      list.forEach((c) => {
+        const anchor = this.findBlock(root, c);
+        if (!anchor) {
+          orphans.push(c);
+          return;
+        }
+        const wrap = document.createElement("div");
+        wrap.className = "wm-pr-saved";
+        wrap.appendChild(this.makeCard(c));
+        this.insertNodeForBlock(anchor, wrap);
+      });
+
+      const badgeEl = document.getElementById("wm-pr-count");
+      const bar = document.getElementById("wm-plan-review-bar");
+      const barCountEl = document.getElementById("wm-pr-bar-count");
+      const orphansEl = document.getElementById("wm-pr-orphans");
+      const hintEl = document.getElementById("wm-pr-submit-hint");
+      const countText = list.length + (list.length === 1 ? " comment" : " comments");
+
+      if (badgeEl) {
+        badgeEl.hidden = list.length === 0;
+        badgeEl.textContent = countText + " queued";
+      }
+      if (bar && barCountEl) {
+        bar.hidden = list.length === 0;
+        barCountEl.textContent = countText;
+      }
+      if (orphansEl) {
+        orphansEl.textContent = "";
+        orphansEl.hidden = orphans.length === 0;
+        orphans.forEach((c) => orphansEl.appendChild(this.makeCard(c)));
+      }
+      if (hintEl) {
+        hintEl.textContent = list.length
+          ? countText + " queued and will be sent with any feedback above."
+          : "Add inline comments above or enter feedback.";
+      }
+    },
+    openComposer(anchor, existing) {
+      const root = this.container();
+      const id = this.taskId();
+      if (!root || !id || !anchor) return;
+      const panel = document.getElementById("diff-review-panel") || root;
+      panel.querySelectorAll(".wm-pr-composer").forEach((el) => el.remove());
+
+      const box = document.createElement("div");
+      box.className = "wm-dc-composer wm-pr-composer";
+
+      const ta = document.createElement("textarea");
+      ta.placeholder = "Write a comment on this plan section… (Ctrl+Enter to save)";
+      ta.value = existing ? existing.body : "";
+
+      const actions = document.createElement("div");
+      actions.className = "wm-dc-actions";
+
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "wm-btn-ghost wm-btn-sm";
+      cancelBtn.textContent = "Cancel";
+      cancelBtn.addEventListener("click", () => box.remove());
+
+      const saveBtn = document.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.className = "wm-btn-sm";
+      saveBtn.textContent = existing ? "Save comment" : "Add comment";
+
+      const commit = () => {
+        const text = ta.value.trim();
+        if (!text) return;
+        const list = this.load(id);
+        if (existing) {
+          const item = list.find((x) => x.id === existing.id);
+          if (item) item.body = text;
+        } else {
+          list.push({
+            id: "pc_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 6),
+            blockIdx: parseInt(anchor.dataset.planBlockIdx || "0", 10),
+            tag: (anchor.tagName || "").toLowerCase(),
+            quote: anchor.dataset.planBlockText || "",
+            body: text,
+          });
+        }
+        this.save(id, list);
+        box.remove();
+        this.hydrate();
+      };
+
+      saveBtn.addEventListener("click", commit);
+      ta.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+          e.preventDefault();
+          commit();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          box.remove();
+        }
+      });
+
+      actions.append(cancelBtn, saveBtn);
+      box.append(ta, actions);
+      this.insertNodeForBlock(anchor, box);
+      ta.focus();
+    },
+    formatMarkdown(list, note) {
+      const out = [];
+      if (list.length) {
+        out.push("Please revise the plan based on the following inline comments:");
+        list.forEach((c) => {
+          const lines = String(c.quote || "").trim().split("\n").filter(Boolean);
+          out.push("");
+          if (lines.length) {
+            lines.forEach((ln) => out.push("> " + ln));
+          } else {
+            out.push("> (Plan section)");
+          }
+          out.push("");
+          out.push(c.body);
+        });
+      }
+      if (note) {
+        if (out.length) out.push("", "### General feedback");
+        out.push(note);
+      }
+      return out.join("\n");
+    },
+    async submit(formOrBtn) {
+      const id = this.taskId();
+      if (!id) return;
+      const list = this.load(id);
+      const noteInput = document.getElementById("wm-pr-note");
+      const note = noteInput ? noteInput.value.trim() : "";
+      if (!list.length && !note) {
+        toast("Add at least one inline plan comment or general feedback.", "err");
+        if (noteInput) noteInput.focus();
+        return;
+      }
+      const feedback = this.formatMarkdown(list, note);
+      const form = formOrBtn && formOrBtn.closest ? formOrBtn.closest("form") : null;
+      const btn = (form && form.querySelector("[data-pr-submit]")) || document.querySelector("[data-pr-submit]");
+      const prevText = btn ? btn.textContent : "";
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Submitting…";
+      }
+      try {
+        const ok = await postReviewFeedback({
+          url: "/api/sessions/" + encodeURIComponent(id) + "/plan/request-changes",
+          payload: { feedback: feedback },
+          fallbackErr: "Failed to request plan changes",
+        });
+        if (!ok) return;
+        this.save(id, []);
+        if (noteInput) noteInput.value = "";
+        this.hydrate();
+        toast("Submitted plan revision request.", "ok");
+        window.dispatchEvent(new CustomEvent("wm:close-review"));
+        pendingChat = true;
+        refreshPanels(true);
+      } catch (_err) {
+        toast("Network error while submitting plan changes.", "err");
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = prevText;
+        }
+      }
+    },
+    setup() {
+      this.hydrate();
+      document.addEventListener("htmx:afterSwap", (e) => {
+        if (e.detail && e.detail.target && (e.detail.target.id === "diff-review-panel" || e.detail.target.querySelector?.("#wm-plan-review-content"))) {
+          this.hydrate();
+        }
+      });
+      document.addEventListener("click", (e) => {
+        const addBtn = e.target.closest("[data-add-plan-comment]");
+        if (addBtn) {
+          e.preventDefault();
+          const block = addBtn.closest(".wm-pr-block");
+          if (block) this.openComposer(block, null);
+          return;
+        }
+        const rmBtn = e.target.closest("[data-pr-remove]");
+        if (rmBtn) {
+          const id = this.taskId();
+          const cid = rmBtn.getAttribute("data-pr-remove");
+          if (id && cid) {
+            this.save(id, this.load(id).filter((c) => c.id !== cid));
+            this.hydrate();
+          }
+          return;
+        }
+        const editBtn = e.target.closest("[data-pr-edit]");
+        if (editBtn) {
+          const id = this.taskId();
+          const root = this.container();
+          const cid = editBtn.getAttribute("data-pr-edit");
+          if (id && root && cid) {
+            const item = this.load(id).find((c) => c.id === cid);
+            if (item) {
+              const anchor = this.findBlock(root, item);
+              if (anchor) this.openComposer(anchor, item);
+            }
+          }
+          return;
+        }
+        if (e.target.closest("[data-pr-clear]")) {
+          const id = this.taskId();
+          if (id) {
+            this.save(id, []);
+            this.hydrate();
+          }
+        }
+      });
+      document.addEventListener("submit", (e) => {
+        const form = e.target;
+        if (form && form.matches && form.matches("form[data-plan-request-changes-form]")) {
+          e.preventDefault();
+          this.submit(form);
+        }
+      });
+    },
+  };
+
   const ShortcutsDialog = {
     dialog: null,
     setup() {
@@ -1173,11 +1639,6 @@
     close() {
       if (!this.dialog || !this.dialog.open) return;
       this.dialog.close();
-    },
-    toggle() {
-      if (!this.dialog) return;
-      if (this.dialog.open) this.close();
-      else this.open();
     },
   };
 
@@ -1707,6 +2168,8 @@
     Palette.setup();
     ShortcutsDialog.setup();
     DiffReview.setup();
+    PlanReview.setup();
+    syncDrawerHeaderFromPanel();
     Attachments.initAll(document);
     Lightbox.setup();
     // /sessions?new=1 opens the New Session dialog directly.
@@ -1722,6 +2185,12 @@
     onDomReady();
   }
 
-  // Exposed for templates (e.g. bulk prune button).
-  window.wm = { getCsrfToken: getCsrfToken, toast: toast, Attachments: Attachments };
+  // Exposed for templates and unit tests.
+  window.wm = {
+    getCsrfToken: getCsrfToken,
+    toast: toast,
+    Attachments: Attachments,
+    DiffReview: DiffReview,
+    PlanReview: PlanReview,
+  };
 })();

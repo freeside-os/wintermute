@@ -182,7 +182,7 @@ def persist_uploads_to_disk(
     safe_task_id = _validate_safe_segment(task_id, "task_id")
     attachments_root = (app_data_dir / "attachments").resolve()
     task_dir = (attachments_root / safe_task_id).resolve()
-    if task_dir != attachments_root and not task_dir.is_relative_to(attachments_root):
+    if not task_dir.is_relative_to(attachments_root) or task_dir == attachments_root:
         raise PermissionError(f"Attachment directory escapes allowed root '{attachments_root}'.")
     task_dir.mkdir(parents=True, exist_ok=True)
 

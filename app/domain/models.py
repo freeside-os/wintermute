@@ -58,6 +58,98 @@ class TaskStatus(StrEnum):
     def holds_execution_slot(self) -> bool:
         return self == TaskStatus.RUNNING
 
+    @property
+    def is_resumable(self) -> bool:
+        return self in {
+            TaskStatus.PAUSED,
+            TaskStatus.PAUSED_BUDGET,
+            TaskStatus.BLOCKED,
+            TaskStatus.FAILED,
+            TaskStatus.CANCELLED,
+        }
+
+    @property
+    def is_active(self) -> bool:
+        return self in {TaskStatus.RUNNING, TaskStatus.QUEUED}
+
+    @property
+    def is_prunable(self) -> bool:
+        return self in {
+            TaskStatus.COMPLETED,
+            TaskStatus.FAILED,
+            TaskStatus.CANCELLED,
+            TaskStatus.PAUSED,
+        }
+
+
+class WorkUnitStatus(StrEnum):
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
+    WAITING_FOR_INPUT = "WAITING_FOR_INPUT"
+    PAUSED = "PAUSED"
+    PAUSED_BUDGET = "PAUSED_BUDGET"
+    ESCALATED = "ESCALATED"
+    COMMITTED = "COMMITTED"
+    RESOLVED = "RESOLVED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+
+
+class DagNodeStatus(StrEnum):
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    BLOCKED = "BLOCKED"
+    CANCELLED = "CANCELLED"
+
+
+class PullRequestState(StrEnum):
+    OPEN = "open"
+    MERGED = "merged"
+    CLOSED = "closed"
+
+
+class ChecksStatus(StrEnum):
+    UNKNOWN = "unknown"
+    PENDING = "pending"
+    PASSING = "passing"
+    FAILING = "failing"
+    SUCCESS = "success"
+    FAILURE = "failure"
+    NONE = "none"
+
+
+class SessionMode(StrEnum):
+    MULTI = "multi"
+    SINGLE = "single"
+    ASK = "ask"
+    AUTO = "auto"
+    PLAN = "plan"
+
+
+WORK_UNIT_LEDGER_MARKER = "### WorkUnit Status Ledger"
+DEFAULT_PLAN_APPROVE_CHOICE = "Approve plan and start implementation"
+DEFAULT_BRANCH_PREFIX = "wintermute"
+
+
+def default_branch_name(task_id: str) -> str:
+    """Return the default git branch name for a task worktree."""
+    return f"{DEFAULT_BRANCH_PREFIX}/{task_id}"
+
+
+HALT_STOP_REASONS = frozenset(
+    {
+        "MAX_MODEL_CALLS_EXCEEDED",
+        "MAX_TOOL_CALLS_EXCEEDED",
+        "MAX_INPUT_TOKENS_EXCEEDED",
+        "MAX_OUTPUT_TOKENS_EXCEEDED",
+        "MAX_TOTAL_TOKENS_EXCEEDED",
+        "QUOTA_EXHAUSTED",
+        "CANCELLED",
+    }
+)
+
 
 class StageKind(StrEnum):
     AGENT = "agent"
@@ -188,6 +280,8 @@ class Task:
     extra_usd_granted: float = 0.0
     review_gate: bool = False
     plan_mode: bool = False
+    plan_markdown: str | None = None
+    plan_approved: bool = False
     pending_question: str | None = None
     review_summary: str | None = None
     completion_report: dict[str, Any] | None = None

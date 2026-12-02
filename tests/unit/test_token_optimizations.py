@@ -326,7 +326,7 @@ async def test_coordinator_escalate_and_pipeline_escalation_thinking_levels(tmp_
         "Update zlib across packages", use_worktree=False
     )
     assert "orchestrator_turn" in res.stage_history
-    assert "orchestrator_escalation" in res.stage_history
+    assert any(s.endswith("orchestrator_escalation") for s in res.stage_history)
 
     lead_turns = [r for r in recorded if r["role"] == AgentRole.ORCHESTRATOR]
     assert len(lead_turns) == 2

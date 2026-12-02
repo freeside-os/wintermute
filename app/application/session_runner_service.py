@@ -36,12 +36,16 @@ from app.domain.dag import (
     compute_blocked_downstream,
     compute_ready_nodes,
     normalize_file_scope,
+    normalize_package_target,
+    parse_dirty_paths_from_diff,
     validate_dag,
 )
 from app.domain.models import (
+    HALT_STOP_REASONS,
     AgentRole,
     Attachment,
     DagNode,
+    DagNodeStatus,
     SessionPullRequest,
     SessionSummary,
     SubagentRun,
@@ -50,6 +54,8 @@ from app.domain.models import (
     TaskMessage,
     TaskStatus,
     WorkUnit,
+    WorkUnitStatus,
+    default_branch_name,
     new_conversation_id,
     new_id,
     utcnow_iso,
@@ -59,6 +65,42 @@ from app.domain.text_compaction import compact_command_output
 
 class OpenPullRequestsError(ValueError):
     """Raised when attempting to delete a session that still has open pull requests."""
+
+
+class ApprovalError(RuntimeError):
+    """Raised when approving, pushing, or creating PRs for session changes fails."""
+
+
+PLAN_QA_PREFIX = "[PLAN Q&A"
+PLAN_QA_INSTRUCTION_PREFIX = (
+    "[PLAN Q&A — The user is asking a follow-up question about the current plan in chat. "
+    "Answer concisely in chat. Do NOT modify the plan, do NOT dispatch WorkUnits, "
+    "and do NOT approve the plan. Keep the existing plan active for review.]\n\n"
+)
+
+
+def _is_explicit_plan_approval(text: str) -> bool:
+    norm = " ".join((text or "").strip().lower().split())
+    if not norm or "revise" in norm or norm.startswith(PLAN_QA_PREFIX.lower()):
+        return False
+    if norm.startswith("approve"):
+        return True
+    return norm in {"yes", "lgtm", "proceed", "go ahead", "looks good"}
+
+
+def _is_plan_approval_questions(questions: Sequence[dict[str, Any]]) -> bool:
+    for q in questions:
+        if not isinstance(q, dict):
+            continue
+        opts = q.get("options") or ()
+        opt_texts = [
+            str(o.get("text") or o.get("id") or "").strip().lower()
+            for o in opts
+            if isinstance(o, dict)
+        ]
+        if any("approve" in t for t in opt_texts) and any("revise" in t for t in opt_texts):
+            return True
+    return False
 
 
 _KNOWN_DOMAINS: tuple[str, ...] = (
@@ -232,11 +274,7 @@ def normalize_work_unit_target(domain: str, target: str | None) -> str | None:
     if not cleaned:
         return None
     if domain == "packages" and "://" not in cleaned and not cleaned.startswith("-"):
-        if cleaned.startswith("packages/"):
-            cleaned = cleaned[len("packages/") :].strip("/")
-        for suffix in ("/package.manifest", "/package.justfile", "/README.md"):
-            if cleaned.endswith(suffix):
-                cleaned = cleaned[: -len(suffix)].strip("/")
+        return normalize_package_target(cleaned)
     return cleaned or None
 
 
@@ -253,34 +291,7 @@ _BLOCKED_NOOP_STAGES = frozenset(
 )
 
 
-def _parse_dirty_paths_from_diff(diff_text: str) -> dict[str, list[str]]:
-    """Extract per-repo modified/untracked relative paths from `WorktreePort.get_git_diff()` output."""
-    if not diff_text or not diff_text.strip():
-        return {}
-    by_repo: dict[str, list[str]] = {}
-    current_repo: str | None = None
-    in_diff_body = False
-    for raw_line in diff_text.splitlines():
-        stripped = raw_line.strip()
-        if stripped.startswith("=== ") and stripped.endswith(" ==="):
-            current_repo = stripped[4:-4].strip()
-            in_diff_body = False
-            continue
-        if current_repo is None:
-            continue
-        if raw_line.startswith("diff --git "):
-            in_diff_body = True
-            continue
-        if in_diff_body or not stripped:
-            continue
-        if len(raw_line) > 3 and raw_line[2] == " ":
-            rel_path = raw_line[3:].strip()
-            if " -> " in rel_path:
-                rel_path = rel_path.split(" -> ", 1)[1].strip()
-            rel_path = rel_path.strip('"')
-            if rel_path:
-                by_repo.setdefault(current_repo, []).append(rel_path)
-    return by_repo
+_parse_dirty_paths_from_diff = parse_dirty_paths_from_diff
 
 
 def _dirty_files_for_work_unit(diff_text: str, work_unit: WorkUnit) -> list[str]:
@@ -334,6 +345,45 @@ def _incomplete_dag_nodes(
     return [node for node in dag_nodes if node.id not in completed_node_ids]
 
 
+def _non_push_git_blockers(git_check: dict[str, Any]) -> list[str]:
+    """Return git blockers excluding unpushed-commit notices (push happens on approval)."""
+    return [
+        str(b)
+        for b in (git_check.get("blockers") or [])
+        if "unpushed commit(s)" not in str(b)
+    ]
+
+
+def _find_pending_approval_repos(
+    git_check: dict[str, Any],
+    prs: Sequence[dict[str, Any]] = (),
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return (repos_with_commits, repos_awaiting_review_approval)."""
+    repos_with_commits = [
+        dict(r)
+        for r in (git_check.get("repos") or [])
+        if isinstance(r, dict) and r.get("commits")
+    ]
+    unpushed_repo_names = {
+        str(name)
+        for name in (git_check.get("unpushed_repos") or [])
+    }
+    approved_pr_repos = {
+        str(p.get("repo") or "")
+        for p in prs
+        if isinstance(p, dict)
+        and p.get("url")
+        and str(p.get("state") or "open").lower() in {"open", "merged"}
+    }
+    pending = [
+        r
+        for r in repos_with_commits
+        if str(r.get("repo") or "") in unpushed_repo_names
+        or str(r.get("repo") or "") not in approved_pr_repos
+    ]
+    return repos_with_commits, pending
+
+
 def _parse_report_bullets(raw: str) -> list[str]:
     items: list[str] = []
     for line in (raw or "").splitlines():
@@ -378,8 +428,41 @@ def format_work_unit_ledger(
     return "\n".join(rows)
 
 
+def _empty_git_check() -> dict[str, Any]:
+    return {
+        "ok": True,
+        "has_changes": False,
+        "dirty_repos": [],
+        "unpushed_repos": [],
+        "repos": [],
+        "blockers": [],
+    }
+
+
+def _collect_incomplete_blockers(
+    incomplete_nodes: Sequence[DagNode],
+    all_work_units: Sequence[WorkUnit],
+    *,
+    require_non_completed_wu: bool = False,
+) -> list[str]:
+    blockers: list[str] = [
+        f"DAG node '{node.node_key}' ({node.domain}/{node.target or 'general'}) is {node.status}"
+        for node in incomplete_nodes
+    ]
+    incomplete_node_ids = {n.id for n in incomplete_nodes}
+    for wu in _unresolved_work_units(all_work_units):
+        if wu.dag_node_id and wu.dag_node_id in incomplete_node_ids:
+            continue
+        if require_non_completed_wu and wu.status == WorkUnitStatus.COMPLETED:
+            continue
+        blockers.append(
+            f"WorkUnit {wu.id} ({wu.domain}/{wu.target or 'general'}) is {wu.status}"
+        )
+    return blockers
+
+
 def _infer_target(prompt: str, domain: str) -> str | None:
-    if domain not in {"packages", "straylight", "installer", "fstools", "wintermute", "docs"}:
+    if domain not in _KNOWN_DOMAINS:
         return None
     match = _PACKAGE_HINT_RE.search(prompt)
     if match:
@@ -445,6 +528,77 @@ class SessionRunnerService:
         self._pipeline_engine = pipeline_engine
         self._worktree = worktree or pipeline_engine.worktree
 
+    def _resolve_effective_template_name(
+        self,
+        template_name: str,
+        *,
+        explicit_template: str | None = None,
+        complexity: str = "simple",
+    ) -> str:
+        if (
+            not explicit_template
+            and template_name == "tdd_coding"
+            and complexity == "simple"
+            and "standard_change" in self._config.pipeline.templates
+        ):
+            return "standard_change"
+        return template_name
+
+    async def _set_dag_node_pending(self, dag_node_id: str, active_wu_id: str) -> None:
+        node = await self._storage.get_dag_node(dag_node_id)
+        if node is not None:
+            node.active_work_unit_id = active_wu_id
+            node.status = DagNodeStatus.PENDING
+            node.updated_at = utcnow_iso()
+            await self._storage.upsert_dag_node(node)
+
+    async def _resolve_target_work_unit(
+        self,
+        task_id: str,
+        work_unit_id: str,
+        *,
+        default_work_unit: WorkUnit | None,
+        restrict_to_default: bool,
+        action_label: str,
+        empty_message: str,
+    ) -> tuple[WorkUnit | None, str | None]:
+        target_wu: WorkUnit | None = None
+        clean_id = work_unit_id.strip()
+        if clean_id:
+            target_wu = await self._storage.get_work_unit(clean_id)
+            if target_wu is None:
+                all_wus = await self._storage.list_work_units(task_id)
+                target_wu = next(
+                    (
+                        w
+                        for w in all_wus
+                        if w.id == clean_id
+                        or w.target == clean_id
+                        or w.target == normalize_work_unit_target(w.domain, clean_id)
+                    ),
+                    None,
+                )
+        if target_wu is None:
+            target_wu = default_work_unit
+        if target_wu is None:
+            all_wus = await self._storage.list_work_units(task_id)
+            target_wu = next(
+                (w for w in all_wus if w.status != WorkUnitStatus.COMPLETED),
+                all_wus[-1] if all_wus else None,
+            )
+        if target_wu is None:
+            return None, empty_message
+        if (
+            restrict_to_default
+            and default_work_unit is not None
+            and target_wu.id != default_work_unit.id
+        ):
+            return None, (
+                f"Refusing to {action_label} '{target_wu.id}' during escalation of "
+                f"'{default_work_unit.id}'."
+            )
+        return target_wu, None
+
     def classify_request(
         self,
         prompt: str,
@@ -500,13 +654,12 @@ class SessionRunnerService:
 
         # Use single-edit `standard_change` instead of two-stage `tdd_coding` for simple code fixes
         # unless an explicit pipeline_template was requested, avoiding unnecessary write_tests -> implement splits.
-        if (
-            not inferred_template
-            and resolved_tpl.name == "tdd_coding"
-            and resolved_complexity == "simple"
-            and "standard_change" in self._config.pipeline.templates
-        ):
-            resolved_tpl = self._config.pipeline.templates["standard_change"]
+        resolved_tpl_name = self._resolve_effective_template_name(
+            resolved_tpl.name,
+            explicit_template=inferred_template,
+            complexity=resolved_complexity,
+        )
+        resolved_tpl = self._config.pipeline.templates[resolved_tpl_name]
 
         resolved_target = normalize_work_unit_target(
             resolved_domain, target or _infer_target(clean_prompt, resolved_domain)
@@ -581,13 +734,18 @@ class SessionRunnerService:
                 bool(prior_wus)
                 or bool(task.review_summary)
                 or bool(task.completion_report)
+                or bool(task.plan_markdown)
                 or any(m.sender != "user" for m in prior_msgs)
                 or sum(1 for m in prior_msgs if m.sender == "user") > 1
                 or (bool(effective_prompt) and effective_prompt != task.prompt)
                 or bool(attachments and prior_msgs)
             )
             is_follow_up = has_prior_turn
-            if effective_prompt and effective_prompt != task.prompt:
+            if (
+                effective_prompt
+                and effective_prompt != task.prompt
+                and not effective_prompt.lstrip().startswith(PLAN_QA_PREFIX)
+            ):
                 task.prompt = f"{task.prompt}\n\nFollow-up: {effective_prompt}"
             if mode in {"single", "multi", "ask"}:
                 task.mode = mode
@@ -776,6 +934,11 @@ class SessionRunnerService:
             except asyncio.CancelledError:
                 raise
             else:
+                fresh = await self._storage.get_task(task.id)
+                if fresh is not None:
+                    task.plan_approved = fresh.plan_approved
+                    if fresh.plan_markdown is not None:
+                        task.plan_markdown = fresh.plan_markdown
                 task.status = TaskStatus.RUNNING
                 task.pending_question = None
                 task.updated_at = utcnow_iso()
@@ -1290,7 +1453,8 @@ class SessionRunnerService:
             return [outcome], [], local_history
 
         async def _guarded(wu: WorkUnit) -> tuple[list[PipelineRunResult], list[str], list[str]]:
-            assert sem is not None
+            if sem is None:
+                raise RuntimeError("Parallel execution semaphore was not initialized.")
             async with sem:
                 return await _run_single(wu)
 
@@ -1378,17 +1542,11 @@ class SessionRunnerService:
                 )
             normalized_target = normalize_work_unit_target(domain, target)
             eff_complexity = complexity or default_complexity
-            resolved_tpl_name = (
-                pipeline_template
-                or self._config.resolve_template_for_domain(domain).name
+            resolved_tpl_name = self._resolve_effective_template_name(
+                pipeline_template or self._config.resolve_template_for_domain(domain).name,
+                explicit_template=pipeline_template,
+                complexity=eff_complexity,
             )
-            if (
-                not pipeline_template
-                and resolved_tpl_name == "tdd_coding"
-                and eff_complexity == "simple"
-                and "standard_change" in self._config.pipeline.templates
-            ):
-                resolved_tpl_name = "standard_change"
 
             wu_id = new_id("wu")
             title = (
@@ -1419,12 +1577,7 @@ class SessionRunnerService:
                 )
                 kind = "replacement"
                 replaces_id = replaces_work_unit_id
-                dag_node = await self._storage.get_dag_node(dag_node_id)
-                if dag_node is not None:
-                    dag_node.active_work_unit_id = wu_id
-                    dag_node.status = "PENDING"
-                    dag_node.updated_at = utcnow_iso()
-                    await self._storage.upsert_dag_node(dag_node)
+                await self._set_dag_node_pending(dag_node_id, wu_id)
             else:
                 existing_nodes = await self._storage.list_dag_nodes(task.id)
                 existing_keys = {n.node_key for n in existing_nodes}
@@ -1521,17 +1674,11 @@ class SessionRunnerService:
                 normalized_target = normalize_work_unit_target(domain, raw_target)
                 eff_complexity = str(item.get("complexity") or default_complexity or "simple").strip()
                 raw_tpl = str(item.get("pipeline_template") or "").strip()
-                resolved_tpl_name = (
-                    raw_tpl
-                    or (self._config.resolve_template_for_domain(domain).name if domain else "")
+                resolved_tpl_name = self._resolve_effective_template_name(
+                    raw_tpl or (self._config.resolve_template_for_domain(domain).name if domain else ""),
+                    explicit_template=raw_tpl,
+                    complexity=eff_complexity,
                 )
-                if (
-                    not raw_tpl
-                    and resolved_tpl_name == "tdd_coding"
-                    and eff_complexity == "simple"
-                    and "standard_change" in self._config.pipeline.templates
-                ):
-                    resolved_tpl_name = "standard_change"
                 raw_scopes = list(item.get("file_scopes") or [])
                 try:
                     norm_scopes = [
@@ -1651,6 +1798,8 @@ class SessionRunnerService:
         event_callback: EventCallback | None = None,
         create_pr_callback: Any = None,
     ) -> Any:
+        del create_pr_callback  # PR creation happens on explicit user approval in the Review drawer.
+
         async def _on_complete(
             *,
             summary: str,
@@ -1663,15 +1812,14 @@ class SessionRunnerService:
             report_holder["highlights"] = parsed_highlights
             report_holder["follow_ups"] = _parse_report_bullets(follow_ups)
             git_check, push_results = await self._verify_and_push_worktree(
-                task.id, auto_push=True
+                task.id, auto_push=False
             )
             report_holder["git_check"] = git_check
             report_holder["push_results"] = push_results
             all_wus = await self._storage.list_work_units(task.id)
             all_dag_nodes = await self._storage.list_dag_nodes(task.id)
-            incomplete_wus = _unresolved_work_units(all_wus)
             incomplete_nodes = _incomplete_dag_nodes(all_dag_nodes, all_wus)
-            blockers = list(git_check.get("blockers") or [])
+            blockers = _non_push_git_blockers(git_check)
             dirty_repos = list(git_check.get("dirty_repos") or [])
             if dirty_repos:
                 action_hint = (
@@ -1682,16 +1830,7 @@ class SessionRunnerService:
                 )
                 if action_hint not in blockers:
                     blockers.append(action_hint)
-            for node in incomplete_nodes:
-                blockers.append(
-                    f"DAG node '{node.node_key}' ({node.domain}/{node.target or 'general'}) is {node.status}"
-                )
-            for wu in incomplete_wus:
-                if wu.dag_node_id and any(n.id == wu.dag_node_id for n in incomplete_nodes):
-                    continue
-                blockers.append(
-                    f"WorkUnit {wu.id} ({wu.domain}/{wu.target or 'general'}) is {wu.status}"
-                )
+            blockers.extend(_collect_incomplete_blockers(incomplete_nodes, all_wus))
             if event_callback is not None:
                 event_callback(
                     "COMPLETION_REPORT_SUBMITTED",
@@ -1717,62 +1856,33 @@ class SessionRunnerService:
             if prs:
                 report_holder["pull_requests"] = prs
 
-            branch = task.branch_name or f"wintermute/{task.id}"
-            open_pr_repos = {
-                str(p.get("repo") or "")
-                for p in prs
-                if p.get("url") and str(p.get("state") or "open").lower() == "open"
-            }
-            repos_with_commits = [
-                r for r in (git_check.get("repos") or []) if r.get("commits")
-            ]
-            missing_pr_repos = [
-                r
-                for r in repos_with_commits
-                if str(r.get("repo") or "") not in open_pr_repos
-            ]
-
-            pr_warning = ""
-            if missing_pr_repos and create_pr_callback is not None:
-                first_line = clean_summary.splitlines()[0].strip()
-                pr_title = first_line[:72] if len(first_line) > 72 else first_line
-                pr_body = clean_summary
-                if parsed_highlights:
-                    pr_body += "\n\n### Highlights\n" + "\n".join(
-                        f"- {h}" for h in parsed_highlights
-                    )
-                pr_result = await create_pr_callback(
-                    title=pr_title or f"Wintermute session {task.id}",
-                    body=pr_body,
-                )
-                prs = list(report_holder.get("pull_requests") or [])
-                open_pr_repos = {
-                    str(p.get("repo") or "")
-                    for p in prs
-                    if p.get("url") and str(p.get("state") or "open").lower() == "open"
-                }
-                still_missing = [
-                    r
-                    for r in repos_with_commits
-                    if str(r.get("repo") or "") not in open_pr_repos
-                ]
-                if still_missing:
-                    pr_warning = pr_result
-
-            if prs and not pr_warning:
-                pr_links = ", ".join(pr["url"] for pr in prs if pr.get("url"))
-                return (
-                    f"Completion report recorded. Changes are pushed to `origin/{branch}` "
-                    f"with Pull Request(s): {pr_links}"
-                )
-            if pr_warning:
-                return (
-                    f"Completion report recorded. Changes are pushed to `origin/{branch}`, "
-                    f"but automatic Pull Request creation did not complete: {pr_warning}"
-                )
-            return (
-                f"Completion report recorded. All changes are committed and pushed to `origin/{branch}`."
+            repos_with_commits, pending_approval = _find_pending_approval_repos(
+                git_check, prs
             )
+            report_holder["modified_repos"] = [
+                {
+                    "repo": r.get("repo", ""),
+                    "branch": r.get("branch", ""),
+                    "commits": list(r["commits"]) if isinstance(r.get("commits"), (list, tuple)) else [],
+                }
+                for r in repos_with_commits
+            ]
+            report_holder["awaiting_change_approval"] = bool(pending_approval)
+
+            branch = task.branch_name or default_branch_name(task.id)
+            if pending_approval:
+                repo_names = ", ".join(
+                    str(r.get("repo") or "workspace") for r in pending_approval
+                )
+                return (
+                    f"Completion report recorded. Local commits in {repo_names} on `{branch}` "
+                    "are clean and ready for user review and approval in the Review drawer "
+                    "(do not push or create PRs before approval)."
+                )
+            if prs:
+                pr_links = ", ".join(pr["url"] for pr in prs if pr.get("url"))
+                return f"Completion report recorded. Pull Request(s): {pr_links}"
+            return "Completion report recorded. No repository changes require review."
 
         return _on_complete
 
@@ -1809,7 +1919,7 @@ class SessionRunnerService:
             number=number,
             title=str(item.get("title") or "").strip(),
             url=url,
-            branch=str(item.get("branch") or task.branch_name or f"wintermute/{task.id}").strip(),
+            branch=str(item.get("branch") or task.branch_name or default_branch_name(task.id)).strip(),
             base=str(item.get("base") or "main").strip() or "main",
             state=str(item.get("state") or "open").strip().lower() or "open",
             checks_status=str(item.get("checks_status") or "unknown").strip().lower() or "unknown",
@@ -1973,7 +2083,7 @@ class SessionRunnerService:
                             f"Existing PR for {repo_name} (#{existing_for_repo.get('number')}): {existing_for_repo.get('url')}"
                         )
                     continue
-                branch = str(r.get("branch") or task.branch_name or f"wintermute/{task.id}")
+                branch = str(r.get("branch") or task.branch_name or default_branch_name(task.id))
                 repo_dir = wt_root if repo_name in ("", "workspace") else wt_root / repo_name
                 proc = await asyncio.create_subprocess_exec(
                     "git",
@@ -2090,14 +2200,7 @@ class SessionRunnerService:
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         verify_fn = getattr(self._worktree, "verify_git_completion", None)
         push_fn = getattr(self._worktree, "push_worktree", None)
-        default_check: dict[str, Any] = {
-            "ok": True,
-            "has_changes": False,
-            "dirty_repos": [],
-            "unpushed_repos": [],
-            "repos": [],
-            "blockers": [],
-        }
+        default_check = _empty_git_check()
         if verify_fn is None:
             return default_check, []
         try:
@@ -2116,7 +2219,7 @@ class SessionRunnerService:
                 push_results = [
                     {
                         "repo": "worktree",
-                        "branch": f"wintermute/{task_id}",
+                        "branch": default_branch_name(task_id),
                         "remote": "origin",
                         "pushed": False,
                         "skipped": False,
@@ -2143,6 +2246,7 @@ class SessionRunnerService:
         coordinator_report: dict[str, Any] | None = None,
         blockers: Sequence[str] = (),
         pull_requests: Sequence[dict[str, Any]] = (),
+        awaiting_change_approval: bool | None = None,
     ) -> dict[str, Any]:
         total_usd, usage, _, per_wu_costs, _ = await self.get_task_detailed_cost_breakdown(
             task.id
@@ -2202,6 +2306,21 @@ class SessionRunnerService:
             legacy_prs,
         )
 
+        repos_with_commits, _ = _find_pending_approval_repos(git_check, prs)
+        modified_repos = [
+            {
+                "repo": r.get("repo", ""),
+                "branch": r.get("branch", ""),
+                "commits": list(r["commits"]) if isinstance(r.get("commits"), (list, tuple)) else [],
+            }
+            for r in repos_with_commits
+        ]
+        resolved_change_approval = (
+            bool(awaiting_change_approval)
+            if awaiting_change_approval is not None
+            else (task.status == TaskStatus.READY_FOR_REVIEW)
+        )
+
         awaiting_plan_approval = bool(
             task.plan_mode
             and task.status in {TaskStatus.WAITING_FOR_INPUT, TaskStatus.BLOCKED}
@@ -2212,6 +2331,7 @@ class SessionRunnerService:
             "status": task.status.value,
             "plan_mode": bool(task.plan_mode),
             "awaiting_plan_approval": awaiting_plan_approval,
+            "awaiting_change_approval": resolved_change_approval,
             "summary": narrative,
             "highlights": list(coordinator_report.get("highlights") or [])
             if coordinator_report
@@ -2219,9 +2339,10 @@ class SessionRunnerService:
             "follow_ups": list(coordinator_report.get("follow_ups") or [])
             if coordinator_report
             else [],
-            "branch": task.branch_name or f"wintermute/{task.id}",
+            "branch": task.branch_name or default_branch_name(task.id),
             "pull_requests": prs,
             "pr_url": str(prs[0].get("url") or "") if prs else "",
+            "modified_repos": modified_repos,
             "git": git_check,
             "push_results": list(push_results),
             "work_units": wu_rows,
@@ -2245,43 +2366,16 @@ class SessionRunnerService:
             work_unit_id: str = "",
         ) -> str:
             clean_summary = summary.strip() or "Verified up-to-date; no changes required."
-            target_wu: WorkUnit | None = None
-            clean_id = work_unit_id.strip()
-            if clean_id:
-                target_wu = await self._storage.get_work_unit(clean_id)
-                if target_wu is None:
-                    all_wus = await self._storage.list_work_units(task.id)
-                    target_wu = next(
-                        (
-                            w
-                            for w in all_wus
-                            if w.id == clean_id
-                            or w.target == clean_id
-                            or w.target == normalize_work_unit_target(w.domain, clean_id)
-                        ),
-                        None,
-                    )
-            if target_wu is None:
-                target_wu = default_work_unit
-            if target_wu is None:
-                all_wus = await self._storage.list_work_units(task.id)
-                target_wu = next(
-                    (w for w in all_wus if w.status != "COMPLETED"),
-                    all_wus[-1] if all_wus else None,
-                )
-            if target_wu is None:
-                return "No matching WorkUnit found to resolve."
-
-            # Guard 1: During single-unit escalation, forbid resolving unrelated WorkUnits.
-            if (
-                restrict_to_default
-                and default_work_unit is not None
-                and target_wu.id != default_work_unit.id
-            ):
-                return (
-                    f"Refusing to resolve '{target_wu.id}' during escalation of "
-                    f"'{default_work_unit.id}'."
-                )
+            target_wu, err_msg = await self._resolve_target_work_unit(
+                task.id,
+                work_unit_id,
+                default_work_unit=default_work_unit,
+                restrict_to_default=restrict_to_default,
+                action_label="resolve",
+                empty_message="No matching WorkUnit found to resolve.",
+            )
+            if err_msg is not None or target_wu is None:
+                return err_msg or "No matching WorkUnit found to resolve."
 
             # Guard 2: Never bypass a failed build or validation gate as a no-op.
             if target_wu.current_stage_name in _BLOCKED_NOOP_STAGES and (
@@ -2356,42 +2450,16 @@ class SessionRunnerService:
             work_unit_id: str = "",
             commit_message: str = "",
         ) -> str:
-            target_wu: WorkUnit | None = None
-            clean_id = work_unit_id.strip()
-            if clean_id:
-                target_wu = await self._storage.get_work_unit(clean_id)
-                if target_wu is None:
-                    all_wus = await self._storage.list_work_units(task.id)
-                    target_wu = next(
-                        (
-                            w
-                            for w in all_wus
-                            if w.id == clean_id
-                            or w.target == clean_id
-                            or w.target == normalize_work_unit_target(w.domain, clean_id)
-                        ),
-                        None,
-                    )
-            if target_wu is None:
-                target_wu = default_work_unit
-            if target_wu is None:
-                all_wus = await self._storage.list_work_units(task.id)
-                target_wu = next(
-                    (w for w in all_wus if w.status != "COMPLETED"),
-                    all_wus[-1] if all_wus else None,
-                )
-            if target_wu is None:
-                return "No matching WorkUnit found to validate and commit."
-
-            if (
-                restrict_to_default
-                and default_work_unit is not None
-                and target_wu.id != default_work_unit.id
-            ):
-                return (
-                    f"Refusing to commit '{target_wu.id}' during escalation of "
-                    f"'{default_work_unit.id}'."
-                )
+            target_wu, err_msg = await self._resolve_target_work_unit(
+                task.id,
+                work_unit_id,
+                default_work_unit=default_work_unit,
+                restrict_to_default=restrict_to_default,
+                action_label="commit",
+                empty_message="No matching WorkUnit found to validate and commit.",
+            )
+            if err_msg is not None or target_wu is None:
+                return err_msg or "No matching WorkUnit found to validate and commit."
 
             if target_wu.domain not in self._config.workspace.sub_repos:
                 return f"Domain '{target_wu.domain}' is not a git sub-repository."
@@ -2689,6 +2757,30 @@ class SessionRunnerService:
                     active_keys=active_keys,
                     failed_keys=failed_keys,
                 )
+                def _record_node_result(
+                    res_tuple: tuple[DagNode, list[WorkUnit], list[str], bool, str],
+                ) -> None:
+                    n_obj, wus, hist, ok, node_summary = res_tuple
+                    active_keys.discard(n_obj.node_key)
+                    stage_history.extend(f"{n_obj.domain}:{s}" for s in hist)
+                    final_wu = wus[-1]
+                    outcomes.append(
+                        PipelineRunResult(
+                            completed=ok,
+                            work_unit=final_wu,
+                            escalated_to_tech_lead=(final_wu.status == WorkUnitStatus.ESCALATED),
+                            escalation_reason=final_wu.summary if not ok else "",
+                            stage_history=hist,
+                        )
+                    )
+                    if node_summary:
+                        label = f"{n_obj.domain}/{n_obj.target}" if n_obj.target else n_obj.domain
+                        summaries.append(f"[{label}] {node_summary}")
+                    if ok:
+                        completed_keys.add(n_obj.node_key)
+                    else:
+                        failed_keys.add(n_obj.node_key)
+
                 if parallel:
                     for node in ready_nodes:
                         active_keys.add(node.node_key)
@@ -2705,53 +2797,12 @@ class SessionRunnerService:
                         break
                     node = ready_nodes[0]
                     active_keys.add(node.node_key)
-                    res_tuple = await _run_node(node)
-                    done_list = []
-                    # Process single sequential result inline
-                    n_obj, wus, hist, ok, node_summary = res_tuple
-                    active_keys.discard(n_obj.node_key)
-                    stage_history.extend(f"{n_obj.domain}:{s}" for s in hist)
-                    final_wu = wus[-1]
-                    outcomes.append(
-                        PipelineRunResult(
-                            completed=ok,
-                            work_unit=final_wu,
-                            escalated_to_tech_lead=(final_wu.status == "ESCALATED"),
-                            escalation_reason=final_wu.summary if not ok else "",
-                            stage_history=hist,
-                        )
-                    )
-                    if node_summary:
-                        label = f"{n_obj.domain}/{n_obj.target}" if n_obj.target else n_obj.domain
-                        summaries.append(f"[{label}] {node_summary}")
-                    if ok:
-                        completed_keys.add(n_obj.node_key)
-                    else:
-                        failed_keys.add(n_obj.node_key)
+                    _record_node_result(await _run_node(node))
                     continue
 
                 for finished in done_list:
                     running_tasks.pop(finished, None)
-                    n_obj, wus, hist, ok, node_summary = await finished
-                    active_keys.discard(n_obj.node_key)
-                    stage_history.extend(f"{n_obj.domain}:{s}" for s in hist)
-                    final_wu = wus[-1]
-                    outcomes.append(
-                        PipelineRunResult(
-                            completed=ok,
-                            work_unit=final_wu,
-                            escalated_to_tech_lead=(final_wu.status == "ESCALATED"),
-                            escalation_reason=final_wu.summary if not ok else "",
-                            stage_history=hist,
-                        )
-                    )
-                    if node_summary:
-                        label = f"{n_obj.domain}/{n_obj.target}" if n_obj.target else n_obj.domain
-                        summaries.append(f"[{label}] {node_summary}")
-                    if ok:
-                        completed_keys.add(n_obj.node_key)
-                    else:
-                        failed_keys.add(n_obj.node_key)
+                    _record_node_result(await finished)
         finally:
             for pending_task in running_tasks:
                 if not pending_task.done():
@@ -2829,38 +2880,109 @@ class SessionRunnerService:
         submitted_dag_nodes: list[DagNode] = []
         if not queued_units or is_follow_up:
             dispatched_this_turn: list[WorkUnit] = []
-            def _is_explicit_plan_approval(text: str) -> bool:
-                norm = " ".join((text or "").strip().lower().split())
-                if not norm or "revise" in norm:
-                    return False
-                if norm.startswith("approve"):
-                    return True
-                return norm in {"yes", "lgtm", "proceed", "go ahead", "looks good"}
+            turn_prompt_str = turn_prompt or ""
+            is_plan_qa_turn = turn_prompt_str.lstrip().startswith(PLAN_QA_PREFIX)
 
-            turn_answer_text = (turn_prompt or "").strip()
+            turn_answer_text = turn_prompt_str.strip()
             if turn_answer_text.lower().startswith("user answered your question") and "):" in turn_answer_text:
                 turn_answer_text = turn_answer_text.split("):", 1)[1].strip()
             is_explicit_approval_followup = bool(
-                is_follow_up and _is_explicit_plan_approval(turn_answer_text)
+                is_follow_up
+                and not is_plan_qa_turn
+                and _is_explicit_plan_approval(turn_answer_text)
             )
+            if (
+                bool(task.plan_mode)
+                and not task.plan_approved
+                and is_explicit_approval_followup
+            ):
+                task.plan_approved = True
+                task.updated_at = utcnow_iso()
+                await self._storage.upsert_task(task)
             require_plan_approval = (
                 bool(task.plan_mode)
+                and not task.plan_approved
                 and not existing
-                and (not is_follow_up or not is_explicit_approval_followup)
-            )
+                and (is_plan_qa_turn or not is_follow_up or not is_explicit_approval_followup)
+            ) or is_plan_qa_turn
             plan_state: dict[str, bool] | None = (
-                {"approved": False} if require_plan_approval else None
+                {"approved": False, "saw_qa": is_plan_qa_turn}
+                if require_plan_approval
+                else None
             )
             turn_interaction = interaction_callback
             if plan_state is not None and interaction_callback is not None:
                 async def _plan_aware_interaction(questions: list[dict[str, Any]]) -> list[str]:
-                    answers = await interaction_callback(questions)
+                    is_plan_prompt = _is_plan_approval_questions(questions)
                     if (
+                        bool(task.plan_mode)
+                        and is_plan_prompt
+                        and not is_plan_qa_turn
+                        and not (plan_state.get("saw_qa") and (task.plan_markdown or "").strip())
+                    ):
+                        q_parts = [
+                            str(q.get("question", "")).strip()
+                            for q in questions
+                            if isinstance(q, dict) and str(q.get("question", "")).strip()
+                        ]
+                        combined_q = "\n\n".join(q_parts).strip()
+                        lower_q = combined_q.lower()
+                        is_short_prompt = (
+                            not combined_q
+                            or lower_q.startswith("review the proposed plan above")
+                            or (
+                                "\n" not in combined_q
+                                and len(combined_q) < 120
+                                and not combined_q.lstrip().startswith("#")
+                            )
+                        )
+                        captured = ""
+                        if not is_short_prompt:
+                            captured = combined_q.split("### WorkUnit Status Ledger", 1)[0].strip()
+                        else:
+                            msgs = await self._storage.list_task_messages(task.id)
+                            latest_non_user = next(
+                                (
+                                    m.content
+                                    for m in reversed(msgs)
+                                    if m.sender != "user" and m.content.strip()
+                                ),
+                                "",
+                            )
+                            if latest_non_user:
+                                captured = latest_non_user.split(
+                                    "### WorkUnit Status Ledger", 1
+                                )[0].strip()
+                            elif combined_q and not lower_q.startswith("review the proposed plan above"):
+                                captured = combined_q
+                        if captured:
+                            task.plan_markdown = captured
+                        task.plan_approved = False
+                        task.updated_at = utcnow_iso()
+                        await self._storage.upsert_task(task)
+
+                    answers = await interaction_callback(questions)
+                    is_qa_answer = any(
+                        str(a).lstrip().startswith(PLAN_QA_PREFIX)
+                        for a in (answers or [])
+                    )
+                    if is_qa_answer:
+                        plan_state["saw_qa"] = True
+                    elif (
                         answers
                         and any(_is_explicit_plan_approval(str(a)) for a in answers)
                         and not any("revise" in str(a).lower() for a in answers)
                     ):
                         plan_state["approved"] = True
+                        plan_state["saw_qa"] = False
+                        task.plan_approved = True
+                        task.updated_at = utcnow_iso()
+                        await self._storage.upsert_task(task)
+                    else:
+                        plan_state["saw_qa"] = False
+                        task.plan_approved = False
+                        task.updated_at = utcnow_iso()
+                        await self._storage.upsert_task(task)
                     return answers
 
                 turn_interaction = _plan_aware_interaction
@@ -2911,7 +3033,11 @@ class SessionRunnerService:
                 return existing, stage_history, False, lead_text
             if not dispatched_this_turn and not submitted_dag_nodes and not queued_units:
                 refreshed = await self._storage.list_work_units(task.id)
-                summary = lead_text.strip() or "Session turn completed."
+                summary = (
+                    lead_text.strip()
+                    or str(coordinator_report.get("summary") or "").strip()
+                    or "Session turn completed."
+                )
                 if resolved_this_turn and refreshed:
                     wt_status = await self._get_worktree_dirty_summary(task.id)
                     ledger = format_work_unit_ledger(refreshed, worktree_status=wt_status)
@@ -2940,6 +3066,18 @@ class SessionRunnerService:
                     and not halted_reasons
                     and task.status not in {TaskStatus.PAUSED_BUDGET, TaskStatus.PAUSED, TaskStatus.CANCELLED}
                 ):
+                    is_qa_context = is_plan_qa_turn or bool(plan_state.get("saw_qa"))
+                    if is_qa_context and (task.plan_markdown or "").strip():
+                        # Preserve the active plan untouched when answering a Q&A turn in chat.
+                        task.plan_approved = False
+                    elif not is_qa_context:
+                        captured_plan = summary.split("### WorkUnit Status Ledger", 1)[0].strip()
+                        if captured_plan and captured_plan != "Session turn completed.":
+                            task.plan_markdown = captured_plan
+                        task.plan_approved = False
+                        task.review_summary = summary[:1000]
+                    else:
+                        task.plan_approved = False
                     plan_q_text = (
                         "Review the proposed plan above. Approve to start implementation, "
                         "or reply with requested changes."
@@ -2956,7 +3094,8 @@ class SessionRunnerService:
                     ]
                     task.status = TaskStatus.WAITING_FOR_INPUT
                     task.pending_question = plan_q_text
-                    task.review_summary = summary[:1000]
+                    if not (is_qa_context and (task.plan_markdown or "").strip()):
+                        task.review_summary = summary[:1000]
                     task.error_message = None
                     task.updated_at = utcnow_iso()
                     await self._storage.upsert_task(task)
@@ -3026,7 +3165,12 @@ class SessionRunnerService:
             all_completed = len(_incomplete_dag_nodes(all_dag_nodes, all_work_units)) == 0
         else:
             all_completed = bool(outcomes) and all(o.completed for o in outcomes)
-        base_summary = base_summary_batch or (lead_text or "Session turn finished.")
+        base_summary = (
+            (coordinator_report.get("summary") or "").strip()
+            or base_summary_batch
+            or (lead_text or "Session turn finished.")
+        )
+        ledger_report = ""
         if all_work_units and task.status != TaskStatus.PAUSED_BUDGET:
             wt_status = await self._get_worktree_dirty_summary(task.id)
             ledger_report = format_work_unit_ledger(all_work_units, worktree_status=wt_status)
@@ -3035,7 +3179,7 @@ class SessionRunnerService:
             combined_summary = base_summary
 
         # Once all WorkUnits complete in a worktree session, give the orchestrator a wrap-up
-        # turn (if it has not already submitted a completion report) to open a PR and finalize.
+        # turn (if it has not already submitted a completion report) to verify clean local commits and finalize.
         if (
             all_completed
             and task.status != TaskStatus.PAUSED_BUDGET
@@ -3045,11 +3189,12 @@ class SessionRunnerService:
             stage_history.append("orchestrator_wrap_up")
             wrap_prompt = (
                 "All WorkUnits in this session have completed.\n"
-                "Verify the Worktree Git Status. Whenever any repository has committed changes, "
-                "you MUST call `create_pull_request(title=..., body=...)` to push the session branch "
-                "and open a GitHub PR (never wait for the user to ask), and then call "
-                "`complete_session(summary=..., highlights=..., follow_ups=...)` "
-                "to record the final completion report."
+                "Verify the Worktree Git Status. Whenever any repository was modified, ensure all verified "
+                "changes are committed locally on the session branch (never leave uncommitted edits), "
+                "and call `complete_session(summary=..., highlights=..., follow_ups=...)` "
+                "to record the final completion report for user review. Do NOT push or call "
+                "`create_pull_request` before user approval — pushing and PR creation happen when "
+                "the user approves the changes in the Review drawer."
             )
             wrap_text = await self._run_orchestrator_turn(
                 task,
@@ -3067,8 +3212,19 @@ class SessionRunnerService:
                 interaction_callback=interaction_callback,
                 event_callback=event_callback,
             )
-            if wrap_text and wrap_text.strip() and not coordinator_report.get("summary"):
-                combined_summary = f"{wrap_text.strip()}\n\n{ledger_report}" if all_work_units else wrap_text.strip()
+            if coordinator_report.get("summary"):
+                clean_coord_summary = str(coordinator_report["summary"]).strip()
+                combined_summary = (
+                    f"{clean_coord_summary}\n\n{ledger_report}"
+                    if ledger_report
+                    else clean_coord_summary
+                )
+            elif wrap_text and wrap_text.strip():
+                combined_summary = (
+                    f"{wrap_text.strip()}\n\n{ledger_report}"
+                    if ledger_report
+                    else wrap_text.strip()
+                )
 
         await self._finalize_task_status(
             task,
@@ -3161,7 +3317,6 @@ class SessionRunnerService:
         subagent_tools: dict[str, Sequence[Any]] | None = None
         if role_cfg.allowed_subagents:
             subagent_tools = {}
-            knowledge_svc = getattr(self._pipeline_engine, "knowledge", None)
             for sub_name in role_cfg.allowed_subagents:
                 if sub_name not in self._config.agents:
                     continue
@@ -3288,14 +3443,7 @@ class SessionRunnerService:
             )
         )
         normalized_stop = (turn.stop_reason or "UNSPECIFIED").removeprefix("StopReason.")
-        if normalized_stop in {
-            "MAX_MODEL_CALLS_EXCEEDED",
-            "MAX_TOOL_CALLS_EXCEEDED",
-            "MAX_INPUT_TOKENS_EXCEEDED",
-            "MAX_OUTPUT_TOKENS_EXCEEDED",
-            "MAX_TOTAL_TOKENS_EXCEEDED",
-            "QUOTA_EXHAUSTED",
-        }:
+        if normalized_stop in HALT_STOP_REASONS:
             halt_info = {"stage": stage_name, "role": role.value, "stop_reason": normalized_stop}
             if halted_reasons is not None:
                 halted_reasons.append(halt_info)
@@ -3350,22 +3498,36 @@ class SessionRunnerService:
         if is_follow_up:
             plan_followup_block = ""
             if task.plan_mode and not existing_work_units:
-                plan_followup_block = (
-                    "\n\nPLAN MODE IS ACTIVE:\n"
-                    "- If the user approved the plan, dispatch the planned `WorkUnit`s immediately.\n"
-                    "- If the user requested changes or a revision, update the plan and call "
-                    "`ask_question` with the **complete, self-contained revised markdown plan** inside "
-                    "the `question` text (prose outside `ask_question` is not visible while waiting) "
-                    "before dispatching any `WorkUnit`s."
-                )
+                if msg.lstrip().startswith(PLAN_QA_PREFIX):
+                    active_plan_ctx = (
+                        f"\n\nCurrent active plan under review:\n{task.plan_markdown}"
+                        if task.plan_markdown
+                        else ""
+                    )
+                    plan_followup_block = (
+                        "\n\nPLAN MODE Q&A:\n"
+                        "- The user is asking a follow-up question about the current plan in chat.\n"
+                        "- Answer concisely in chat based on the existing plan and read-only inspection.\n"
+                        "- Do NOT modify the plan, do NOT call `ask_question`, do NOT dispatch "
+                        "`WorkUnit`s, and do NOT approve the plan."
+                        f"{active_plan_ctx}"
+                    )
+                else:
+                    plan_followup_block = (
+                        "\n\nPLAN MODE IS ACTIVE:\n"
+                        "- If the user approved the plan, dispatch the planned `WorkUnit`s immediately.\n"
+                        "- If the user requested changes or a revision, update the plan and call "
+                        "`ask_question` with the **complete, self-contained revised markdown plan** inside "
+                        "the `question` text (prose outside `ask_question` is not visible while waiting) "
+                        "before dispatching any `WorkUnit`s."
+                    )
             prompt = (
                 f"User follow-up in this session:\n{msg}{ledger_context}{plan_followup_block}\n\n"
                 f"Respond directly if this is Q&A/clarification or status reporting, call "
                 f"`resolve_work_unit(summary=..., work_unit_id=...)` if confirming an escalated WorkUnit requires no changes, "
                 f"call `commit_verified_work_unit(summary=..., work_unit_id=..., commit_message=...)` if valid uncommitted edits "
                 f"already exist in the worktree and need validation + commit, "
-                f"call `create_pull_request(title=..., body=..., base=\"main\")` to push the session branch and open a GitHub PR, "
-                f"call `complete_session(summary=..., highlights=..., follow_ups=...)` when wrapping up the session, "
+                f"call `complete_session(summary=..., highlights=..., follow_ups=...)` when wrapping up the session (do NOT push or call `create_pull_request` before user approval in the Review drawer), "
                 f"or call `dispatch_work_units(units_json=...)` / `dispatch_work_unit(..., fast_path=True|False)` when ready to execute work."
             )
         else:
@@ -3624,12 +3786,7 @@ class SessionRunnerService:
             )
             await self._storage.upsert_work_unit(retry_wu)
             if work_unit.dag_node_id:
-                node = await self._storage.get_dag_node(work_unit.dag_node_id)
-                if node is not None:
-                    node.active_work_unit_id = retry_wu.id
-                    node.status = "PENDING"
-                    node.updated_at = utcnow_iso()
-                    await self._storage.upsert_dag_node(node)
+                await self._set_dag_node_pending(work_unit.dag_node_id, retry_wu.id)
             await self._emit_work_unit_event(
                 task.id,
                 retry_wu,
@@ -3674,12 +3831,7 @@ class SessionRunnerService:
             )
             await self._storage.upsert_work_unit(rep_wu)
             if work_unit.dag_node_id:
-                node = await self._storage.get_dag_node(work_unit.dag_node_id)
-                if node is not None:
-                    node.active_work_unit_id = rep_wu.id
-                    node.status = "PENDING"
-                    node.updated_at = utcnow_iso()
-                    await self._storage.upsert_dag_node(node)
+                await self._set_dag_node_pending(work_unit.dag_node_id, rep_wu.id)
             await self._emit_work_unit_event(
                 task.id,
                 rep_wu,
@@ -3754,14 +3906,7 @@ class SessionRunnerService:
             and Path(task.worktree_path).resolve()
             != self._config.workspace.workspace_root.resolve()
         )
-        git_check: dict[str, Any] = {
-            "ok": True,
-            "has_changes": False,
-            "dirty_repos": [],
-            "unpushed_repos": [],
-            "repos": [],
-            "blockers": [],
-        }
+        git_check = _empty_git_check()
         push_results: list[dict[str, Any]] = []
 
         if task.status in {
@@ -3799,7 +3944,7 @@ class SessionRunnerService:
             )
             if should_check_git:
                 git_check, push_results = await self._verify_and_push_worktree(
-                    task.id, auto_push=True
+                    task.id, auto_push=False
                 )
 
             has_committed_or_dirty = bool(git_check.get("has_changes")) or any(
@@ -3814,28 +3959,37 @@ class SessionRunnerService:
                 except Exception:
                     has_committed_or_dirty = False
 
-            blockers: list[str] = list(git_check.get("blockers") or [])
+            blockers: list[str] = _non_push_git_blockers(git_check)
             if outcomes or coordinator_report or all_dag_nodes:
-                for node in incomplete_nodes:
-                    blockers.append(
-                        f"DAG node '{node.node_key}' ({node.domain}/{node.target or 'general'}) is {node.status}"
-                    )
-                for wu in _unresolved_work_units(all_work_units):
-                    if wu.dag_node_id and any(n.id == wu.dag_node_id for n in incomplete_nodes):
-                        continue
-                    blockers.append(
-                        f"WorkUnit {wu.id} ({wu.domain}/{wu.target or 'general'}) is {wu.status}"
-                    )
+                blockers.extend(
+                    _collect_incomplete_blockers(incomplete_nodes, all_work_units)
+                )
+
+            persisted_prs = await self._load_and_backfill_session_prs(
+                task,
+                extra_prs=(coordinator_report or {}).get("pull_requests") or (),
+            )
+            _, pending_approval = _find_pending_approval_repos(
+                git_check, [p.to_dict() for p in persisted_prs]
+            )
+            awaiting_change_approval = False
 
             if blockers and (outcomes or has_committed_or_dirty or coordinator_report or incomplete_nodes):
-                # Hard completion gate: never mark COMPLETED while dirty files,
-                # unpushed commits, unfinished WorkUnits, or incomplete DAG nodes remain.
+                # Hard completion gate: never mark COMPLETED or READY_FOR_REVIEW while dirty files,
+                # unfinished WorkUnits, or incomplete DAG nodes remain.
                 task.status = TaskStatus.BLOCKED
                 task.review_summary = summary[:2000]
                 task.error_message = (
-                    "Completion blocked until all DAG nodes and changes are completed, committed, and pushed: "
+                    "Completion blocked until all DAG nodes and changes are completed and committed: "
                     + "; ".join(blockers[:4])
                 )
+            elif pending_approval:
+                # Mandatory review gate: any session with local commits awaiting push/PR
+                # transitions to READY_FOR_REVIEW until the user approves in the Review drawer.
+                task.status = TaskStatus.READY_FOR_REVIEW
+                task.review_summary = summary[:1000]
+                task.error_message = None
+                awaiting_change_approval = True
             elif not outcomes and not all_work_units and not all_dag_nodes and not coordinator_report and not has_committed_or_dirty:
                 # Conversational / Q&A / open planning turn without WorkUnit execution or explicit completion.
                 task.status = TaskStatus.IDLE
@@ -3855,6 +4009,8 @@ class SessionRunnerService:
                     push_results=push_results,
                     coordinator_report=coordinator_report,
                     blockers=blockers,
+                    pull_requests=[p.to_dict() for p in persisted_prs],
+                    awaiting_change_approval=awaiting_change_approval,
                 )
         else:
             task.status = TaskStatus.FAILED
@@ -3864,17 +4020,13 @@ class SessionRunnerService:
                     task.id, auto_push=False
                 )
             blockers = list(git_check.get("blockers") or [])
-            for node in incomplete_nodes:
-                blockers.append(
-                    f"DAG node '{node.node_key}' ({node.domain}/{node.target or 'general'}) is {node.status}"
+            blockers.extend(
+                _collect_incomplete_blockers(
+                    incomplete_nodes,
+                    all_work_units,
+                    require_non_completed_wu=True,
                 )
-            for wu in _unresolved_work_units(all_work_units):
-                if wu.dag_node_id and any(n.id == wu.dag_node_id for n in incomplete_nodes):
-                    continue
-                if wu.status != "COMPLETED":
-                    blockers.append(
-                        f"WorkUnit {wu.id} ({wu.domain}/{wu.target or 'general'}) is {wu.status}"
-                    )
+            )
             task.completion_report = await self._build_completion_report(
                 task,
                 summary=summary,
@@ -3901,6 +4053,159 @@ class SessionRunnerService:
                 },
             )
         )
+
+    async def approve_session(self, task_id: str) -> Task:
+        """Approve a session in READY_FOR_REVIEW, push commits, create PRs, and mark COMPLETED."""
+        task = await self.resolve_session(task_id)
+        if task.status != TaskStatus.READY_FOR_REVIEW:
+            raise RuntimeError(
+                f"Session '{task.id}' is not ready for review (status: {task.status.value})."
+            )
+
+        existing_report = dict(task.completion_report or {})
+
+        async def _fail_approval(err_msg: str) -> None:
+            updated_report = dict(existing_report)
+            updated_report["approval_error"] = err_msg
+            updated_report["awaiting_change_approval"] = True
+            updated_report["status"] = TaskStatus.READY_FOR_REVIEW.value
+            task.completion_report = updated_report
+            task.status = TaskStatus.READY_FOR_REVIEW
+            task.updated_at = utcnow_iso()
+            await self._storage.upsert_task(task)
+            raise ApprovalError(err_msg)
+
+        git_check, _ = await self._verify_and_push_worktree(task.id, auto_push=False)
+        non_push_blockers = _non_push_git_blockers(git_check)
+        if non_push_blockers:
+            await _fail_approval(
+                "Cannot approve while uncommitted or blocked git state remains: "
+                + "; ".join(non_push_blockers[:4])
+            )
+
+        git_check, push_results = await self._verify_and_push_worktree(
+            task.id, auto_push=True
+        )
+        if git_check.get("blockers"):
+            await _fail_approval(
+                "Failed to push session branch: "
+                + "; ".join(str(b) for b in git_check["blockers"][:4])
+            )
+
+        persisted_prs = await self._load_and_backfill_session_prs(
+            task, extra_prs=existing_report.get("pull_requests") or ()
+        )
+        pr_dicts = [p.to_dict() for p in persisted_prs]
+        _, pending_approval = _find_pending_approval_repos(
+            git_check, pr_dicts
+        )
+
+        report_holder: dict[str, Any] = {
+            "summary": str(
+                existing_report.get("summary") or task.review_summary or ""
+            ).strip(),
+            "highlights": list(existing_report.get("highlights") or ()),
+            "follow_ups": list(existing_report.get("follow_ups") or ()),
+            "pull_requests": list(pr_dicts),
+        }
+
+        if pending_approval:
+            summary_body = report_holder["summary"] or f"Wintermute session {task.id}"
+            raw_title = (
+                (task.title or "").strip()
+                or (summary_body.splitlines()[0].strip() if summary_body else "")
+                or f"Wintermute session {task.id}"
+            )
+            pr_title = raw_title[:72] if len(raw_title) > 72 else raw_title
+            pr_body = summary_body
+            if report_holder["highlights"]:
+                pr_body += "\n\n### Highlights\n" + "\n".join(
+                    f"- {h}" for h in report_holder["highlights"]
+                )
+            create_pr_cb = self._make_create_pr_callback(
+                task, report_holder=report_holder
+            )
+            pr_result = await create_pr_cb(
+                title=pr_title,
+                body=pr_body,
+                base="main",
+            )
+            updated_prs = await self._load_and_backfill_session_prs(
+                task, extra_prs=report_holder.get("pull_requests") or ()
+            )
+            pr_dicts = [p.to_dict() for p in updated_prs]
+            existing_report["pull_requests"] = pr_dicts
+            if pr_dicts:
+                existing_report["pr_url"] = str(pr_dicts[0].get("url") or "")
+            _, still_pending = _find_pending_approval_repos(git_check, pr_dicts)
+            if still_pending:
+                await _fail_approval(
+                    pr_result
+                    or "Pull request creation did not complete for all modified repositories."
+                )
+
+        all_wus = await self._storage.list_work_units(task.id)
+        task.status = TaskStatus.COMPLETED
+        task.error_message = None
+        summary_text = (
+            report_holder["summary"]
+            or task.review_summary
+            or "Session changes approved and landed."
+        )
+        task.completion_report = await self._build_completion_report(
+            task,
+            summary=summary_text,
+            work_units=all_wus,
+            git_check=git_check,
+            push_results=push_results,
+            coordinator_report={
+                "summary": report_holder["summary"],
+                "highlights": report_holder["highlights"],
+                "follow_ups": report_holder["follow_ups"],
+            }
+            if report_holder["summary"] or report_holder["highlights"]
+            else None,
+            pull_requests=pr_dicts,
+            awaiting_change_approval=False,
+        )
+        if isinstance(task.completion_report, dict):
+            task.completion_report.pop("approval_error", None)
+        task.updated_at = utcnow_iso()
+        await self._storage.upsert_task(task)
+
+        pr_links = ", ".join(
+            str(p.get("url")) for p in pr_dicts if isinstance(p, dict) and p.get("url")
+        )
+        confirm_msg = (
+            f"Changes approved, pushed to `{task.branch_name or f'wintermute/{task.id}'}`, "
+            f"and Pull Request(s) created: {pr_links}"
+            if pr_links
+            else "Changes approved and session marked completed."
+        )
+        await self._storage.append_event(
+            TaskEvent(
+                id=new_id("evt"),
+                task_id=task.id,
+                source="session_runner",
+                event_type="TASK_COMPLETED",
+                content=confirm_msg[:500],
+                metadata={
+                    "status": TaskStatus.COMPLETED.value,
+                    "approved": True,
+                    "pull_requests": pr_dicts,
+                    "push_results": push_results,
+                },
+            )
+        )
+        await self._storage.append_task_message(
+            TaskMessage(
+                id=new_id("msg"),
+                task_id=task.id,
+                sender="assistant",
+                content=confirm_msg,
+            )
+        )
+        return task
 
     async def request_changes(self, task_id: str, feedback: str) -> Task:
         """Record review feedback on a session so it continues iterating in its worktree."""

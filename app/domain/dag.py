@@ -34,7 +34,7 @@ def normalize_file_scope(path: str, domain: str = "") -> str:
     return "/".join(parts)
 
 
-def _normalize_package_target(target: str | None) -> str | None:
+def normalize_package_target(target: str | None) -> str | None:
     if target is None:
         return None
     cleaned = str(target).strip().strip("/")
@@ -46,6 +46,69 @@ def _normalize_package_target(target: str | None) -> str | None:
         if cleaned.endswith(suffix):
             cleaned = cleaned[: -len(suffix)].strip("/")
     return cleaned or None
+
+
+_normalize_package_target = normalize_package_target
+
+
+def parse_dirty_paths_from_diff(diff_text: str) -> dict[str, list[str]]:
+    """Extract per-repo modified/untracked relative paths from `WorktreePort.get_git_diff()` output."""
+    if not diff_text or not diff_text.strip():
+        return {}
+    by_repo: dict[str, list[str]] = {}
+    current_repo: str | None = None
+    in_diff_body = False
+    for raw_line in diff_text.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("=== ") and stripped.endswith(" ==="):
+            current_repo = stripped[4:-4].strip()
+            in_diff_body = False
+            continue
+        if current_repo is None:
+            continue
+        if raw_line.startswith("diff --git "):
+            in_diff_body = True
+            continue
+        if in_diff_body or not stripped:
+            continue
+        if len(raw_line) > 3 and raw_line[2] == " ":
+            rel_path = raw_line[3:].strip()
+            if " -> " in rel_path:
+                rel_path = rel_path.split(" -> ", 1)[1].strip()
+            rel_path = rel_path.strip('"')
+            if rel_path:
+                by_repo.setdefault(current_repo, []).append(rel_path)
+    return by_repo
+
+
+def has_dirty_files_in_diff(
+    diff_text: str, *, domain: str, target: str | None
+) -> bool:
+    """Return True when `WorktreePort.get_git_diff()` reports uncommitted files for `(domain, target)`."""
+    if not diff_text or not diff_text.strip():
+        return False
+    clean_pkg = normalize_package_target(target) if domain == "packages" else None
+    parsed = parse_dirty_paths_from_diff(diff_text)
+    repo_paths = parsed.get(domain, [])
+    if clean_pkg is None:
+        if repo_paths:
+            return True
+    else:
+        for rel_path in repo_paths:
+            if rel_path == clean_pkg or rel_path.startswith(f"{clean_pkg}/"):
+                return True
+
+    # Also check diff --git headers in case a section only contains diff hunks without status lines.
+    current_repo: str | None = None
+    for raw_line in diff_text.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("=== ") and stripped.endswith(" ==="):
+            current_repo = stripped[4:-4].strip()
+            continue
+        if current_repo == domain and raw_line.startswith("diff --git "):
+            if clean_pkg is None or f" a/{clean_pkg}/" in raw_line or f" b/{clean_pkg}/" in raw_line:
+                return True
+    return False
 
 
 def file_scopes_overlap(scopes_a: Sequence[str], scopes_b: Sequence[str]) -> bool:
@@ -149,7 +212,7 @@ def validate_dag(
 
     # Validate depends_on edges
     adj: dict[str, list[str]] = {k: [] for k in by_key}
-    in_degree: dict[str, int] = {k: 0 for k in by_key}
+    in_degree: dict[str, int] = dict.fromkeys(by_key, 0)
     for key, node in by_key.items():
         seen_deps: set[str] = set()
         for dep in node.depends_on:

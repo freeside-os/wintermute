@@ -106,10 +106,8 @@ async def _csrf_header(client: TestClient) -> dict[str, str]:
 
 @pytest.mark.asyncio
 async def test_workspace_view_repos_packages_and_direct_just(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
-    monkeypatch.delenv("STRAYLIGHT_PACKAGES_ROOT", raising=False)
-    monkeypatch.delenv("STRAYLIGHT_BUILDER_OUTPUT_ROOT", raising=False)
     _seed_workspace(tmp_path)
 
     recorded_cmds: list[list[str]] = []

@@ -9,12 +9,14 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from app.adapters.outbound._subprocess import run_subprocess
 from app.application.ports import EventCallback, JustToolProviderPort, WorktreePort
 from app.bootstrap.config import AgentRoleConfig, WintermuteConfig
 from app.bootstrap.telemetry import (
@@ -276,18 +278,21 @@ def _fallback_parse_justfile(just_path: Path, module: str = "") -> dict[str, Jus
 async def _default_command_runner(
     cmd: list[str], cwd: Path, env: dict[str, str]
 ) -> tuple[int, str, str]:
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        cwd=str(cwd),
-        env=env,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    out_b, err_b = await proc.communicate()
+    return await run_subprocess(cmd, cwd=cwd, env=env)
+
+
+def _parse_str_list(raw: Any, default: Any = "") -> list[str]:
+    val = default if raw is None else raw
+    if isinstance(val, list):
+        return [str(s).strip() for s in val if str(s).strip()]
+    if isinstance(val, str):
+        return [s.strip() for s in val.split(",") if s.strip()]
+    return []
+
+
+def _blocked_validator_error(name: str) -> str:
     return (
-        proc.returncode or 0,
-        out_b.decode("utf-8", errors="replace"),
-        err_b.decode("utf-8", errors="replace"),
+        f"Validator '{name}' is blocked: rebuilding bootstrap or the compiler sandbox is prohibited."
     )
 
 
@@ -314,27 +319,9 @@ async def _invoke_submit_dag(
         complexity = str(
             item.get("complexity") or default_complexity or "simple"
         ).strip()
-        raw_skills = item.get("skills", default_skills)
-        if isinstance(raw_skills, list):
-            skills_list = [str(s).strip() for s in raw_skills if str(s).strip()]
-        else:
-            skills_list = [
-                s.strip() for s in str(raw_skills or "").split(",") if s.strip()
-            ]
-        raw_scopes = item.get("file_scopes") or []
-        if isinstance(raw_scopes, str):
-            file_scopes = [s.strip() for s in raw_scopes.split(",") if s.strip()]
-        elif isinstance(raw_scopes, list):
-            file_scopes = [str(s).strip() for s in raw_scopes if str(s).strip()]
-        else:
-            file_scopes = []
-        raw_deps = item.get("depends_on") or []
-        if isinstance(raw_deps, str):
-            depends_on = [d.strip() for d in raw_deps.split(",") if d.strip()]
-        elif isinstance(raw_deps, list):
-            depends_on = [str(d).strip() for d in raw_deps if str(d).strip()]
-        else:
-            depends_on = []
+        skills_list = _parse_str_list(item.get("skills"), default_skills)
+        file_scopes = _parse_str_list(item.get("file_scopes"))
+        depends_on = _parse_str_list(item.get("depends_on"))
         prompt = str(item.get("prompt") or "").strip()
         normalized_nodes.append(
             {
@@ -406,18 +393,23 @@ class JustToolSynthesizer(JustToolProviderPort):
         just_bin = shutil.which("just")
         if not just_bin:
             return None
-        import subprocess
-
-        proc = subprocess.run(
-            [just_bin, "--dump", "--dump-format", "json"],
-            cwd=str(ws_root),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [just_bin, "--dump", "--dump-format", "json"],
+                cwd=str(ws_root),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
         if proc.returncode != 0 or not proc.stdout.strip():
             return None
-        return json.loads(proc.stdout)
+        try:
+            return json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            return None
 
     def discover_recipes(self, reload: bool = False) -> dict[str, JustRecipeSpec]:
         if self._recipes and not reload:
@@ -866,13 +858,7 @@ class JustToolSynthesizer(JustToolProviderPort):
                 complexity = str(
                     item.get("complexity") or default_complexity or "simple"
                 ).strip()
-                raw_skills = item.get("skills", default_skills)
-                if isinstance(raw_skills, list):
-                    skills_list = [str(s).strip() for s in raw_skills if str(s).strip()]
-                else:
-                    skills_list = [
-                        s.strip() for s in str(raw_skills or "").split(",") if s.strip()
-                    ]
+                skills_list = _parse_str_list(item.get("skills"), default_skills)
                 prompt = str(item.get("prompt") or "").strip()
                 fast_path = bool(item.get("fast_path", False))
                 if not domain:
@@ -1160,10 +1146,7 @@ class JustToolSynthesizer(JustToolProviderPort):
         work_unit_id: str | None = None,
     ) -> tuple[bool, str]:
         if is_blocked_bootstrap_or_sandbox_recipe(validator):
-            return (
-                False,
-                f"Validator '{validator}' is blocked: rebuilding bootstrap or the compiler sandbox is prohibited.",
-            )
+            return False, _blocked_validator_error(validator)
         specs = self.discover_recipes()
         effective_validator = validator
         if validator == "pkg::verify" and not target and "pkg::verify-all" in specs:
@@ -1172,10 +1155,7 @@ class JustToolSynthesizer(JustToolProviderPort):
         if spec is None:
             return False, f"Validator recipe '{validator}' not found in justfiles."
         if is_blocked_bootstrap_or_sandbox_recipe(spec.name, spec.module):
-            return (
-                False,
-                f"Validator '{spec.name}' is blocked: rebuilding bootstrap or the compiler sandbox is prohibited.",
-            )
+            return False, _blocked_validator_error(spec.name)
 
         args: list[str] = []
         if target and spec.parameters:

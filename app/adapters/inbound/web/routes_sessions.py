@@ -15,7 +15,19 @@ from blacksheep import json as json_response
 from blacksheep.server.sse import ServerSentEvent, ServerSentEventsResponse
 from jinja2 import Environment
 
-from app.adapters.inbound.web.rendering import is_htmx, render_template
+from app.adapters.inbound.web.http import (
+    as_bool as _as_bool,
+)
+from app.adapters.inbound.web.http import (
+    htmx_trigger,
+)
+from app.adapters.inbound.web.http import (
+    parse_body as _parse_body,
+)
+from app.adapters.inbound.web.http import (
+    query_param as _query_param,
+)
+from app.adapters.inbound.web.rendering import _strip_ledger, is_htmx, render_template
 from app.adapters.inbound.web.security import (
     AUTH_COOKIE_NAME,
     safe_resolve_under,
@@ -27,25 +39,16 @@ from app.application.attachments import (
     ValidatedUpload,
     validate_image_uploads,
 )
-from app.application.session_runner_service import OpenPullRequestsError
+from app.application.session_runner_service import ApprovalError, OpenPullRequestsError
 from app.bootstrap.container import AppContainer
-from app.domain.models import AgentRole, StageKind, TaskStatus, utcnow_iso
-
-
-async def _parse_body(request: Request) -> dict[str, Any]:
-    if request.declares_json():
-        data = await request.json()
-        return data if isinstance(data, dict) else {}
-    form = await request.form()
-    if isinstance(form, dict):
-        out: dict[str, Any] = {}
-        for k, v in form.items():
-            if isinstance(v, list) and len(v) == 1:
-                out[k] = v[0]
-            else:
-                out[k] = v
-        return out
-    return {}
+from app.domain.models import (
+    DEFAULT_PLAN_APPROVE_CHOICE,
+    AgentRole,
+    StageKind,
+    TaskStatus,
+    default_branch_name,
+    utcnow_iso,
+)
 
 
 async def _parse_body_and_uploads(
@@ -90,21 +93,6 @@ async def _parse_body_and_uploads(
         uploads = validate_image_uploads(raw_uploads) if raw_uploads else []
         return body, uploads
     return await _parse_body(request), []
-
-
-def _as_bool(val: Any, default: bool = False) -> bool:
-    if val is None:
-        return default
-    if isinstance(val, bool):
-        return val
-    return str(val).strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _query_param(request: Request, name: str, default: str = "") -> str:
-    vals = request.query.get(name)
-    if not vals:
-        return default
-    return str(vals[0])
 
 
 def _extract_last_event_id(request: Request) -> int:
@@ -242,6 +230,8 @@ def _task_to_dict(
         "extra_usd_granted": task.extra_usd_granted,
         "review_gate": task.review_gate,
         "plan_mode": task.plan_mode,
+        "plan_markdown": task.plan_markdown,
+        "plan_approved": bool(task.plan_approved),
         "pending_question": task.pending_question,
         "review_summary": task.review_summary,
         "completion_report": task.completion_report,
@@ -259,6 +249,24 @@ def _task_to_dict(
     }
 
 
+def _resolve_stage_agent_role(
+    raw_role: str | None,
+    domain: str,
+    complexity: str,
+    config: Any,
+) -> str:
+    role = raw_role or "coder"
+    if role == "coder":
+        if domain == "docs" and AgentRole.DOC_WRITER.value in config.agents:
+            return AgentRole.DOC_WRITER.value
+        return (
+            AgentRole.SENIOR_CODER.value
+            if complexity == "complex"
+            else AgentRole.JUNIOR_CODER.value
+        )
+    return str(role)
+
+
 def _resolve_wu_agent(wu: Any, tpl: Any, config: Any) -> str:
     """Resolve the active or most recent agent role for a work unit's current stage."""
     stages = getattr(tpl, "stages", ()) or ()
@@ -274,16 +282,7 @@ def _resolve_wu_agent(wu: Any, tpl: Any, config: Any) -> str:
     )
     if stage is None:
         return ""
-    raw_role = stage.role or "coder"
-    if raw_role == "coder":
-        if wu.domain == "docs" and AgentRole.DOC_WRITER.value in config.agents:
-            return AgentRole.DOC_WRITER.value
-        return (
-            AgentRole.SENIOR_CODER.value
-            if wu.complexity == "complex"
-            else AgentRole.JUNIOR_CODER.value
-        )
-    return str(raw_role)
+    return _resolve_stage_agent_role(stage.role, wu.domain, wu.complexity, config)
 
 
 def _resolve_agent_model_and_thinking(
@@ -455,15 +454,12 @@ def _build_subtask_views(
                 None,
             )
             if first_agent_stage is not None:
-                raw_role = first_agent_stage.role or "coder"
-                if raw_role == "coder":
-                    agent = (
-                        AgentRole.DOC_WRITER.value
-                        if domain == "docs" and AgentRole.DOC_WRITER.value in config.agents
-                        else AgentRole.JUNIOR_CODER.value
-                    )
-                else:
-                    agent = str(raw_role)
+                agent = _resolve_stage_agent_role(
+                    first_agent_stage.role,
+                    domain,
+                    node.complexity,
+                    config,
+                )
             model, thinking_level = _resolve_agent_model_and_thinking(agent, config)
 
         # If any attempt completed, ensure the sub-task status reflects COMPLETED
@@ -697,7 +693,10 @@ async def _load_shell_context(container: AppContainer) -> dict[str, Any]:
 
 
 async def _load_session_detail_context(
-    container: AppContainer, task_id: str
+    container: AppContainer,
+    task_id: str,
+    *,
+    diffs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     task = await container.session_runner.resolve_session(task_id)
     work_units = await container.storage.list_work_units(task.id)
@@ -773,7 +772,7 @@ async def _load_session_detail_context(
             questions = [{"question": task.pending_question, "options": [], "is_multi_select": False}]
 
     is_plan_approval_prompt = False
-    plan_approve_choice = "Approve plan and start implementation"
+    plan_approve_choice = DEFAULT_PLAN_APPROVE_CHOICE
     if task.plan_mode and len(questions) == 1:
         opts = questions[0].get("options") or []
         opt_texts = [
@@ -787,15 +786,16 @@ async def _load_session_detail_context(
             is_plan_approval_prompt = True
             plan_approve_choice = approve_opt
 
-    diffs: list[dict[str, Any]] = []
-    if task.worktree_path or task.status in {
-        TaskStatus.READY_FOR_REVIEW,
-        TaskStatus.BLOCKED,
-        TaskStatus.COMPLETED,
-        TaskStatus.PAUSED,
-    }:
-        with contextlib.suppress(Exception):
-            diffs = await container.worktree_manager.get_structured_diff(task.id)
+    if diffs is None:
+        diffs = []
+        if task.worktree_path or task.status in {
+            TaskStatus.READY_FOR_REVIEW,
+            TaskStatus.BLOCKED,
+            TaskStatus.COMPLETED,
+            TaskStatus.PAUSED,
+        }:
+            with contextlib.suppress(Exception):
+                diffs = await container.worktree_manager.get_structured_diff(task.id)
 
     sched = container.scheduler.get_status()
     for w in wu_items:
@@ -828,8 +828,44 @@ async def _load_session_detail_context(
     is_running = task.id in sched["running_task_ids"]
     is_queued = task.id in sched["queued_task_ids"]
     has_completed_wu = any(str(w["status"]).upper() == "COMPLETED" for w in wu_items)
+    latest_assistant = next(
+        (m.content for m in reversed(messages) if m.sender != "user" and m.content.strip()),
+        "",
+    )
+    question_text = "\n\n".join(
+        str(q.get("question", "")).strip()
+        for q in questions
+        if str(q.get("question", "")).strip()
+    )
+    if task.plan_mode:
+        plan_q_body = (
+            _strip_ledger(question_text)
+            if is_plan_approval_prompt
+            and question_text
+            and not question_text.lower().startswith("review the proposed plan above")
+            else ""
+        )
+        plan_markdown = (
+            (task.plan_markdown or "").strip()
+            or plan_q_body
+            or _strip_ledger(task.review_summary)
+            or _strip_ledger(latest_assistant)
+            or question_text
+            or (task.pending_question or "").strip()
+        )
+    else:
+        plan_markdown = (task.plan_markdown or "").strip()
+
+    is_plan_review = bool(
+        task.plan_mode
+        and not task.plan_approved
+        and task.status == TaskStatus.WAITING_FOR_INPUT
+        and (is_plan_approval_prompt or bool(task.plan_markdown))
+    )
     awaiting_plan_hitl = (
-        task.status == TaskStatus.WAITING_FOR_INPUT and bool(task.plan_mode)
+        task.status == TaskStatus.WAITING_FOR_INPUT
+        and bool(task.plan_mode)
+        and not bool(task.plan_approved)
     )
     completion_report = (
         None
@@ -837,7 +873,7 @@ async def _load_session_detail_context(
             is_queued
             or (is_running and not awaiting_plan_hitl)
             or task.status in {TaskStatus.QUEUED, TaskStatus.RUNNING}
-            or (task.status == TaskStatus.WAITING_FOR_INPUT and not task.plan_mode)
+            or (task.status == TaskStatus.WAITING_FOR_INPUT and not awaiting_plan_hitl)
         )
         else task.completion_report
     )
@@ -846,22 +882,7 @@ async def _load_session_detail_context(
         and not is_queued
         and awaiting_plan_hitl
     ):
-        latest_assistant = next(
-            (m.content for m in reversed(messages) if m.sender != "user" and m.content.strip()),
-            "",
-        )
-        question_text = "\n\n".join(
-            str(q.get("question", "")).strip()
-            for q in questions
-            if str(q.get("question", "")).strip()
-        )
-        plan_summary = (
-            latest_assistant.split("### WorkUnit Status Ledger", 1)[0].strip()
-            or (task.review_summary or "").split("### WorkUnit Status Ledger", 1)[0].strip()
-            or question_text
-            or task.pending_question
-            or "Plan is ready for your review."
-        )
+        plan_summary = plan_markdown or "Plan is ready for your review."
         completion_report = {
             "generated_at": task.updated_at,
             "status": task.status.value,
@@ -915,14 +936,17 @@ async def _load_session_detail_context(
             "status": task.status.value,
             "plan_mode": bool(task.plan_mode),
             "awaiting_plan_approval": bool(
-                task.plan_mode and task.status == TaskStatus.BLOCKED and not has_completed_wu
+                task.plan_mode
+                and not task.plan_approved
+                and task.status == TaskStatus.BLOCKED
+                and not has_completed_wu
             ),
-            "summary": (task.review_summary or "").split("### WorkUnit Status Ledger", 1)[0].strip()
+            "summary": _strip_ledger(task.review_summary)
             or task.error_message
             or f"Session status: {task.status.value}.",
             "highlights": [],
             "follow_ups": [],
-            "branch": task.branch_name or f"wintermute/{task.id}",
+            "branch": task.branch_name or default_branch_name(task.id),
             "pull_requests": [],
             "pr_url": "",
             "git": {
@@ -955,19 +979,29 @@ async def _load_session_detail_context(
     elif isinstance(completion_report, dict):
         completion_report = {
             **completion_report,
+            "summary": (
+                plan_markdown or str(completion_report.get("summary") or "")
+                if is_plan_review
+                else completion_report.get("summary", "")
+            ),
             "plan_mode": bool(completion_report.get("plan_mode", task.plan_mode)),
             "awaiting_plan_approval": bool(
                 completion_report.get(
                     "awaiting_plan_approval",
                     task.plan_mode
+                    and not task.plan_approved
                     and task.status in {TaskStatus.WAITING_FOR_INPUT, TaskStatus.BLOCKED}
                     and not has_completed_wu,
                 )
             ),
         }
 
-    is_running = task.id in sched["running_task_ids"]
-    is_queued = task.id in sched["queued_task_ids"]
+    is_change_review = task.status == TaskStatus.READY_FOR_REVIEW
+    awaiting_change_approval = (
+        task.status == TaskStatus.READY_FOR_REVIEW
+        or bool((completion_report or {}).get("awaiting_change_approval"))
+    )
+
     any_wu_running = any(str(w["status"]).upper() == "RUNNING" for w in wu_items)
     if is_running and not any_wu_running:
         orch_status = "RUNNING"
@@ -1093,6 +1127,10 @@ async def _load_session_detail_context(
         "questions": questions,
         "is_plan_approval_prompt": is_plan_approval_prompt,
         "plan_approve_choice": plan_approve_choice,
+        "is_plan_review": is_plan_review,
+        "plan_markdown": plan_markdown,
+        "is_change_review": is_change_review,
+        "awaiting_change_approval": awaiting_change_approval,
         "diffs": diffs,
         "is_running": is_running,
         "is_queued": is_queued,
@@ -1478,6 +1516,10 @@ def register_session_routes(
                     "total_tokens": ctx["usage"].total_tokens,
                 },
                 "pending_questions": ctx["questions"],
+                "plan_markdown": ctx["plan_markdown"],
+                "is_plan_review": ctx["is_plan_review"],
+                "is_change_review": ctx["is_change_review"],
+                "awaiting_change_approval": ctx["awaiting_change_approval"],
                 "queued_followups_count": ctx["queued_followups_count"],
                 "scheduler": container.scheduler.get_status(),
             }
@@ -1497,6 +1539,8 @@ def register_session_routes(
             return json_response({"error": str(exc)}, status=404)
 
         if is_htmx(request):
+            if _query_param(request, "from") == "list":
+                return htmx_trigger("wm:sessions-refresh")
             ctx = await _load_session_detail_context(container, task.id)
             return render_template(jinja_env, request, "partials/session_header.html", ctx)
         return json_response({"session": _task_to_dict(task)})
@@ -1553,8 +1597,8 @@ def register_session_routes(
         try:
             validate_safe_id(task_id, label="session_id")
             validate_safe_id(attachment_id, label="attachment_id")
-        except ValueError:
-            return json_response({"error": "Attachment not found."}, status=404)
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=400)
 
         attachment = await container.storage.get_attachment(task_id, attachment_id)
         if attachment is None:
@@ -1590,6 +1634,45 @@ def register_session_routes(
             content=Content(attachment.mime_type.encode("utf-8"), data),
         )
 
+    async def _submit_interaction_answers(
+        request: Request, task_id: str, answers: list[str]
+    ) -> Response:
+        try:
+            validate_safe_id(task_id, label="session_id")
+            task = await container.scheduler.answer_interaction(task_id, answers)
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=400)
+        except KeyError as exc:
+            return json_response({"error": str(exc)}, status=404)
+        except RuntimeError as exc:
+            return json_response({"error": str(exc)}, status=409)
+
+        if is_htmx(request):
+            ctx = await _load_session_detail_context(container, task.id)
+            resp = render_template(jinja_env, request, "partials/session_chat.html", ctx)
+            resp.add_header(b"HX-Trigger", b"wm:refresh-panels")
+            return resp
+        return json_response({"session": _task_to_dict(task), "answered": True})
+
+    def _format_plan_approve_answers(body: dict[str, Any]) -> list[str]:
+        approve_choice = (
+            str(body.get("approve_choice") or "").strip()
+            or DEFAULT_PLAN_APPROVE_CHOICE
+        )
+        extra = str(body.get("comments") or body.get("answer") or "").strip()
+        return [f"{approve_choice}: {extra}" if extra else approve_choice]
+
+    def _format_plan_revise_answers(body: dict[str, Any]) -> list[str] | None:
+        feedback = str(
+            body.get("feedback") or body.get("answer") or body.get("comments") or ""
+        ).strip()
+        if not feedback:
+            return None
+        formatted = (
+            feedback if feedback.lower().startswith("revise") else f"Revise plan: {feedback}"
+        )
+        return [formatted]
+
     @app.router.post("/api/sessions/{task_id}/answer")
     async def api_answer_interaction(request: Request, task_id: str) -> Response:
         body = await _parse_body(request)
@@ -1597,19 +1680,14 @@ def register_session_routes(
         raw_answers = body.get("answers")
         answers: list[str]
         if action == "approve":
-            approve_choice = (
-                str(body.get("approve_choice") or "").strip()
-                or "Approve plan and start implementation"
-            )
-            answers = [approve_choice]
+            answers = _format_plan_approve_answers(body)
         elif action == "revise":
-            ans = str(body.get("answer") or "").strip()
-            if not ans:
+            rev_answers = _format_plan_revise_answers(body)
+            if rev_answers is None:
                 return json_response(
                     {"error": "Revision feedback is required."}, status=400
                 )
-            formatted = ans if ans.lower().startswith("revise") else f"Revise plan: {ans}"
-            answers = [formatted]
+            answers = rev_answers
         elif isinstance(raw_answers, list):
             answers = [str(x).strip() for x in raw_answers if str(x).strip()]
         elif isinstance(raw_answers, str) and raw_answers.strip():
@@ -1632,22 +1710,24 @@ def register_session_routes(
             else:
                 answers = []
 
-        try:
-            validate_safe_id(task_id, label="session_id")
-            task = await container.scheduler.answer_interaction(task_id, answers)
-        except ValueError as exc:
-            return json_response({"error": str(exc)}, status=400)
-        except KeyError as exc:
-            return json_response({"error": str(exc)}, status=404)
-        except RuntimeError as exc:
-            return json_response({"error": str(exc)}, status=409)
+        return await _submit_interaction_answers(request, task_id, answers)
 
-        if is_htmx(request):
-            ctx = await _load_session_detail_context(container, task.id)
-            resp = render_template(jinja_env, request, "partials/session_chat.html", ctx)
-            resp.add_header(b"HX-Trigger", b"wm:refresh-panels")
-            return resp
-        return json_response({"session": _task_to_dict(task), "answered": True})
+    @app.router.post("/api/sessions/{task_id}/plan/approve")
+    async def api_plan_approve(request: Request, task_id: str) -> Response:
+        body = await _parse_body(request)
+        return await _submit_interaction_answers(
+            request, task_id, _format_plan_approve_answers(body)
+        )
+
+    @app.router.post("/api/sessions/{task_id}/plan/request-changes")
+    async def api_plan_request_changes(request: Request, task_id: str) -> Response:
+        body = await _parse_body(request)
+        rev_answers = _format_plan_revise_answers(body)
+        if rev_answers is None:
+            return json_response(
+                {"error": "Revision feedback is required."}, status=400
+            )
+        return await _submit_interaction_answers(request, task_id, rev_answers)
 
     @app.router.post("/api/sessions/{task_id}/pause")
     async def api_pause_session(request: Request, task_id: str) -> Response:
@@ -1697,6 +1777,8 @@ def register_session_routes(
         except KeyError as exc:
             return json_response({"error": str(exc)}, status=404)
         if is_htmx(request):
+            if _query_param(request, "from") == "list":
+                return htmx_trigger("wm:sessions-refresh")
             ctx = await _load_session_detail_context(container, task.id)
             return render_template(jinja_env, request, "partials/session_header.html", ctx)
         return json_response({"session": _task_to_dict(task)})
@@ -1739,14 +1821,15 @@ def register_session_routes(
             return resp
         return json_response({"deleted": deleted.id, "cleanup_worktree": cleanup_wt})
 
-    @app.router.post("/api/work-units/{wu_id}/resume")
-    async def api_resume_work_unit(request: Request, wu_id: str) -> Response:
+    async def _handle_work_unit_resume(
+        request: Request, wu_id: str, *, from_start: bool
+    ) -> Response:
         body = await _parse_body(request)
         hint = str(body.get("hint") or "").strip() or None
         try:
             validate_safe_id(wu_id, label="work_unit_id")
             task = await container.scheduler.enqueue_work_unit_resume(
-                wu_id, from_start=False, hint=hint
+                wu_id, from_start=from_start, hint=hint
             )
         except ValueError as exc:
             return json_response({"error": str(exc)}, status=400)
@@ -1757,27 +1840,18 @@ def register_session_routes(
         if is_htmx(request):
             ctx = await _load_session_detail_context(container, task.id)
             return render_template(jinja_env, request, "partials/work_units_panel.html", ctx)
-        return json_response({"task_id": task.id, "work_unit_id": wu_id, "status": task.status.value}, status=202)
+        return json_response(
+            {"task_id": task.id, "work_unit_id": wu_id, "status": task.status.value},
+            status=202,
+        )
+
+    @app.router.post("/api/work-units/{wu_id}/resume")
+    async def api_resume_work_unit(request: Request, wu_id: str) -> Response:
+        return await _handle_work_unit_resume(request, wu_id, from_start=False)
 
     @app.router.post("/api/work-units/{wu_id}/retry")
     async def api_retry_work_unit(request: Request, wu_id: str) -> Response:
-        body = await _parse_body(request)
-        hint = str(body.get("hint") or "").strip() or None
-        try:
-            validate_safe_id(wu_id, label="work_unit_id")
-            task = await container.scheduler.enqueue_work_unit_resume(
-                wu_id, from_start=True, hint=hint
-            )
-        except ValueError as exc:
-            return json_response({"error": str(exc)}, status=400)
-        except KeyError as exc:
-            return json_response({"error": str(exc)}, status=404)
-        except RuntimeError as exc:
-            return json_response({"error": str(exc)}, status=409)
-        if is_htmx(request):
-            ctx = await _load_session_detail_context(container, task.id)
-            return render_template(jinja_env, request, "partials/work_units_panel.html", ctx)
-        return json_response({"task_id": task.id, "work_unit_id": wu_id, "status": task.status.value}, status=202)
+        return await _handle_work_unit_resume(request, wu_id, from_start=True)
 
     @app.router.get("/api/work-units/{wu_id}/logs")
     async def api_work_unit_logs(_request: Request, wu_id: str) -> Response:
@@ -1811,19 +1885,37 @@ def register_session_routes(
             return json_response({"error": str(exc)}, status=404)
 
         if is_htmx(request):
-            ctx = await _load_session_detail_context(container, task.id)
+            ctx = await _load_session_detail_context(container, task.id, diffs=diffs)
             return render_template(
                 jinja_env,
                 request,
                 "partials/diff_panel.html",
-                {
-                    "task": task,
-                    "diffs": diffs,
-                    "completion_report": ctx.get("completion_report"),
-                    "has_completion_report": ctx.get("has_completion_report", False),
-                },
+                ctx,
             )
         return json_response({"task_id": task.id, "diffs": diffs})
+
+    @app.router.post("/api/sessions/{task_id}/approve")
+    async def api_approve_session(request: Request, task_id: str) -> Response:
+        try:
+            validate_safe_id(task_id, label="session_id")
+            task = await container.scheduler.approve_session(task_id)
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=400)
+        except KeyError as exc:
+            return json_response({"error": str(exc)}, status=404)
+        except ApprovalError as exc:
+            if is_htmx(request):
+                ctx = await _load_session_detail_context(container, task_id)
+                return render_template(jinja_env, request, "partials/session_header.html", ctx)
+            return json_response({"error": str(exc)}, status=502)
+        except RuntimeError as exc:
+            return json_response({"error": str(exc)}, status=409)
+        if is_htmx(request):
+            if _query_param(request, "from") == "list":
+                return htmx_trigger("wm:sessions-refresh")
+            ctx = await _load_session_detail_context(container, task.id)
+            return render_template(jinja_env, request, "partials/session_header.html", ctx)
+        return json_response({"session": _task_to_dict(task)}, status=200)
 
     @app.router.post("/api/sessions/{task_id}/request-changes")
     async def api_request_changes(request: Request, task_id: str) -> Response:
@@ -1839,6 +1931,8 @@ def register_session_routes(
         except RuntimeError as exc:
             return json_response({"error": str(exc)}, status=409)
         if is_htmx(request):
+            if _query_param(request, "from") == "list":
+                return htmx_trigger("wm:sessions-refresh")
             ctx = await _load_session_detail_context(container, task.id)
             return render_template(jinja_env, request, "partials/session_header.html", ctx)
         return json_response({"session": _task_to_dict(task)}, status=202)

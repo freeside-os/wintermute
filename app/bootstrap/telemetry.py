@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import importlib.metadata
 import logging
 import os
 import socket
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
@@ -17,11 +18,17 @@ from urllib.parse import urlparse
 from opentelemetry import metrics, trace
 from opentelemetry.trace import Status, StatusCode, Tracer
 
-from app.bootstrap.config import TelemetryConfig
+from app.bootstrap.config import DEFAULT_OTLP_ENDPOINT, TelemetryConfig
 
 _logger = logging.getLogger(__name__)
 
-_PACKAGE_VERSION = "0.2.0"
+try:
+    _PACKAGE_VERSION = importlib.metadata.version("wintermute")
+except importlib.metadata.PackageNotFoundError:
+    _PACKAGE_VERSION = "0.2.0"
+
+_DEFAULT_GRPC_PORT = 4317
+_DEFAULT_HTTP_PORT = 4318
 
 _ctx_session_id: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "wintermute_session_id", default=None
@@ -83,7 +90,7 @@ def _has_port(host_port: str) -> bool:
 
 def resolve_otlp_target(config: TelemetryConfig) -> OtlpTarget:
     """Normalize a bare hostname, host:port, or URL into OTLP signal endpoints."""
-    raw = (config.otlp_endpoint or "otlp.duck-hamlet.ts.net").strip()
+    raw = (config.otlp_endpoint or DEFAULT_OTLP_ENDPOINT).strip()
     protocol = (config.otlp_protocol or "grpc").strip().lower()
     if protocol in {"http", "http/protobuf"}:
         protocol = "http/protobuf"
@@ -98,7 +105,7 @@ def resolve_otlp_target(config: TelemetryConfig) -> OtlpTarget:
             insecure = scheme == "http" if scheme in {"http", "https"} else config.otlp_insecure
             endpoint = raw.rstrip("/")
         else:
-            endpoint = raw if _has_port(raw) else f"{raw}:4317"
+            endpoint = raw if _has_port(raw) else f"{raw}:{_DEFAULT_GRPC_PORT}"
             insecure = config.otlp_insecure
         return OtlpTarget(
             protocol="grpc",
@@ -113,7 +120,7 @@ def resolve_otlp_target(config: TelemetryConfig) -> OtlpTarget:
         insecure = parsed.scheme.lower() == "http"
     else:
         scheme = "http" if config.otlp_insecure else "https"
-        host_part = raw if (_has_port(raw) or not config.otlp_insecure) else f"{raw}:4318"
+        host_part = raw if (_has_port(raw) or not config.otlp_insecure) else f"{raw}:{_DEFAULT_HTTP_PORT}"
         base = f"{scheme}://{host_part}".rstrip("/")
         insecure = config.otlp_insecure
 
@@ -817,10 +824,16 @@ def initialize_telemetry(
 
                 _logs.set_logger_provider(logger_provider)
 
+    def _safe_instrument(name: str, fn: Callable[[], None]) -> None:
+        try:
+            fn()
+        except Exception as exc:
+            _logger.debug("Optional OTel instrumentor %s failed: %s", name, exc)
+
     instrumentors: list[Any] = []
     if instrument_libraries:
         if config.system_metrics_enabled:
-            with contextlib.suppress(Exception):
+            def _inst_sys() -> None:
                 from opentelemetry.instrumentation.system_metrics import (
                     SystemMetricsInstrumentor,
                 )
@@ -829,8 +842,10 @@ def initialize_telemetry(
                 sys_inst.instrument(meter_provider=meter_provider)
                 instrumentors.append(sys_inst)
 
+            _safe_instrument("system_metrics", _inst_sys)
+
         if config.sqlite_instrumentation_enabled:
-            with contextlib.suppress(Exception):
+            def _inst_sqlite() -> None:
                 from opentelemetry.instrumentation.sqlite3 import SQLite3Instrumentor
 
                 sql_inst = SQLite3Instrumentor()
@@ -838,8 +853,10 @@ def initialize_telemetry(
                     sql_inst.instrument(tracer_provider=tracer_provider)
                     instrumentors.append(sql_inst)
 
+            _safe_instrument("sqlite3", _inst_sqlite)
+
         if config.httpx_instrumentation_enabled:
-            with contextlib.suppress(Exception):
+            def _inst_httpx() -> None:
                 from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
 
                 httpx_inst = HTTPXClientInstrumentor()
@@ -847,14 +864,18 @@ def initialize_telemetry(
                     httpx_inst.instrument(tracer_provider=tracer_provider)
                     instrumentors.append(httpx_inst)
 
+            _safe_instrument("httpx", _inst_httpx)
+
         if config.logging_enabled:
-            with contextlib.suppress(Exception):
+            def _inst_logging() -> None:
                 from opentelemetry.instrumentation.logging import LoggingInstrumentor
 
                 log_inst = LoggingInstrumentor()
                 if not log_inst.is_instrumented_by_opentelemetry:
                     log_inst.instrument(set_logging_format=False)
                     instrumentors.append(log_inst)
+
+            _safe_instrument("logging", _inst_logging)
 
     _logger.debug(
         "OpenTelemetry initialized (protocol=%s, endpoint=%s)",

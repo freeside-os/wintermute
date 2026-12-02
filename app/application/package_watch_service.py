@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import os
 import tomllib
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -21,6 +20,7 @@ from app.application.scheduler import SessionScheduler
 from app.application.workspace_service import (
     _pkg_modified_iso,
     _resolve_packages_output_dir,
+    _resolve_packages_src_dir,
     _scan_built_tarballs_sync,
 )
 from app.bootstrap.config import WintermuteConfig
@@ -40,6 +40,12 @@ from app.domain.package_watch import (
 
 logger = logging.getLogger(__name__)
 
+_SYSTEM_EVENT_CHANNEL = "system"
+_STARTUP_GRACE_SECONDS = 5.0
+_MIN_LOOP_SLEEP_SECONDS = 60.0
+_ERROR_RETRY_SLEEP_SECONDS = 300.0
+_MAX_LOOP_SLEEP_SECONDS = 3600.0
+
 _ACTIVE_TASK_STATUSES = frozenset(
     {
         TaskStatus.QUEUED,
@@ -50,13 +56,6 @@ _ACTIVE_TASK_STATUSES = frozenset(
         TaskStatus.READY_FOR_REVIEW,
     }
 )
-
-
-def _resolve_packages_src_dir(workspace_root: Path) -> Path:
-    env_pkgs = os.environ.get("STRAYLIGHT_PACKAGES_ROOT", "").strip()
-    if env_pkgs:
-        return Path(env_pkgs)
-    return workspace_root / "packages"
 
 
 def _scan_manifests_sync(workspace_root: Path) -> list[PackageManifestInfo]:
@@ -83,12 +82,11 @@ def _scan_manifests_sync(workspace_root: Path) -> list[PackageManifestInfo]:
         description = str(pkg_meta.get("description") or "").strip()
 
         urls: list[str] = []
-        for src_key in ("sources",):
-            raw_sources = raw.get(src_key)
-            if isinstance(raw_sources, list):
-                for item in raw_sources:
-                    if isinstance(item, dict) and item.get("url"):
-                        urls.append(str(item["url"]).strip())
+        raw_sources = raw.get("sources")
+        if isinstance(raw_sources, list):
+            for item in raw_sources:
+                if isinstance(item, dict) and item.get("url"):
+                    urls.append(str(item["url"]).strip())
         build_table = raw.get("build", {})
         if isinstance(build_table, dict) and isinstance(build_table.get("sources"), list):
             for item in build_table["sources"]:
@@ -191,7 +189,7 @@ class PackageWatchService:
             self._active_run_id = run.id
             await self.storage.upsert_package_watch_run(run)
             self.event_bus.publish(
-                "system",
+                _SYSTEM_EVENT_CHANNEL,
                 "PACKAGE_WATCH_STARTED",
                 {"run_id": run.id, "trigger": trigger, "total_packages": run.total_packages},
             )
@@ -325,7 +323,7 @@ class PackageWatchService:
                 )
                 await self.storage.upsert_package_watch_run(run)
                 self.event_bus.publish(
-                    "system",
+                    _SYSTEM_EVENT_CHANNEL,
                     "PACKAGE_WATCH_COMPLETED",
                     run.to_dict(),
                 )
@@ -362,6 +360,42 @@ class PackageWatchService:
             name="wintermute-package-watch-manual",
         )
         return True
+
+    async def _enqueue_from_template(
+        self,
+        *,
+        template_key: str,
+        values: dict[str, str],
+        fallback_prompt: str,
+        fallback_title: str,
+        target: str,
+        mode: str,
+    ) -> Task:
+        tpl = self.config.session_templates.get(template_key)
+        if tpl is not None:
+            prompt = tpl.render_prompt(values)
+            title = tpl.render_optional(tpl.title, values) or fallback_title
+            domain = tpl.domain or "packages"
+            resolved_mode = mode or tpl.mode
+            use_worktree = tpl.use_worktree
+            skills = tpl.skills
+        else:
+            prompt = fallback_prompt
+            title = fallback_title
+            domain = "packages"
+            resolved_mode = mode
+            use_worktree = True
+            skills = ()
+
+        return await self.scheduler.create_and_enqueue_session(
+            prompt,
+            title=title,
+            domain=domain,
+            target=target,
+            mode=resolved_mode,
+            use_worktree=use_worktree,
+            skills=skills,
+        )
 
     async def trigger_upgrade_session(
         self,
@@ -403,39 +437,22 @@ class PackageWatchService:
             )
         )
 
-        tpl = self.config.session_templates.get("upgrade_package")
         values = {
             "package_name": package_name,
             "current_version": current_ver,
             "target_version": resolved_target,
             "source_url": source_url,
         }
-        if tpl is not None:
-            prompt = tpl.render_prompt(values)
-            title = tpl.render_optional(tpl.title, values) or f"Upgrade {package_name} to {resolved_target}"
-            domain = tpl.domain or "packages"
-            resolved_mode = mode or tpl.mode
-            use_worktree = tpl.use_worktree
-            skills = tpl.skills
-        else:
-            prompt = (
+        task = await self._enqueue_from_template(
+            template_key="upgrade_package",
+            values=values,
+            fallback_prompt=(
                 f"Upgrade package {package_name} from {current_ver} to {resolved_target} "
                 f"(upstream reference: {source_url})"
-            )
-            title = f"Upgrade {package_name} to {resolved_target}"
-            domain = "packages"
-            resolved_mode = mode
-            use_worktree = True
-            skills = ()
-
-        task = await self.scheduler.create_and_enqueue_session(
-            prompt,
-            title=title,
-            domain=domain,
+            ),
+            fallback_title=f"Upgrade {package_name} to {resolved_target}",
             target=package_name,
-            mode=resolved_mode,
-            use_worktree=use_worktree,
-            skills=skills,
+            mode=mode,
         )
 
         if stored is None:
@@ -444,7 +461,7 @@ class PackageWatchService:
                 package_name=package_name,
                 group_name=manifest.group if manifest else "",
                 current_version=current_ver,
-                latest_version=resolved_target if resolved_target != "latest" else None,
+                latest_version=resolved_target,
                 status=PackageCheckStatus.SESSION_LAUNCHED,
                 source_url=source_url if source_url != "upstream" else "",
                 session_id=task.id,
@@ -456,7 +473,7 @@ class PackageWatchService:
             await self.storage.link_package_update_session(package_name, task.id)
 
         self.event_bus.publish(
-            "system",
+            _SYSTEM_EVENT_CHANNEL,
             "PACKAGE_UPGRADE_TRIGGERED",
             {
                 "package_name": package_name,
@@ -477,31 +494,13 @@ class PackageWatchService:
         clean_group = group_name.strip()
         if not clean_group:
             raise ValueError("Group name cannot be empty.")
-        tpl = self.config.session_templates.get("upgrade_package_group")
-        values = {"package_group": clean_group}
-        if tpl is not None:
-            prompt = tpl.render_prompt(values)
-            title = tpl.render_optional(tpl.title, values) or f"Upgrade package group ({clean_group})"
-            domain = tpl.domain or "packages"
-            resolved_mode = mode or tpl.mode
-            use_worktree = tpl.use_worktree
-            skills = tpl.skills
-        else:
-            prompt = f"Upgrade all packages on group {clean_group}"
-            title = f"Upgrade package group ({clean_group})"
-            domain = "packages"
-            resolved_mode = mode
-            use_worktree = True
-            skills = ()
-
-        return await self.scheduler.create_and_enqueue_session(
-            prompt,
-            title=title,
-            domain=domain,
+        return await self._enqueue_from_template(
+            template_key="upgrade_package_group",
+            values={"package_group": clean_group},
+            fallback_prompt=f"Upgrade all packages on group {clean_group}",
+            fallback_title=f"Upgrade package group ({clean_group})",
             target=clean_group,
-            mode=resolved_mode,
-            use_worktree=use_worktree,
-            skills=skills,
+            mode=mode,
         )
 
     async def toggle_ignore(self, package_name: str) -> PackageUpdateRecord:
@@ -513,8 +512,9 @@ class PackageWatchService:
             raise ValueError(f"Unknown package: {package_name}")
 
         if stored is None:
+            if manifest is None:
+                raise RuntimeError(f"Package '{package_name}' manifest disappeared.")
             now = utcnow_iso()
-            assert manifest is not None
             stored = PackageUpdateRecord(
                 package_name=package_name,
                 group_name=manifest.group,
@@ -533,7 +533,8 @@ class PackageWatchService:
             ignored=not currently_ignored,
             version=stored.latest_version or stored.current_version,
         )
-        assert updated is not None
+        if updated is None:
+            raise RuntimeError(f"Failed to toggle ignore state for package '{package_name}'.")
         return updated
 
     async def get_dashboard_data(
@@ -737,12 +738,12 @@ class PackageWatchService:
 
         # Sort actionable updates to the top, then alphabetically
         priority = {
-            "update_available": 0,
-            "session_launched": 1,
-            "error": 2,
-            "unknown": 3,
-            "up_to_date": 4,
-            "ignored": 5,
+            PackageCheckStatus.UPDATE_AVAILABLE: 0,
+            PackageCheckStatus.SESSION_LAUNCHED: 1,
+            PackageCheckStatus.ERROR: 2,
+            PackageCheckStatus.UNKNOWN: 3,
+            PackageCheckStatus.UP_TO_DATE: 4,
+            PackageCheckStatus.IGNORED: 5,
         }
         filtered.sort(key=lambda r: (priority.get(r["status"], 9), r["package_name"]))
 
@@ -788,7 +789,7 @@ class PackageWatchService:
             )
             self._active_cve_run_id = run.id
             await self.storage.upsert_cve_scan_run(run)
-            self.event_bus.publish("system", "PACKAGE_CVE_SCAN_STARTED", run.to_dict())
+            self.event_bus.publish(_SYSTEM_EVENT_CHANNEL, "PACKAGE_CVE_SCAN_STARTED", run.to_dict())
 
             try:
                 total_components, findings = await self.cve_scanner.scan()
@@ -842,7 +843,7 @@ class PackageWatchService:
                     f"({run.critical_count} critical, {run.high_count} high), {resolved_count} resolved."
                 )
                 await self.storage.upsert_cve_scan_run(run)
-                self.event_bus.publish("system", "PACKAGE_CVE_SCAN_COMPLETED", run.to_dict())
+                self.event_bus.publish(_SYSTEM_EVENT_CHANNEL, "PACKAGE_CVE_SCAN_COMPLETED", run.to_dict())
                 return run
             except Exception as exc:
                 run.status = "failed"
@@ -893,40 +894,22 @@ class PackageWatchService:
             if parts:
                 notes = " | ".join(parts)
 
-        tpl = self.config.session_templates.get("patch_cve")
-        values = {
-            "cve_id": cve_id,
-            "package_name": package_name,
-            "notes": notes,
-        }
-        if tpl is not None:
-            prompt = tpl.render_prompt(values)
-            title = tpl.render_optional(tpl.title, values) or f"Patch {cve_id} in {package_name}"
-            domain = tpl.domain or "packages"
-            resolved_mode = mode or tpl.mode
-            use_worktree = tpl.use_worktree
-            skills = tpl.skills
-        else:
-            prompt = f"Investigate and patch {cve_id} in package {package_name} (notes: {notes})"
-            title = f"Patch {cve_id} in {package_name}"
-            domain = "packages"
-            resolved_mode = mode
-            use_worktree = True
-            skills = ()
-
-        task = await self.scheduler.create_and_enqueue_session(
-            prompt,
-            title=title,
-            domain=domain,
+        task = await self._enqueue_from_template(
+            template_key="patch_cve",
+            values={
+                "cve_id": cve_id,
+                "package_name": package_name,
+                "notes": notes,
+            },
+            fallback_prompt=f"Investigate and patch {cve_id} in package {package_name} (notes: {notes})",
+            fallback_title=f"Patch {cve_id} in {package_name}",
             target=package_name,
-            mode=resolved_mode,
-            use_worktree=use_worktree,
-            skills=skills,
+            mode=mode,
         )
         if cve is not None:
             await self.storage.link_package_cve_session(package_name, cve_id, task.id)
         self.event_bus.publish(
-            "system",
+            _SYSTEM_EVENT_CHANNEL,
             "PACKAGE_CVE_PATCH_TRIGGERED",
             {"package_name": package_name, "cve_id": cve_id, "session_id": task.id},
         )
@@ -942,15 +925,17 @@ class PackageWatchService:
             cve_id,
             ignored=cve.status != CveStatus.IGNORED,
         )
-        assert updated is not None
+        if updated is None:
+            raise RuntimeError(f"Failed to toggle ignore state for CVE '{cve_id}' on '{package_name}'.")
         return updated
 
-    def _seconds_until_next_run(self, latest_run: PackageWatchRun | None) -> float:
-        interval_secs = max(60.0, self.config.package_watch.interval_hours * 3600.0)
-        if latest_run is None or not latest_run.started_at:
+    @staticmethod
+    def _seconds_until_next_run(started_at: str | None, interval_hours: float) -> float:
+        interval_secs = max(_MIN_LOOP_SLEEP_SECONDS, interval_hours * 3600.0)
+        if not started_at:
             return 0.0
         try:
-            dt = datetime.fromisoformat(latest_run.started_at.replace("Z", "+00:00"))
+            dt = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=UTC)
         except ValueError:
@@ -967,44 +952,40 @@ class PackageWatchService:
 
         async def _loop() -> None:
             # Short startup grace period so server finishes binding first
-            await asyncio.sleep(5.0)
+            await asyncio.sleep(_STARTUP_GRACE_SECONDS)
             while True:
                 try:
-                    wait_upstream = 3600.0
+                    wait_upstream = _MAX_LOOP_SLEEP_SECONDS
                     if self.config.package_watch.upgrade.enabled:
                         latest = await self.storage.get_latest_package_watch_run()
-                        wait_upstream = self._seconds_until_next_run(latest)
+                        wait_upstream = self._seconds_until_next_run(
+                            latest.started_at if latest else None,
+                            self.config.package_watch.interval_hours,
+                        )
                         if wait_upstream <= 0:
                             await self.run_check(trigger="periodic")
 
-                    wait_cve = 3600.0
+                    wait_cve = _MAX_LOOP_SLEEP_SECONDS
                     if self.config.package_watch.cve_enabled and self.cve_scanner is not None:
                         latest_cve = await self.storage.get_latest_cve_scan_run()
-                        cve_interval = max(60.0, self.config.package_watch.cve_interval_hours * 3600.0)
-                        if latest_cve is None or not latest_cve.started_at:
-                            wait_cve = 0.0
-                        else:
-                            try:
-                                dt = datetime.fromisoformat(latest_cve.started_at.replace("Z", "+00:00"))
-                                if dt.tzinfo is None:
-                                    dt = dt.replace(tzinfo=UTC)
-                                wait_cve = max(0.0, cve_interval - (datetime.now(UTC) - dt).total_seconds())
-                            except ValueError:
-                                wait_cve = 0.0
+                        wait_cve = self._seconds_until_next_run(
+                            latest_cve.started_at if latest_cve else None,
+                            self.config.package_watch.cve_interval_hours,
+                        )
                         if wait_cve <= 0:
                             await self.run_cve_scan(trigger="periodic")
 
                     sleep_for = min(
-                        max(60.0, wait_upstream if wait_upstream > 0 else 60.0),
-                        max(60.0, wait_cve if wait_cve > 0 else 60.0),
-                        3600.0,
+                        max(_MIN_LOOP_SLEEP_SECONDS, wait_upstream if wait_upstream > 0 else _MIN_LOOP_SLEEP_SECONDS),
+                        max(_MIN_LOOP_SLEEP_SECONDS, wait_cve if wait_cve > 0 else _MIN_LOOP_SLEEP_SECONDS),
+                        _MAX_LOOP_SLEEP_SECONDS,
                     )
                     await asyncio.sleep(sleep_for)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
                     logger.warning("Periodic package watch iteration failed: %s", exc)
-                    await asyncio.sleep(300.0)
+                    await asyncio.sleep(_ERROR_RETRY_SLEEP_SECONDS)
 
         self._periodic_task = asyncio.create_task(
             _loop(),

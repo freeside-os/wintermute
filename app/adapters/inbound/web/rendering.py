@@ -10,8 +10,10 @@ from blacksheep import Request, Response
 from blacksheep import html as html_response
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
+from app.adapters.inbound.web.http import request_path
 from app.adapters.inbound.web.markup import diff_line_html, parse_unified_diff, render_markdown
 from app.adapters.inbound.web.security import CSRF_COOKIE_NAME
+from app.domain.models import WORK_UNIT_LEDGER_MARKER
 
 WEB_DIR = Path(__file__).resolve().parent
 TEMPLATES_DIR = WEB_DIR / "templates"
@@ -178,9 +180,8 @@ def _short_path(value: Any, keep: int = 2) -> str:
 def _strip_ledger(value: Any) -> str:
     """Remove appended markdown WorkUnit Status Ledger tables from narrow chat bubbles."""
     text = str(value or "")
-    marker = "### WorkUnit Status Ledger"
-    if marker in text:
-        return text.split(marker, 1)[0].strip()
+    if WORK_UNIT_LEDGER_MARKER in text:
+        return text.split(WORK_UNIT_LEDGER_MARKER, 1)[0].strip()
     return text
 
 
@@ -245,12 +246,7 @@ def render_template(
     status: int = 200,
 ) -> Response:
     ctx = dict(context or {})
-    path = (
-        request.url.path.decode("utf-8", errors="replace")
-        if isinstance(request.url.path, bytes)
-        else str(request.url.path)
-    )
-    ctx.setdefault("current_path", path)
+    ctx.setdefault("current_path", request_path(request))
     ctx.setdefault(
         "csrf_token",
         getattr(request, "_wm_csrf_token", None) or request.get_cookie(CSRF_COOKIE_NAME) or "",

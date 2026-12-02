@@ -12,11 +12,12 @@ from app.application.pr_watch_service import PRWatchService
 from app.bootstrap.config import PRWatchConfig, load_config
 from app.bootstrap.container import build_container
 from app.domain.models import SessionPullRequest, Task, TaskStatus
+from tests.helpers import DEFAULT_TOML_PATH
 
 
 @pytest.mark.asyncio
 async def test_session_pull_requests_crud_and_cascade_delete(tmp_path: Path) -> None:
-    cfg = load_config(workspace_root=tmp_path, default_toml_path=Path("wintermute.toml"))
+    cfg = load_config(workspace_root=tmp_path, default_toml_path=DEFAULT_TOML_PATH)
     container = build_container(cfg)
     await container.storage.initialize()
     task = Task(
@@ -106,7 +107,7 @@ async def test_pr_watch_poll_once_dispatches_and_deduplicates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("GITHUB_TOKEN", "ghp-test")
-    cfg = load_config(workspace_root=tmp_path, default_toml_path=Path("wintermute.toml"))
+    cfg = load_config(workspace_root=tmp_path, default_toml_path=DEFAULT_TOML_PATH)
     container = build_container(cfg)
     await container.storage.initialize()
     task = Task(
@@ -255,7 +256,7 @@ async def test_pr_watch_poll_once_dispatches_and_deduplicates(
 async def test_pr_watch_updates_merged_closed_404_and_skips_inactive_or_no_token(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    cfg = load_config(workspace_root=tmp_path, default_toml_path=Path("wintermute.toml"))
+    cfg = load_config(workspace_root=tmp_path, default_toml_path=DEFAULT_TOML_PATH)
     container = build_container(cfg)
     await container.storage.initialize()
     try:
@@ -407,14 +408,14 @@ async def test_pr_watch_updates_merged_closed_404_and_skips_inactive_or_no_token
         assert cancelled_prs[0].id == pr_cancelled.id
         assert cancelled_prs[0].dispatched_event_keys == []
     finally:
-        pass
+        container.shutdown()
 
 
 @pytest.mark.asyncio
 async def test_delete_session_blocked_while_pr_open_and_succeeds_after_merged_or_closed(
     tmp_path: Path,
 ) -> None:
-    cfg = load_config(workspace_root=tmp_path, default_toml_path=Path("wintermute.toml"))
+    cfg = load_config(workspace_root=tmp_path, default_toml_path=DEFAULT_TOML_PATH)
     container = build_container(cfg)
     await container.storage.initialize()
 

@@ -24,6 +24,8 @@ from app.adapters.inbound.cli.ui import (
     render_history_panel,
     render_memory_table,
     render_models_table,
+    render_package_cves_table,
+    render_packages_table,
     render_pipeline_stepper,
     render_pipelines_table,
     render_session_resume_panel,
@@ -802,12 +804,7 @@ def chat_cmd(
                 )
                 if refreshed is not None:
                     active_task = refreshed
-                console.print(
-                    f"[green]Reset month {summary['month']} budget & expenses "
-                    f"(cleared {summary['deleted_ledger_entries']} ledger entries, "
-                    f"reset {summary['reset_tasks']} session budget override(s), "
-                    f"daily limit=${summary['max_daily_usd']:.2f}).[/green]"
-                )
+                console.print(_format_budget_reset_msg(summary))
                 await _render_task_cost(console, container, active_task)
                 return
 
@@ -1115,14 +1112,17 @@ def chat_cmd(
                     if not new_title:
                         console.print("[red]Usage: /rename <new title>[/red]")
                         continue
-                    active_task = runner.run(
-                        container.session_runner.rename_session(
-                            active_task.id, new_title
+                    try:
+                        active_task = runner.run(
+                            container.session_runner.rename_session(
+                                active_task.id, new_title
+                            )
                         )
-                    )
-                    console.print(
-                        f"[green]Renamed session {active_task.id} to: {active_task.title}[/green]"
-                    )
+                        console.print(
+                            f"[green]Renamed session {active_task.id} to: {active_task.title}[/green]"
+                        )
+                    except (KeyError, ValueError) as exc:
+                        console.print(f"[red]{exc}[/red]")
                     continue
 
                 if cmd == "/status":
@@ -1325,12 +1325,7 @@ def exec_cmd(
             if wu is None:
                 raise click.ClickException(f"WorkUnit '{work_unit_id}' not found.")
             if budget_top_up is not None:
-                if budget_top_up <= 0:
-                    raise click.BadParameter("must be positive", param_hint="--budget-top-up")
-                await container.session_runner.grant_task_budget(wu.task_id, budget_top_up)
-                console.print(
-                    f"[green]Granted +${budget_top_up:.2f} USD to session {wu.task_id}.[/green]"
-                )
+                await _apply_budget_top_up(console, container, wu.task_id, budget_top_up)
             with progress:
                 result = await container.session_runner.resume_work_unit(
                     work_unit_id,
@@ -1360,13 +1355,8 @@ def exec_cmd(
             if not effective_prompt.strip():
                 effective_prompt = existing.prompt
             if budget_top_up is not None:
-                if budget_top_up <= 0:
-                    raise click.BadParameter("must be positive", param_hint="--budget-top-up")
-                await container.session_runner.grant_task_budget(
-                    resolved_task_id, budget_top_up
-                )
-                console.print(
-                    f"[green]Granted +${budget_top_up:.2f} USD to session {resolved_task_id}.[/green]"
+                await _apply_budget_top_up(
+                    console, container, resolved_task_id, budget_top_up
                 )
 
         with progress:
@@ -1785,6 +1775,33 @@ def budget_group(ctx: click.Context) -> None:
     asyncio.run(_run())
 
 
+def _require_package_watch(container: AppContainer) -> Any:
+    if container.package_watch is None:
+        raise click.ClickException("Package watch service is not configured.")
+    return container.package_watch
+
+
+def _format_budget_reset_msg(summary: dict[str, Any]) -> str:
+    return (
+        f"[green]Reset month {summary['month']} budget & expenses "
+        f"(cleared {summary['deleted_ledger_entries']} ledger entries, "
+        f"reset {summary['reset_tasks']} session budget override(s), "
+        f"daily limit=${summary['max_daily_usd']:.2f}).[/green]"
+    )
+
+
+async def _apply_budget_top_up(
+    console: Console,
+    container: AppContainer,
+    task_id: str,
+    amount: float,
+) -> None:
+    if amount <= 0:
+        raise click.BadParameter("must be positive", param_hint="--budget-top-up")
+    await container.session_runner.grant_task_budget(task_id, amount)
+    console.print(f"[green]Granted +${amount:.2f} USD to session {task_id}.[/green]")
+
+
 @budget_group.command("reset")
 @click.option(
     "--month",
@@ -1802,12 +1819,7 @@ def budget_reset_cmd(ctx: click.Context, month_prefix: str | None) -> None:
         summary, _ = await container.session_runner.reset_current_month_budget(
             month_prefix=month_prefix
         )
-        console.print(
-            f"[green]Reset month {summary['month']} budget & expenses "
-            f"(cleared {summary['deleted_ledger_entries']} ledger entries, "
-            f"reset {summary['reset_tasks']} session budget override(s), "
-            f"daily limit=${summary['max_daily_usd']:.2f}).[/green]"
-        )
+        console.print(_format_budget_reset_msg(summary))
         await _render_task_cost(console, container, None)
 
     asyncio.run(_run())
@@ -1835,39 +1847,25 @@ def packages_check_cmd(
 
     async def _run() -> None:
         container = await _ensure_container(ctx)
-        assert container.package_watch is not None
-        run = await container.package_watch.run_check(
+        pw = _require_package_watch(container)
+        run = await pw.run_check(
             trigger="cli",
             packages=list(pkg_names) if pkg_names else None,
         )
-        data = await container.package_watch.get_dashboard_data()
+        data = await pw.get_dashboard_data()
         if as_json:
             click.echo(json.dumps({"run": run.to_dict(), "summary": data["summary"]}, indent=2))
             return
-
-        from rich.table import Table
 
         console = _console()
         console.print(f"[bold]{run.summary}[/bold]")
         updates = [r for r in data["packages"] if r["status"] in {"update_available", "error"}]
         if updates:
-            table = Table(title="Actionable Packages")
-            table.add_column("Package")
-            table.add_column("Group")
-            table.add_column("Current")
-            table.add_column("Upstream")
-            table.add_column("Provider")
-            table.add_column("Status")
-            for row in updates:
-                table.add_row(
-                    row["package_name"],
-                    row["group_name"] or "-",
-                    row["current_version"] or "-",
-                    row["latest_version"] or "-",
-                    row["provider"] or "-",
-                    row["status"],
+            console.print(
+                render_packages_table(
+                    updates, title="Actionable Packages", include_provider=True
                 )
-            console.print(table)
+            )
 
     asyncio.run(_run())
 
@@ -1887,16 +1885,14 @@ def packages_status_cmd(
 
     async def _run() -> None:
         container = await _ensure_container(ctx)
-        assert container.package_watch is not None
-        data = await container.package_watch.get_dashboard_data(
+        pw = _require_package_watch(container)
+        data = await pw.get_dashboard_data(
             status=status_filter,
             group=group_filter,
         )
         if as_json:
             click.echo(json.dumps(data, indent=2))
             return
-
-        from rich.table import Table
 
         console = _console()
         s = data["summary"]
@@ -1905,21 +1901,11 @@ def packages_status_cmd(
             f"Upgrading: {s['session_launched']} | Current: {s['up_to_date']} | "
             f"Errors: {s['error']} | Ignored: {s['ignored']}"
         )
-        table = Table(title="Package Upstream Status")
-        table.add_column("Package")
-        table.add_column("Group")
-        table.add_column("Current")
-        table.add_column("Upstream")
-        table.add_column("Status")
-        for row in data["packages"][:50]:
-            table.add_row(
-                row["package_name"],
-                row["group_name"] or "-",
-                row["current_version"] or "-",
-                row["latest_version"] or "-",
-                row["status"],
+        console.print(
+            render_packages_table(
+                data["packages"][:50], title="Package Upstream Status"
             )
-        console.print(table)
+        )
 
     asyncio.run(_run())
 
@@ -1937,8 +1923,8 @@ def packages_upgrade_cmd(
 
     async def _run() -> None:
         container = await _ensure_container(ctx)
-        assert container.package_watch is not None
-        task = await container.package_watch.trigger_upgrade_session(
+        pw = _require_package_watch(container)
+        task = await pw.trigger_upgrade_session(
             package_name,
             target_version=target_version,
         )
@@ -1958,8 +1944,8 @@ def packages_cve_check_cmd(ctx: click.Context, as_json: bool) -> None:
 
     async def _run() -> None:
         container = await _ensure_container(ctx)
-        assert container.package_watch is not None
-        run = await container.package_watch.run_cve_scan(trigger="cli")
+        pw = _require_package_watch(container)
+        run = await pw.run_cve_scan(trigger="cli")
         cves = await container.storage.list_package_cves()
         if as_json:
             click.echo(
@@ -1970,29 +1956,11 @@ def packages_cve_check_cmd(ctx: click.Context, as_json: bool) -> None:
             )
             return
 
-        from rich.table import Table
-
         console = _console()
         console.print(f"[bold]{run.summary}[/bold]")
         active = [c for c in cves if c.status != "resolved"]
         if active:
-            table = Table(title="Package CVEs")
-            table.add_column("CVE")
-            table.add_column("Package")
-            table.add_column("Severity")
-            table.add_column("Installed")
-            table.add_column("Fixed")
-            table.add_column("Status")
-            for c in active:
-                table.add_row(
-                    c.cve_id,
-                    c.package_name,
-                    c.severity,
-                    c.installed_version or "-",
-                    c.fixed_version or "-",
-                    str(c.status),
-                )
-            console.print(table)
+            console.print(render_package_cves_table(active))
 
     asyncio.run(_run())
 
@@ -2010,8 +1978,8 @@ def packages_patch_cve_cmd(
 
     async def _run() -> None:
         container = await _ensure_container(ctx)
-        assert container.package_watch is not None
-        task = await container.package_watch.trigger_patch_cve_session(
+        pw = _require_package_watch(container)
+        task = await pw.trigger_patch_cve_session(
             package_name, cve_id
         )
         _console().print(
