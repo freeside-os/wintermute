@@ -7,6 +7,30 @@ on:
     branches: [ main ]
 
 jobs:
+  static-checks:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: lint
+            command: uv run ruff check app tests
+          - name: type-check
+            command: uv run ty check app tests
+    name: ${{ matrix.name }}
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install uv
+      uses: astral-sh/setup-uv@v5
+    - name: "Set up Python"
+      uses: actions/setup-python@v5
+      with:
+        python-version-file: "pyproject.toml"
+    - name: Install the project
+      run: uv sync --all-extras --dev
+    - name: Run static check
+      run: ${{ matrix.command }}
+
   test:
     runs-on: ubuntu-latest
     steps:
