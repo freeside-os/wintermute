@@ -50,10 +50,6 @@ def render_markdown(value: Any) -> Markup:
     return Markup(_markdown().render(text))
 
 
-def pygments_css(selector: str = ".wm-md pre", style: str = "monokai") -> str:
-    return HtmlFormatter(style=style).get_style_defs(selector)
-
-
 # ---------------------------------------------------------------------------
 # Unified diff parsing
 # ---------------------------------------------------------------------------

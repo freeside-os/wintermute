@@ -941,6 +941,18 @@ async def test_web_screenshot_attachments_ui(tmp_path: Path) -> None:
         assert f'<img src="/api/sessions/{task_id}/attachments/{init_att_id}"' in chat_log_html
         assert "initial.png" in chat_log_html
 
+        # Download attachment endpoint: 200 bytes + Content-Type, 404 missing, 400 invalid ID
+        dl_ok = await client.get(f"/api/sessions/{task_id}/attachments/{init_att_id}")
+        assert dl_ok.status == 200
+        assert dl_ok.headers.get_first(b"content-type") == b"image/png"
+        assert await dl_ok.read() == png_bytes
+
+        dl_missing = await client.get(f"/api/sessions/{task_id}/attachments/att_missing")
+        assert dl_missing.status == 404
+
+        dl_bad = await client.get(f"/api/sessions/{task_id}/attachments/..%2Fbad")
+        assert dl_bad.status == 400
+
         # 3. End-to-end multipart POST to /api/sessions/{task_id}/messages with HX-Request: true
         #    and empty content (image-only message) returns rendered HTML containing the thumbnail
         await container.storage.upsert_task(
@@ -1847,5 +1859,89 @@ async def test_web_approve_session_and_diff_panel_modes(
         assert 'data-task-status="COMPLETED"' in done_diff_html
         assert "Approve, Push &amp; Create PR" not in done_diff_html
         assert "https://github.com/freeside-os/docs/pull/777" in done_diff_html
+    finally:
+        await app.stop()
+
+
+@pytest.mark.asyncio
+async def test_web_approve_json_and_plan_review_htmx_edges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.domain.models import Task, TaskStatus
+    from tests.helpers import DEFAULT_TOML_PATH, fake_just_dump
+
+    cfg = load_config(workspace_root=tmp_path, default_toml_path=DEFAULT_TOML_PATH)
+    container = build_container(
+        config=cfg,
+        dump_provider=fake_just_dump,
+    )
+    app = create_app(
+        container=container,
+        sync_pricing=False,
+        enable_telemetry_middleware=False,
+        start_scheduler=True,
+    )
+    await app.start()
+    try:
+        client = TestClient(app)
+        csrf = await _get_csrf_headers(client)
+        hx = {**csrf, "HX-Request": "true"}
+
+        # Approve 400/404
+        assert (await client.post("/api/sessions/..%2Fbad/approve", headers=csrf)).status == 400
+        assert (await client.post("/api/sessions/session_missing/approve", headers=csrf)).status == 404
+
+        # Approve JSON 200
+        ready = Task(
+            id="session_json_approve",
+            title="JSON approve",
+            prompt="edit",
+            status=TaskStatus.READY_FOR_REVIEW,
+            branch_name="wintermute/session_json_approve",
+        )
+        await container.storage.upsert_task(ready)
+
+        async def _fake_approve(tid: str) -> Task:
+            t = await container.storage.get_task(tid)
+            assert t is not None
+            t.status = TaskStatus.COMPLETED
+            await container.storage.upsert_task(t)
+            return t
+
+        monkeypatch.setattr(container.session_runner, "approve_session", _fake_approve)
+        r_ok = await client.post(
+            f"/api/sessions/{ready.id}/approve",
+            content=JSONContent({}),
+            headers=csrf,
+        )
+        assert r_ok.status == 200
+        assert (await r_ok.json())["session"]["status"] == "COMPLETED"
+
+        # Plan review HTMX + 404/409
+        assert (await client.post("/api/sessions/session_missing/plan/approve", headers=hx)).status == 404
+        assert (
+            await client.post(
+                f"/api/sessions/{ready.id}/plan/request-changes",
+                content=JSONContent({"feedback": "fix"}),
+                headers=hx,
+            )
+        ).status == 409
+
+        plan_task = Task(
+            id="session_plan_hx",
+            title="Plan HX",
+            prompt="plan",
+            status=TaskStatus.WAITING_FOR_INPUT,
+            plan_mode=True,
+            plan_markdown="## Plan\n- step 1",
+        )
+        await container.storage.upsert_task(plan_task)
+        r_plan_ok = await client.post(
+            f"/api/sessions/{plan_task.id}/plan/approve",
+            content=JSONContent({"approve_choice": "Approve plan", "comments": "go"}),
+            headers=hx,
+        )
+        assert r_plan_ok.status == 200
+        assert 'id="session-chat"' in await r_plan_ok.text()
     finally:
         await app.stop()

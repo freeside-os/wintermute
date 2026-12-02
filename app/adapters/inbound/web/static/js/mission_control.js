@@ -1,6 +1,14 @@
 (function () {
   "use strict";
 
+  const WM_CONFIG = {
+    TOAST_DURATION_MS: 6000,
+    POLL_INTERVAL_MS: 5000,
+    CHAT_MIN_WIDTH_PX: 320,
+    CHAT_RESERVED_WIDTH_PX: 520,
+    CHAT_MAX_VIEWPORT_RATIO: 0.7,
+  };
+
   // ---------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------
@@ -53,7 +61,7 @@
     el.className = "wm-toast wm-tone-" + (tone || "err");
     el.textContent = message;
     host.appendChild(el);
-    setTimeout(() => el.remove(), 6000);
+    setTimeout(() => el.remove(), WM_CONFIG.TOAST_DURATION_MS);
   }
 
   // ---------------------------------------------------------------------------
@@ -600,14 +608,15 @@
               this.applyChatWidth(this.clampChatWidth(savedWidth));
             }
           } catch (_e) { /* storage disabled */ }
-          window.addEventListener("resize", () => {
+          this._onResize = () => {
             try {
               const savedWidth = parseFloat(localStorage.getItem(chatWidthKey) || "");
               if (Number.isFinite(savedWidth) && savedWidth > 0) {
                 this.applyChatWidth(this.clampChatWidth(savedWidth));
               }
             } catch (_e) { /* ignore */ }
-          });
+          };
+          window.addEventListener("resize", this._onResize);
           const hash = (location.hash.match(/wu=([\w-]+)/) || [])[1];
           let saved = null;
           try { saved = localStorage.getItem(storeKey); } catch (_e) { /* storage disabled */ }
@@ -618,12 +627,22 @@
             maybeAutoOpenReport();
           });
           // Safety-net poll for cross-process / missed-SSE state transitions while visible.
-          setInterval(() => {
+          this._pollTimer = setInterval(() => {
             if (!document.hidden && sessionId() === opts.taskId) {
               pendingChat = true;
               refreshPanels();
             }
-          }, 5000);
+          }, WM_CONFIG.POLL_INTERVAL_MS);
+        },
+        destroy() {
+          if (this._onResize) {
+            window.removeEventListener("resize", this._onResize);
+            this._onResize = null;
+          }
+          if (this._pollTimer) {
+            clearInterval(this._pollTimer);
+            this._pollTimer = null;
+          }
         },
         sessionBodyEl() {
           return this.$refs.sessionBody || this.$el.querySelector(".wm-session-body");
@@ -631,8 +650,14 @@
         clampChatWidth(px) {
           const body = this.sessionBodyEl();
           const containerWidth = (body && body.getBoundingClientRect().width) || window.innerWidth;
-          const maxW = Math.max(320, Math.min(window.innerWidth * 0.7, containerWidth - 520));
-          return Math.round(Math.max(320, Math.min(maxW, px)));
+          const maxW = Math.max(
+            WM_CONFIG.CHAT_MIN_WIDTH_PX,
+            Math.min(
+              window.innerWidth * WM_CONFIG.CHAT_MAX_VIEWPORT_RATIO,
+              containerWidth - WM_CONFIG.CHAT_RESERVED_WIDTH_PX
+            )
+          );
+          return Math.round(Math.max(WM_CONFIG.CHAT_MIN_WIDTH_PX, Math.min(maxW, px)));
         },
         applyChatWidth(px) {
           const body = this.sessionBodyEl();
@@ -724,13 +749,20 @@
           const lines = this.$el.querySelectorAll(".wm-event-line");
           this.total = lines.length;
           this.errors = this.$el.querySelectorAll(".wm-ev-error").length;
-          document.addEventListener("wm:event", (e) => {
+          this._onWmEvent = (e) => {
             this.total += 1;
             if (e.detail.cat === "error") {
               this.errors += 1;
               this.$el.open = true; // errors pop the drawer
             }
-          });
+          };
+          document.addEventListener("wm:event", this._onWmEvent);
+        },
+        destroy() {
+          if (this._onWmEvent) {
+            document.removeEventListener("wm:event", this._onWmEvent);
+            this._onWmEvent = null;
+          }
         },
         toggle(id) {
           this.hidden[id] = !this.hidden[id];
@@ -885,6 +917,89 @@
   // ---------------------------------------------------------------------------
   // Inline diff review comments (persisted per session, batch-submitted)
   // ---------------------------------------------------------------------------
+  function createReviewStore(keyPrefix) {
+    return {
+      key(id) {
+        return keyPrefix + id;
+      },
+      load(id) {
+        if (!id) return [];
+        try {
+          const raw = localStorage.getItem(this.key(id));
+          const arr = raw ? JSON.parse(raw) : [];
+          return Array.isArray(arr) ? arr : [];
+        } catch (_e) {
+          return [];
+        }
+      },
+      save(id, list) {
+        if (!id) return;
+        try {
+          if (list.length) localStorage.setItem(this.key(id), JSON.stringify(list));
+          else localStorage.removeItem(this.key(id));
+        } catch (_e) { /* storage disabled */ }
+      },
+    };
+  }
+
+  function createReviewCard({ id, labelText, bodyText, idAttr, editAttr, removeAttr }) {
+    const card = document.createElement("div");
+    card.className = "wm-dc-card";
+    card.dataset[idAttr] = id;
+
+    const head = document.createElement("div");
+    head.className = "wm-dc-card-head";
+    const loc = document.createElement("span");
+    loc.className = "wm-mono";
+    loc.textContent = labelText;
+    const btns = document.createElement("span");
+    btns.className = "wm-dc-actions";
+
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "wm-btn-ghost wm-btn-sm";
+    editBtn.textContent = "Edit";
+    editBtn.dataset[editAttr] = id;
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "wm-btn-ghost wm-btn-sm";
+    delBtn.textContent = "Remove";
+    delBtn.dataset[removeAttr] = id;
+
+    btns.append(editBtn, delBtn);
+    head.append(loc, btns);
+
+    const body = document.createElement("div");
+    body.className = "wm-dc-card-body";
+    body.textContent = bodyText;
+
+    card.append(head, body);
+    return card;
+  }
+
+  async function postReviewFeedback({ url, payload, fallbackErr }) {
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CSRF-Token": getCsrfToken(),
+      },
+      body: JSON.stringify(payload),
+    });
+    if (!resp.ok) {
+      let errMsg = fallbackErr + " (" + resp.status + ")";
+      try {
+        const errJson = await resp.json();
+        if (errJson && errJson.error) errMsg = errJson.error;
+      } catch (_e) { /* non-JSON */ }
+      toast(errMsg, "err");
+      return false;
+    }
+    return true;
+  }
+
+  const diffStore = createReviewStore("wm:diff-comments:");
   const DiffReview = {
     panel() {
       return document.getElementById("diff-review-panel");
@@ -893,26 +1008,9 @@
       const p = this.panel();
       return p ? p.getAttribute("data-diff-review") : null;
     },
-    key(id) {
-      return "wm:diff-comments:" + id;
-    },
-    load(id) {
-      if (!id) return [];
-      try {
-        const raw = localStorage.getItem(this.key(id));
-        const arr = raw ? JSON.parse(raw) : [];
-        return Array.isArray(arr) ? arr : [];
-      } catch (_e) {
-        return [];
-      }
-    },
-    save(id, list) {
-      if (!id) return;
-      try {
-        if (list.length) localStorage.setItem(this.key(id), JSON.stringify(list));
-        else localStorage.removeItem(this.key(id));
-      } catch (_e) { /* storage disabled */ }
-    },
+    key: diffStore.key,
+    load: diffStore.load,
+    save: diffStore.save,
     locLabel(c) {
       const path = c.repo ? c.repo + "/" + c.file : c.file;
       return c.line ? path + ":" + c.line : path;
@@ -932,39 +1030,14 @@
       return null;
     },
     makeCard(c) {
-      const card = document.createElement("div");
-      card.className = "wm-dc-card";
-      card.dataset.dcId = c.id;
-
-      const head = document.createElement("div");
-      head.className = "wm-dc-card-head";
-      const loc = document.createElement("span");
-      loc.className = "wm-mono";
-      loc.textContent = this.locLabel(c) + (c.side === "old" ? " (removed)" : "");
-      const btns = document.createElement("span");
-      btns.className = "wm-dc-actions";
-
-      const editBtn = document.createElement("button");
-      editBtn.type = "button";
-      editBtn.className = "wm-btn-ghost wm-btn-sm";
-      editBtn.textContent = "Edit";
-      editBtn.dataset.dcEdit = c.id;
-
-      const delBtn = document.createElement("button");
-      delBtn.type = "button";
-      delBtn.className = "wm-btn-ghost wm-btn-sm";
-      delBtn.textContent = "Remove";
-      delBtn.dataset.dcRemove = c.id;
-
-      btns.append(editBtn, delBtn);
-      head.append(loc, btns);
-
-      const body = document.createElement("div");
-      body.className = "wm-dc-card-body";
-      body.textContent = c.body;
-
-      card.append(head, body);
-      return card;
+      return createReviewCard({
+        id: c.id,
+        labelText: this.locLabel(c) + (c.side === "old" ? " (removed)" : ""),
+        bodyText: c.body,
+        idAttr: "dcId",
+        editAttr: "dcEdit",
+        removeAttr: "dcRemove",
+      });
     },
     hydrate() {
       const panel = this.panel();
@@ -1123,23 +1196,12 @@
       btn.disabled = true;
       btn.textContent = "Submitting…";
       try {
-        const resp = await fetch("/api/sessions/" + encodeURIComponent(id) + "/request-changes", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-CSRF-Token": getCsrfToken(),
-          },
-          body: JSON.stringify({ feedback: feedback }),
+        const ok = await postReviewFeedback({
+          url: "/api/sessions/" + encodeURIComponent(id) + "/request-changes",
+          payload: { feedback: feedback },
+          fallbackErr: "Failed to submit review",
         });
-        if (!resp.ok) {
-          let errMsg = "Failed to submit review (" + resp.status + ")";
-          try {
-            const errJson = await resp.json();
-            if (errJson && errJson.error) errMsg = errJson.error;
-          } catch (_e) { /* non-JSON */ }
-          toast(errMsg, "err");
-          return;
-        }
+        if (!ok) return;
         const n = list.length;
         this.save(id, []);
         if (noteInput) noteInput.value = "";
@@ -1214,6 +1276,7 @@
   // ---------------------------------------------------------------------------
   // Inline plan review comments (persisted per session, batch-submitted)
   // ---------------------------------------------------------------------------
+  const planStore = createReviewStore("wm:plan-comments:");
   const PlanReview = {
     container() {
       return document.getElementById("wm-plan-review-content");
@@ -1222,26 +1285,9 @@
       const c = this.container();
       return c ? c.getAttribute("data-plan-review") : null;
     },
-    key(id) {
-      return "wm:plan-comments:" + id;
-    },
-    load(id) {
-      if (!id) return [];
-      try {
-        const raw = localStorage.getItem(this.key(id));
-        const arr = raw ? JSON.parse(raw) : [];
-        return Array.isArray(arr) ? arr : [];
-      } catch (_e) {
-        return [];
-      }
-    },
-    save(id, list) {
-      if (!id) return;
-      try {
-        if (list.length) localStorage.setItem(this.key(id), JSON.stringify(list));
-        else localStorage.removeItem(this.key(id));
-      } catch (_e) { /* storage disabled */ }
-    },
+    key: planStore.key,
+    load: planStore.load,
+    save: planStore.save,
     blocks(root) {
       if (!root) return [];
       return Array.from(root.querySelectorAll("h2, h3, p, li, pre")).filter(
@@ -1492,23 +1538,12 @@
         btn.textContent = "Submitting…";
       }
       try {
-        const resp = await fetch("/api/sessions/" + encodeURIComponent(id) + "/plan/request-changes", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-CSRF-Token": getCsrfToken(),
-          },
-          body: JSON.stringify({ feedback: feedback }),
+        const ok = await postReviewFeedback({
+          url: "/api/sessions/" + encodeURIComponent(id) + "/plan/request-changes",
+          payload: { feedback: feedback },
+          fallbackErr: "Failed to request plan changes",
         });
-        if (!resp.ok) {
-          let errMsg = "Failed to request plan changes (" + resp.status + ")";
-          try {
-            const errJson = await resp.json();
-            if (errJson && errJson.error) errMsg = errJson.error;
-          } catch (_e) { /* non-JSON */ }
-          toast(errMsg, "err");
-          return;
-        }
+        if (!ok) return;
         this.save(id, []);
         if (noteInput) noteInput.value = "";
         this.hydrate();
@@ -1604,11 +1639,6 @@
     close() {
       if (!this.dialog || !this.dialog.open) return;
       this.dialog.close();
-    },
-    toggle() {
-      if (!this.dialog) return;
-      if (this.dialog.open) this.close();
-      else this.open();
     },
   };
 

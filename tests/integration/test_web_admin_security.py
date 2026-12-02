@@ -308,5 +308,16 @@ async def test_web_security_auth_csrf_traversal_and_non_loopback_guard(tmp_path:
             },
         )
         assert good_browser.status == 201
+
+        # POST /logout clears auth cookie and redirects to /login
+        logout_resp = await client.post(
+            "/logout",
+            headers={
+                "X-CSRF-Token": csrf_val,
+                "Cookie": f"wintermute_auth={auth_cookie}; wintermute_csrf={csrf_val}",
+            },
+        )
+        assert logout_resp.status in {302, 303}
+        assert logout_resp.cookies["wintermute_auth"].value == ""
     finally:
         await app.stop()

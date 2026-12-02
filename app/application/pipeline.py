@@ -29,7 +29,9 @@ from app.bootstrap.telemetry import (
     telemetry_context,
     wintermute_metrics,
 )
+from app.domain.dag import has_dirty_files_in_diff
 from app.domain.models import (
+    HALT_STOP_REASONS,
     AgentRole,
     Attachment,
     PipelineTemplate,
@@ -57,17 +59,10 @@ try:
 except ImportError:
     ReviewVerdict = None  # type: ignore[assignment,misc]
 
-_HALT_STOP_REASONS = frozenset(
-    {
-        "MAX_MODEL_CALLS_EXCEEDED",
-        "MAX_TOOL_CALLS_EXCEEDED",
-        "MAX_INPUT_TOKENS_EXCEEDED",
-        "MAX_OUTPUT_TOKENS_EXCEEDED",
-        "MAX_TOTAL_TOKENS_EXCEEDED",
-        "QUOTA_EXHAUSTED",
-        "CANCELLED",
-    }
-)
+_HALT_STOP_REASONS = HALT_STOP_REASONS
+_PKG_LOGS_VALIDATOR = "pkg::logs"
+_MISSING_RECIPE_MARKER = "not found in justfiles"
+_WRITE_TESTS_STAGE_NAME = "write_tests"
 
 
 @dataclass(slots=True)
@@ -108,49 +103,7 @@ def _is_test_file_path(rel_path: str) -> bool:
     return False
 
 
-def _has_dirty_files_in_diff(
-    diff_text: str, *, domain: str, target: str | None
-) -> bool:
-    """Return True when `WorktreePort.get_git_diff()` reports uncommitted files for `(domain, target)`."""
-    if not diff_text or not diff_text.strip():
-        return False
-    current_repo: str | None = None
-    in_diff_body = False
-    clean_pkg: str | None = None
-    if domain == "packages" and target:
-        cand = target.strip().strip("/").removeprefix("packages/").strip("/")
-        for suffix in ("/package.manifest", "/package.justfile", "/README.md"):
-            if cand.endswith(suffix):
-                cand = cand[: -len(suffix)].strip("/")
-        clean_pkg = cand or None
-
-    for raw_line in diff_text.splitlines():
-        stripped = raw_line.strip()
-        if stripped.startswith("=== ") and stripped.endswith(" ==="):
-            current_repo = stripped[4:-4].strip()
-            in_diff_body = False
-            continue
-        if current_repo != domain:
-            continue
-        if raw_line.startswith("diff --git "):
-            in_diff_body = True
-            if clean_pkg is None:
-                return True
-            if f" a/{clean_pkg}/" in raw_line or f" b/{clean_pkg}/" in raw_line:
-                return True
-            continue
-        if in_diff_body or not stripped:
-            continue
-        if len(raw_line) > 3 and raw_line[2] == " ":
-            rel_path = raw_line[3:].strip()
-            if " -> " in rel_path:
-                rel_path = rel_path.split(" -> ", 1)[1].strip()
-            rel_path = rel_path.strip('"')
-            if not rel_path:
-                continue
-            if clean_pkg is None or rel_path == clean_pkg or rel_path.startswith(f"{clean_pkg}/"):
-                return True
-    return False
+_has_dirty_files_in_diff = has_dirty_files_in_diff
 
 
 def _summarize_gate_failure(gate_report: str, max_chars: int = 200) -> str:
@@ -345,19 +298,36 @@ class WorkUnitPipelineEngine:
 
         if stage.attach_build_logs and work_unit.domain == "packages" and work_unit.target:
             _, logs_output = await self.just_tools.run_validator(
-                "pkg::logs",
+                _PKG_LOGS_VALIDATOR,
                 task_id=task.id,
                 domain=work_unit.domain,
                 target=work_unit.target,
             )
             cleaned_logs = logs_output.strip()
-            if cleaned_logs and "not found in justfiles" not in cleaned_logs:
+            if cleaned_logs and _MISSING_RECIPE_MARKER not in cleaned_logs:
                 compacted_logs = compact_command_output(cleaned_logs, max_chars=12_000)
                 sections.append(
                     f"Extracted Package Build Logs ({work_unit.target}):\n{compacted_logs}"
                 )
 
         return "\n\n".join(sections)
+
+    @staticmethod
+    def _set_stage_span_attributes(
+        span: Any,
+        task_id: str,
+        work_unit: WorkUnit,
+        stage: StageSpec,
+        *,
+        role: AgentRole | None = None,
+    ) -> None:
+        span.set_attribute("wintermute.task_id", task_id)
+        span.set_attribute("wintermute.work_unit_id", work_unit.id)
+        span.set_attribute("wintermute.stage", stage.name)
+        span.set_attribute("wintermute.stage.kind", stage.kind.value)
+        if role is not None:
+            span.set_attribute("wintermute.role", role.value)
+        span.set_attribute("wintermute.domain", work_unit.domain)
 
     async def execute_work_unit(
         self,
@@ -676,12 +646,9 @@ class WorkUnitPipelineEngine:
                 run_id = new_id("run")
                 run_started_at = utcnow_iso()
                 with telemetry_context(session_id=task.id, agent=role.value), tracer.start_as_current_span("wintermute.stage") as stage_span:
-                    stage_span.set_attribute("wintermute.task_id", task.id)
-                    stage_span.set_attribute("wintermute.work_unit_id", work_unit.id)
-                    stage_span.set_attribute("wintermute.stage", stage.name)
-                    stage_span.set_attribute("wintermute.stage.kind", stage.kind.value)
-                    stage_span.set_attribute("wintermute.role", role.value)
-                    stage_span.set_attribute("wintermute.domain", work_unit.domain)
+                    self._set_stage_span_attributes(
+                        stage_span, task.id, work_unit, stage, role=role
+                    )
                     stage_t0 = time.perf_counter()
                     wt_env = {
                         "STRAYLIGHT_PACKAGES_ROOT": str(Path(wt_info.root_path) / "packages"),
@@ -977,11 +944,7 @@ class WorkUnitPipelineEngine:
                 all_passed = True
                 combined_outputs: list[str] = []
                 with tracer.start_as_current_span("wintermute.stage") as gate_span:
-                    gate_span.set_attribute("wintermute.task_id", task.id)
-                    gate_span.set_attribute("wintermute.work_unit_id", work_unit.id)
-                    gate_span.set_attribute("wintermute.stage", stage.name)
-                    gate_span.set_attribute("wintermute.stage.kind", stage.kind.value)
-                    gate_span.set_attribute("wintermute.domain", work_unit.domain)
+                    self._set_stage_span_attributes(gate_span, task.id, work_unit, stage)
                     gate_span.set_attribute("wintermute.validators", ",".join(validators))
                     gate_t0 = time.perf_counter()
                     for validator in validators:
@@ -1066,11 +1029,7 @@ class WorkUnitPipelineEngine:
 
             if stage.kind == StageKind.COMMIT:
                 with tracer.start_as_current_span("wintermute.stage") as commit_span:
-                    commit_span.set_attribute("wintermute.task_id", task.id)
-                    commit_span.set_attribute("wintermute.work_unit_id", work_unit.id)
-                    commit_span.set_attribute("wintermute.stage", stage.name)
-                    commit_span.set_attribute("wintermute.stage.kind", stage.kind.value)
-                    commit_span.set_attribute("wintermute.domain", work_unit.domain)
+                    self._set_stage_span_attributes(commit_span, task.id, work_unit, stage)
                     commit_t0 = time.perf_counter()
                     if work_unit.last_file_modified_at > work_unit.last_gate_passed_at:
                         wintermute_metrics.record_stage(

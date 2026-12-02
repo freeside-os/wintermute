@@ -245,5 +245,9 @@ async def test_web_packages_page_check_ignore_and_upgrade(tmp_path: Path) -> Non
         assert cve_patch.status == 201
         cve_patch_json = await cve_patch.json()
         assert cve_patch_json["task_id"].startswith("session_")
+
+        grp_up = await client.post("/api/packages/groups/core/upgrade", headers=headers)
+        assert grp_up.status == 201
+        assert (await grp_up.json())["task_id"].startswith("session_")
     finally:
         await app.stop()

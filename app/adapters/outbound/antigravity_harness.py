@@ -38,6 +38,96 @@ from app.domain.cost import TokenUsage
 from app.domain.models import AgentRole, Attachment, Task, WorkUnit
 
 TurnRunner = Callable[[dict[str, Any]], Awaitable[StageTurnResult]]
+_logger = logging.getLogger(__name__)
+_TOOL_ERROR_MAX_LEN = 140
+
+
+def _record_tool_outcome(
+    *,
+    call_id: Any,
+    tool_name: str,
+    err: Any,
+    role: str,
+    pending_calls: dict[str, tuple[str, str, float]],
+    recorded_call_ids: set[str],
+    event_callback: EventCallback | None = None,
+    span: Any = None,
+    loop_detector: Any = None,
+    res_failed: bool = False,
+) -> bool:
+    """Record metrics, loop-detector state, span event, and event callback for one tool completion.
+
+    Returns False if `call_id` was already recorded (caller should skip).
+    """
+    call_key = str(call_id) if call_id else ""
+    if call_key and call_key in recorded_call_ids:
+        return False
+    if call_key:
+        recorded_call_ids.add(call_key)
+    if call_key and call_key in pending_calls:
+        recorded_name, args_summary, started_at = pending_calls.pop(call_key)
+        tool_name = recorded_name
+        duration_ms: float | None = (time.perf_counter() - started_at) * 1000.0
+    else:
+        args_summary = ""
+        duration_ms = None
+
+    if loop_detector is not None:
+        loop_detector.record_outcome(tool_name, failed=bool(err or res_failed))
+
+    wintermute_metrics.record_tool_call(
+        tool=tool_name,
+        role=role,
+        status="error" if err else "ok",
+        duration_ms=duration_ms,
+    )
+    if err:
+        compact_err = _compact_text(err if isinstance(err, str) else str(err), max_len=_TOOL_ERROR_MAX_LEN)
+        cur_span = span if span is not None else trace.get_current_span()
+        if cur_span.is_recording():
+            cur_span.add_event(
+                "tool.failed",
+                {
+                    "tool.name": tool_name,
+                    "tool.args": args_summary,
+                    "tool.error": compact_err,
+                    "role": role,
+                },
+            )
+        if event_callback is not None:
+            event_callback(
+                "TOOL_CALL_FAILED",
+                {
+                    "tool": tool_name,
+                    "args": args_summary,
+                    "error": compact_err,
+                    "role": role,
+                },
+            )
+    return True
+
+
+def _record_turn_telemetry(
+    span: Any,
+    *,
+    usage: TokenUsage,
+    stop_reason: str,
+    role: str,
+    model_id: str,
+    duration_ms: float,
+) -> None:
+    span.set_attribute("gen_ai.usage.input_tokens", usage.prompt_tokens)
+    span.set_attribute("gen_ai.usage.cached_tokens", usage.cached_tokens)
+    span.set_attribute("gen_ai.usage.output_tokens", usage.candidate_tokens)
+    span.set_attribute("gen_ai.usage.thoughts_tokens", usage.thoughts_tokens)
+    span.set_attribute("gen_ai.usage.total_tokens", usage.total_tokens)
+    span.set_attribute("wintermute.turn.stop_reason", stop_reason)
+    wintermute_metrics.record_agent_turn(
+        role=role,
+        model_id=model_id,
+        stop_reason=stop_reason,
+        duration_ms=duration_ms,
+    )
 
 
 def build_attachment_prompt_and_media(
@@ -120,7 +210,6 @@ _BLOCKED_RAW_COMMANDS = (
     "docker build",
 )
 _CONVERSATION_ID_RE = re.compile(r"^[a-zA-Z0-9-]+$")
-_logger = logging.getLogger(__name__)
 _LOOP_EXEMPT_TOOLS = frozenset({"get_work_unit_status", "list_directory"})
 
 
@@ -634,47 +723,16 @@ async def stream_chat_response(
                     {"tool": tool_name, "args": args_summary, "role": role},
                 )
         elif isinstance(chunk, types.ToolResult):
-            call_id = getattr(chunk, "id", None)
-            if call_id and str(call_id) in active_recorded:
-                continue
-            if call_id:
-                active_recorded.add(str(call_id))
-            if call_id and str(call_id) in active_pending:
-                tool_name, args_summary, started_at = active_pending.pop(str(call_id))
-                duration_ms = (time.perf_counter() - started_at) * 1000.0
-            else:
-                tool_name = str(getattr(chunk, "name", "unknown"))
-                args_summary = ""
-                duration_ms = None
-            err = getattr(chunk, "error", None)
-            wintermute_metrics.record_tool_call(
-                tool=tool_name,
+            _record_tool_outcome(
+                call_id=getattr(chunk, "id", None),
+                tool_name=str(getattr(chunk, "name", "unknown")),
+                err=getattr(chunk, "error", None),
                 role=role,
-                status="error" if err else "ok",
-                duration_ms=duration_ms,
+                pending_calls=active_pending,
+                recorded_call_ids=active_recorded,
+                event_callback=event_callback,
+                span=active_span,
             )
-            if err:
-                compact_err = _compact_text(err, max_len=140)
-                if active_span.is_recording():
-                    active_span.add_event(
-                        "tool.failed",
-                        {
-                            "tool.name": tool_name,
-                            "tool.args": args_summary,
-                            "tool.error": compact_err,
-                            "role": role,
-                        },
-                    )
-                if event_callback is not None:
-                    event_callback(
-                        "TOOL_CALL_FAILED",
-                        {
-                            "tool": tool_name,
-                            "args": args_summary,
-                            "error": compact_err,
-                            "role": role,
-                        },
-                    )
 
     return "".join(all_text_parts)
 
@@ -693,6 +751,24 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
 
     def uncancel_task(self, task_id: str) -> None:
         self._cancelled_tasks.discard(task_id)
+
+    def _resolve_skill_paths(self, skill_names: Sequence[str]) -> list[str]:
+        return sorted(
+            str(skill.path.parent)
+            for s_name in skill_names
+            if (skill := self.config.resolve_skill(s_name)) is not None
+            and skill.path is not None
+            and skill.path.parent.exists()
+        )
+
+    @staticmethod
+    def _researcher_approval_policy(policy_mod: Any, tool_name: str, handler: Any) -> Any:
+        return policy_mod.ask_user(
+            tool_name,
+            handler=handler,
+            name="researcher_approve_run_command",
+            reason="Researcher command execution always requires user approval.",
+        )
 
     def build_sdk_agent_config(
         self,
@@ -733,13 +809,7 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
             if sname and sname not in seen_skills and sname not in excluded_skills:
                 seen_skills.add(sname)
                 combined_skills.append(sname)
-        skills_paths = sorted(
-            str(skill.path.parent)
-            for skill_name in combined_skills
-            if (skill := self.config.resolve_skill(skill_name)) is not None
-            and skill.path is not None
-            and skill.path.parent.exists()
-        )
+        skills_paths = self._resolve_skill_paths(combined_skills)
         system_instructions = self.config.resolve_agent_instructions(role.value)
         effective_read_only = read_only or role_cfg.read_only
         filtered_tools = sorted(
@@ -824,13 +894,7 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                     agent_behavior=types.AgentBehavior.AUTONOMOUS,
                     run_command_config=types.RunCommandConfig(enable_sandbox=True),
                 )
-                sub_skills_paths = sorted(
-                    str(skill.path.parent)
-                    for s_name in sub_role.skills
-                    if (skill := self.config.resolve_skill(s_name)) is not None
-                    and skill.path is not None
-                    and skill.path.parent.exists()
-                )
+                sub_skills_paths = self._resolve_skill_paths(sub_role.skills)
                 sub_skills_cfg = (
                     types.SubagentOverrideSkillsConfig(skills_paths=sub_skills_paths)
                     if sub_skills_paths
@@ -990,11 +1054,8 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
             if bname not in denied_names and bname not in allowed_names:
                 if researcher_gated_run_cmd and bt == types.BuiltinTools.RUN_COMMAND:
                     policies.append(
-                        policy.ask_user(
-                            bname,
-                            handler=_approve_researcher_run_command,
-                            name="researcher_approve_run_command",
-                            reason="Researcher command execution always requires user approval.",
+                        self._researcher_approval_policy(
+                            policy, bname, _approve_researcher_run_command
                         )
                     )
                 else:
@@ -1008,11 +1069,8 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
             if sub_allowed not in denied_names and sub_allowed not in allowed_names:
                 if sub_allowed == "run_command" and subagent_gated_run_cmd:
                     policies.append(
-                        policy.ask_user(
-                            sub_allowed,
-                            handler=_approve_researcher_run_command,
-                            name="researcher_approve_run_command",
-                            reason="Researcher command execution always requires user approval.",
+                        self._researcher_approval_policy(
+                            policy, sub_allowed, _approve_researcher_run_command
                         )
                     )
                 else:
@@ -1050,13 +1108,7 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                 tname = getattr(data, "name", "")
                 args = getattr(data, "args", None)
                 if tname in {"edit_file", "create_file"} and isinstance(args, dict):
-                    raw_path = (
-                        args.get("path")
-                        or args.get("file_path")
-                        or args.get("TargetFile")
-                        or args.get("target_file")
-                        or ""
-                    )
+                    raw_path = _first_present(args, _PATH_ARG_KEYS) or ""
                     if raw_path:
                         rejection = await pre_write_callback(str(raw_path))
                         if rejection:
@@ -1108,95 +1160,36 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
 
         @hooks.post_tool_call
         async def _on_post_tool_call(data: Any) -> None:
-            call_id = getattr(data, "id", None)
-            if call_id and str(call_id) in recorded_call_ids:
-                return
-            if call_id:
-                recorded_call_ids.add(str(call_id))
-            if call_id and str(call_id) in pending_calls:
-                tool_name, args_summary, started_at = pending_calls.pop(str(call_id))
-                duration_ms: float | None = (time.perf_counter() - started_at) * 1000.0
-            else:
-                tool_name = str(getattr(data, "name", "unknown"))
-                args_summary = ""
-                duration_ms = None
-            err = getattr(data, "error", None)
             raw_res = getattr(data, "result", None)
             res_failed = isinstance(raw_res, str) and raw_res.lstrip().startswith("[FAILED]")
-            loop_detector.record_outcome(tool_name, failed=bool(err or res_failed))
-            wintermute_metrics.record_tool_call(
-                tool=tool_name,
+            _record_tool_outcome(
+                call_id=getattr(data, "id", None),
+                tool_name=str(getattr(data, "name", "unknown")),
+                err=getattr(data, "error", None),
                 role=role.value,
-                status="error" if err else "ok",
-                duration_ms=duration_ms,
+                pending_calls=pending_calls,
+                recorded_call_ids=recorded_call_ids,
+                event_callback=event_callback,
+                loop_detector=loop_detector,
+                res_failed=res_failed,
             )
-            if err:
-                compact_err = _compact_text(err, max_len=140)
-                cur_span = trace.get_current_span()
-                if cur_span.is_recording():
-                    cur_span.add_event(
-                        "tool.failed",
-                        {
-                            "tool.name": tool_name,
-                            "tool.args": args_summary,
-                            "tool.error": compact_err,
-                            "role": role.value,
-                        },
-                    )
-                if event_callback is not None:
-                    event_callback(
-                        "TOOL_CALL_FAILED",
-                        {
-                            "tool": tool_name,
-                            "args": args_summary,
-                            "error": compact_err,
-                            "role": role.value,
-                        },
-                    )
 
         agent_hooks.append(_on_post_tool_call)
 
         @hooks.on_tool_error
         async def _on_tool_error(data: Exception) -> str | None:
             call_id = getattr(data, "call_id", None)
-            tool_name = str(getattr(data, "tool_name", "unknown"))
-            if call_id and str(call_id) not in recorded_call_ids:
-                recorded_call_ids.add(str(call_id))
-                if str(call_id) in pending_calls:
-                    t_name, args_summary, started_at = pending_calls.pop(str(call_id))
-                    tool_name = t_name
-                    duration_ms: float | None = (time.perf_counter() - started_at) * 1000.0
-                else:
-                    args_summary = ""
-                    duration_ms = None
-                wintermute_metrics.record_tool_call(
-                    tool=tool_name,
+            if call_id:
+                _record_tool_outcome(
+                    call_id=call_id,
+                    tool_name=str(getattr(data, "tool_name", "unknown")),
+                    err=str(data),
                     role=role.value,
-                    status="error",
-                    duration_ms=duration_ms,
+                    pending_calls=pending_calls,
+                    recorded_call_ids=recorded_call_ids,
+                    event_callback=event_callback,
+                    loop_detector=loop_detector,
                 )
-                compact_err = _compact_text(str(data), max_len=140)
-                cur_span = trace.get_current_span()
-                if cur_span.is_recording():
-                    cur_span.add_event(
-                        "tool.failed",
-                        {
-                            "tool.name": tool_name,
-                            "tool.args": args_summary,
-                            "tool.error": compact_err,
-                            "role": role.value,
-                        },
-                    )
-                if event_callback is not None:
-                    event_callback(
-                        "TOOL_CALL_FAILED",
-                        {
-                            "tool": tool_name,
-                            "args": args_summary,
-                            "error": compact_err,
-                            "role": role.value,
-                        },
-                    )
             return None
 
         agent_hooks.append(_on_tool_error)
@@ -1221,8 +1214,6 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                 agent_hooks.extend(_build_otel_hooks(agent_name=role.value))
             except Exception:
                 pass
-
-        enabled_builtin_tools.sort(key=lambda bt: bt.value)
 
         if model_profile.lightweight:
             agent_behavior = types.AgentBehavior.MINIMAL
@@ -1468,16 +1459,12 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                     if not result.conversation_id:
                         result.conversation_id = conversation_id
                     turn_ms = (time.perf_counter() - turn_t0) * 1000.0
-                    span.set_attribute("gen_ai.usage.input_tokens", result.usage.prompt_tokens)
-                    span.set_attribute("gen_ai.usage.cached_tokens", result.usage.cached_tokens)
-                    span.set_attribute("gen_ai.usage.output_tokens", result.usage.candidate_tokens)
-                    span.set_attribute("gen_ai.usage.thoughts_tokens", result.usage.thoughts_tokens)
-                    span.set_attribute("gen_ai.usage.total_tokens", result.usage.total_tokens)
-                    span.set_attribute("wintermute.turn.stop_reason", result.stop_reason)
-                    wintermute_metrics.record_agent_turn(
+                    _record_turn_telemetry(
+                        span,
+                        usage=result.usage,
+                        stop_reason=result.stop_reason,
                         role=role.value,
                         model_id=result.model_id or model_profile.model,
-                        stop_reason=result.stop_reason,
                         duration_ms=turn_ms,
                     )
                     return result
@@ -1577,12 +1564,15 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                     traj_usages = getattr(
                         agent.conversation, "trajectory_usages", None
                     ) or {}
-                    span.set_attribute("gen_ai.usage.input_tokens", usage.prompt_tokens)
-                    span.set_attribute("gen_ai.usage.cached_tokens", usage.cached_tokens)
-                    span.set_attribute("gen_ai.usage.output_tokens", usage.candidate_tokens)
-                    span.set_attribute("gen_ai.usage.thoughts_tokens", usage.thoughts_tokens)
-                    span.set_attribute("gen_ai.usage.total_tokens", usage.total_tokens)
-                    span.set_attribute("wintermute.turn.stop_reason", stop_reason)
+                    turn_ms = (time.perf_counter() - turn_t0) * 1000.0
+                    _record_turn_telemetry(
+                        span,
+                        usage=usage,
+                        stop_reason=stop_reason,
+                        role=role.value,
+                        model_id=model_profile.model,
+                        duration_ms=turn_ms,
+                    )
                     span.set_attribute(
                         "wintermute.turn.compaction_count", len(compaction_indices)
                     )
@@ -1601,13 +1591,6 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                                     ),
                                 },
                             )
-                    turn_ms = (time.perf_counter() - turn_t0) * 1000.0
-                    wintermute_metrics.record_agent_turn(
-                        role=role.value,
-                        model_id=model_profile.model,
-                        stop_reason=stop_reason,
-                        duration_ms=turn_ms,
-                    )
                     return StageTurnResult(
                         response_text=text,
                         usage=usage,

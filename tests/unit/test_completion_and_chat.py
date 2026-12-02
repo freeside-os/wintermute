@@ -746,8 +746,6 @@ async def test_promote_built_packages_survives_worktree_cleanup_and_prunes_super
     # Seed host build/packages with pre-existing tarballs
     host_pkgs = ws / "build" / "packages"
     host_pkgs.mkdir(parents=True, exist_ok=True)
-    (host_pkgs / "musl-1.2.6-1.tar.gz").write_bytes(b"musl-orig")
-    (host_pkgs / "musl-fts-1.2.7-1.tar.gz").write_bytes(b"musl-fts-orig")
     (host_pkgs / "bash-5.2.21-1.tar.gz").write_bytes(b"bash-old")
 
     default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"

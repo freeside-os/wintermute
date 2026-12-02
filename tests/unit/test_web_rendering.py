@@ -64,7 +64,7 @@ def test_event_category(event_type: str | None, category: str) -> None:
 
 
 def test_short_path_and_numbers() -> None:
-    assert _short_path("/home/dq/x/.wintermute/builds/task_1", keep=2) == "…/builds/task_1"
+    assert _short_path("/tmp/wintermute-test/.wintermute/builds/task_1", keep=2) == "…/builds/task_1"
     assert _short_path("a/b") == "a/b"
     assert _short_path(None) == "-"
     assert _fmt_tokens_short(1_460_197) == "1.46M"

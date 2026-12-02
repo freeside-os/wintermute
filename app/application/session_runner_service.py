@@ -36,12 +36,16 @@ from app.domain.dag import (
     compute_blocked_downstream,
     compute_ready_nodes,
     normalize_file_scope,
+    normalize_package_target,
+    parse_dirty_paths_from_diff,
     validate_dag,
 )
 from app.domain.models import (
+    HALT_STOP_REASONS,
     AgentRole,
     Attachment,
     DagNode,
+    DagNodeStatus,
     SessionPullRequest,
     SessionSummary,
     SubagentRun,
@@ -50,6 +54,8 @@ from app.domain.models import (
     TaskMessage,
     TaskStatus,
     WorkUnit,
+    WorkUnitStatus,
+    default_branch_name,
     new_conversation_id,
     new_id,
     utcnow_iso,
@@ -268,11 +274,7 @@ def normalize_work_unit_target(domain: str, target: str | None) -> str | None:
     if not cleaned:
         return None
     if domain == "packages" and "://" not in cleaned and not cleaned.startswith("-"):
-        if cleaned.startswith("packages/"):
-            cleaned = cleaned[len("packages/") :].strip("/")
-        for suffix in ("/package.manifest", "/package.justfile", "/README.md"):
-            if cleaned.endswith(suffix):
-                cleaned = cleaned[: -len(suffix)].strip("/")
+        return normalize_package_target(cleaned)
     return cleaned or None
 
 
@@ -289,34 +291,7 @@ _BLOCKED_NOOP_STAGES = frozenset(
 )
 
 
-def _parse_dirty_paths_from_diff(diff_text: str) -> dict[str, list[str]]:
-    """Extract per-repo modified/untracked relative paths from `WorktreePort.get_git_diff()` output."""
-    if not diff_text or not diff_text.strip():
-        return {}
-    by_repo: dict[str, list[str]] = {}
-    current_repo: str | None = None
-    in_diff_body = False
-    for raw_line in diff_text.splitlines():
-        stripped = raw_line.strip()
-        if stripped.startswith("=== ") and stripped.endswith(" ==="):
-            current_repo = stripped[4:-4].strip()
-            in_diff_body = False
-            continue
-        if current_repo is None:
-            continue
-        if raw_line.startswith("diff --git "):
-            in_diff_body = True
-            continue
-        if in_diff_body or not stripped:
-            continue
-        if len(raw_line) > 3 and raw_line[2] == " ":
-            rel_path = raw_line[3:].strip()
-            if " -> " in rel_path:
-                rel_path = rel_path.split(" -> ", 1)[1].strip()
-            rel_path = rel_path.strip('"')
-            if rel_path:
-                by_repo.setdefault(current_repo, []).append(rel_path)
-    return by_repo
+_parse_dirty_paths_from_diff = parse_dirty_paths_from_diff
 
 
 def _dirty_files_for_work_unit(diff_text: str, work_unit: WorkUnit) -> list[str]:
@@ -453,8 +428,41 @@ def format_work_unit_ledger(
     return "\n".join(rows)
 
 
+def _empty_git_check() -> dict[str, Any]:
+    return {
+        "ok": True,
+        "has_changes": False,
+        "dirty_repos": [],
+        "unpushed_repos": [],
+        "repos": [],
+        "blockers": [],
+    }
+
+
+def _collect_incomplete_blockers(
+    incomplete_nodes: Sequence[DagNode],
+    all_work_units: Sequence[WorkUnit],
+    *,
+    require_non_completed_wu: bool = False,
+) -> list[str]:
+    blockers: list[str] = [
+        f"DAG node '{node.node_key}' ({node.domain}/{node.target or 'general'}) is {node.status}"
+        for node in incomplete_nodes
+    ]
+    incomplete_node_ids = {n.id for n in incomplete_nodes}
+    for wu in _unresolved_work_units(all_work_units):
+        if wu.dag_node_id and wu.dag_node_id in incomplete_node_ids:
+            continue
+        if require_non_completed_wu and wu.status == WorkUnitStatus.COMPLETED:
+            continue
+        blockers.append(
+            f"WorkUnit {wu.id} ({wu.domain}/{wu.target or 'general'}) is {wu.status}"
+        )
+    return blockers
+
+
 def _infer_target(prompt: str, domain: str) -> str | None:
-    if domain not in {"packages", "straylight", "installer", "fstools", "wintermute", "docs"}:
+    if domain not in _KNOWN_DOMAINS:
         return None
     match = _PACKAGE_HINT_RE.search(prompt)
     if match:
@@ -520,6 +528,77 @@ class SessionRunnerService:
         self._pipeline_engine = pipeline_engine
         self._worktree = worktree or pipeline_engine.worktree
 
+    def _resolve_effective_template_name(
+        self,
+        template_name: str,
+        *,
+        explicit_template: str | None = None,
+        complexity: str = "simple",
+    ) -> str:
+        if (
+            not explicit_template
+            and template_name == "tdd_coding"
+            and complexity == "simple"
+            and "standard_change" in self._config.pipeline.templates
+        ):
+            return "standard_change"
+        return template_name
+
+    async def _set_dag_node_pending(self, dag_node_id: str, active_wu_id: str) -> None:
+        node = await self._storage.get_dag_node(dag_node_id)
+        if node is not None:
+            node.active_work_unit_id = active_wu_id
+            node.status = DagNodeStatus.PENDING
+            node.updated_at = utcnow_iso()
+            await self._storage.upsert_dag_node(node)
+
+    async def _resolve_target_work_unit(
+        self,
+        task_id: str,
+        work_unit_id: str,
+        *,
+        default_work_unit: WorkUnit | None,
+        restrict_to_default: bool,
+        action_label: str,
+        empty_message: str,
+    ) -> tuple[WorkUnit | None, str | None]:
+        target_wu: WorkUnit | None = None
+        clean_id = work_unit_id.strip()
+        if clean_id:
+            target_wu = await self._storage.get_work_unit(clean_id)
+            if target_wu is None:
+                all_wus = await self._storage.list_work_units(task_id)
+                target_wu = next(
+                    (
+                        w
+                        for w in all_wus
+                        if w.id == clean_id
+                        or w.target == clean_id
+                        or w.target == normalize_work_unit_target(w.domain, clean_id)
+                    ),
+                    None,
+                )
+        if target_wu is None:
+            target_wu = default_work_unit
+        if target_wu is None:
+            all_wus = await self._storage.list_work_units(task_id)
+            target_wu = next(
+                (w for w in all_wus if w.status != WorkUnitStatus.COMPLETED),
+                all_wus[-1] if all_wus else None,
+            )
+        if target_wu is None:
+            return None, empty_message
+        if (
+            restrict_to_default
+            and default_work_unit is not None
+            and target_wu.id != default_work_unit.id
+        ):
+            return None, (
+                f"Refusing to {action_label} '{target_wu.id}' during escalation of "
+                f"'{default_work_unit.id}'."
+            )
+        return target_wu, None
+
     def classify_request(
         self,
         prompt: str,
@@ -575,13 +654,12 @@ class SessionRunnerService:
 
         # Use single-edit `standard_change` instead of two-stage `tdd_coding` for simple code fixes
         # unless an explicit pipeline_template was requested, avoiding unnecessary write_tests -> implement splits.
-        if (
-            not inferred_template
-            and resolved_tpl.name == "tdd_coding"
-            and resolved_complexity == "simple"
-            and "standard_change" in self._config.pipeline.templates
-        ):
-            resolved_tpl = self._config.pipeline.templates["standard_change"]
+        resolved_tpl_name = self._resolve_effective_template_name(
+            resolved_tpl.name,
+            explicit_template=inferred_template,
+            complexity=resolved_complexity,
+        )
+        resolved_tpl = self._config.pipeline.templates[resolved_tpl_name]
 
         resolved_target = normalize_work_unit_target(
             resolved_domain, target or _infer_target(clean_prompt, resolved_domain)
@@ -1375,7 +1453,8 @@ class SessionRunnerService:
             return [outcome], [], local_history
 
         async def _guarded(wu: WorkUnit) -> tuple[list[PipelineRunResult], list[str], list[str]]:
-            assert sem is not None
+            if sem is None:
+                raise RuntimeError("Parallel execution semaphore was not initialized.")
             async with sem:
                 return await _run_single(wu)
 
@@ -1463,17 +1542,11 @@ class SessionRunnerService:
                 )
             normalized_target = normalize_work_unit_target(domain, target)
             eff_complexity = complexity or default_complexity
-            resolved_tpl_name = (
-                pipeline_template
-                or self._config.resolve_template_for_domain(domain).name
+            resolved_tpl_name = self._resolve_effective_template_name(
+                pipeline_template or self._config.resolve_template_for_domain(domain).name,
+                explicit_template=pipeline_template,
+                complexity=eff_complexity,
             )
-            if (
-                not pipeline_template
-                and resolved_tpl_name == "tdd_coding"
-                and eff_complexity == "simple"
-                and "standard_change" in self._config.pipeline.templates
-            ):
-                resolved_tpl_name = "standard_change"
 
             wu_id = new_id("wu")
             title = (
@@ -1504,12 +1577,7 @@ class SessionRunnerService:
                 )
                 kind = "replacement"
                 replaces_id = replaces_work_unit_id
-                dag_node = await self._storage.get_dag_node(dag_node_id)
-                if dag_node is not None:
-                    dag_node.active_work_unit_id = wu_id
-                    dag_node.status = "PENDING"
-                    dag_node.updated_at = utcnow_iso()
-                    await self._storage.upsert_dag_node(dag_node)
+                await self._set_dag_node_pending(dag_node_id, wu_id)
             else:
                 existing_nodes = await self._storage.list_dag_nodes(task.id)
                 existing_keys = {n.node_key for n in existing_nodes}
@@ -1606,17 +1674,11 @@ class SessionRunnerService:
                 normalized_target = normalize_work_unit_target(domain, raw_target)
                 eff_complexity = str(item.get("complexity") or default_complexity or "simple").strip()
                 raw_tpl = str(item.get("pipeline_template") or "").strip()
-                resolved_tpl_name = (
-                    raw_tpl
-                    or (self._config.resolve_template_for_domain(domain).name if domain else "")
+                resolved_tpl_name = self._resolve_effective_template_name(
+                    raw_tpl or (self._config.resolve_template_for_domain(domain).name if domain else ""),
+                    explicit_template=raw_tpl,
+                    complexity=eff_complexity,
                 )
-                if (
-                    not raw_tpl
-                    and resolved_tpl_name == "tdd_coding"
-                    and eff_complexity == "simple"
-                    and "standard_change" in self._config.pipeline.templates
-                ):
-                    resolved_tpl_name = "standard_change"
                 raw_scopes = list(item.get("file_scopes") or [])
                 try:
                     norm_scopes = [
@@ -1756,7 +1818,6 @@ class SessionRunnerService:
             report_holder["push_results"] = push_results
             all_wus = await self._storage.list_work_units(task.id)
             all_dag_nodes = await self._storage.list_dag_nodes(task.id)
-            incomplete_wus = _unresolved_work_units(all_wus)
             incomplete_nodes = _incomplete_dag_nodes(all_dag_nodes, all_wus)
             blockers = _non_push_git_blockers(git_check)
             dirty_repos = list(git_check.get("dirty_repos") or [])
@@ -1769,16 +1830,7 @@ class SessionRunnerService:
                 )
                 if action_hint not in blockers:
                     blockers.append(action_hint)
-            for node in incomplete_nodes:
-                blockers.append(
-                    f"DAG node '{node.node_key}' ({node.domain}/{node.target or 'general'}) is {node.status}"
-                )
-            for wu in incomplete_wus:
-                if wu.dag_node_id and any(n.id == wu.dag_node_id for n in incomplete_nodes):
-                    continue
-                blockers.append(
-                    f"WorkUnit {wu.id} ({wu.domain}/{wu.target or 'general'}) is {wu.status}"
-                )
+            blockers.extend(_collect_incomplete_blockers(incomplete_nodes, all_wus))
             if event_callback is not None:
                 event_callback(
                     "COMPLETION_REPORT_SUBMITTED",
@@ -1817,7 +1869,7 @@ class SessionRunnerService:
             ]
             report_holder["awaiting_change_approval"] = bool(pending_approval)
 
-            branch = task.branch_name or f"wintermute/{task.id}"
+            branch = task.branch_name or default_branch_name(task.id)
             if pending_approval:
                 repo_names = ", ".join(
                     str(r.get("repo") or "workspace") for r in pending_approval
@@ -1867,7 +1919,7 @@ class SessionRunnerService:
             number=number,
             title=str(item.get("title") or "").strip(),
             url=url,
-            branch=str(item.get("branch") or task.branch_name or f"wintermute/{task.id}").strip(),
+            branch=str(item.get("branch") or task.branch_name or default_branch_name(task.id)).strip(),
             base=str(item.get("base") or "main").strip() or "main",
             state=str(item.get("state") or "open").strip().lower() or "open",
             checks_status=str(item.get("checks_status") or "unknown").strip().lower() or "unknown",
@@ -2031,7 +2083,7 @@ class SessionRunnerService:
                             f"Existing PR for {repo_name} (#{existing_for_repo.get('number')}): {existing_for_repo.get('url')}"
                         )
                     continue
-                branch = str(r.get("branch") or task.branch_name or f"wintermute/{task.id}")
+                branch = str(r.get("branch") or task.branch_name or default_branch_name(task.id))
                 repo_dir = wt_root if repo_name in ("", "workspace") else wt_root / repo_name
                 proc = await asyncio.create_subprocess_exec(
                     "git",
@@ -2148,14 +2200,7 @@ class SessionRunnerService:
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         verify_fn = getattr(self._worktree, "verify_git_completion", None)
         push_fn = getattr(self._worktree, "push_worktree", None)
-        default_check: dict[str, Any] = {
-            "ok": True,
-            "has_changes": False,
-            "dirty_repos": [],
-            "unpushed_repos": [],
-            "repos": [],
-            "blockers": [],
-        }
+        default_check = _empty_git_check()
         if verify_fn is None:
             return default_check, []
         try:
@@ -2174,7 +2219,7 @@ class SessionRunnerService:
                 push_results = [
                     {
                         "repo": "worktree",
-                        "branch": f"wintermute/{task_id}",
+                        "branch": default_branch_name(task_id),
                         "remote": "origin",
                         "pushed": False,
                         "skipped": False,
@@ -2294,7 +2339,7 @@ class SessionRunnerService:
             "follow_ups": list(coordinator_report.get("follow_ups") or [])
             if coordinator_report
             else [],
-            "branch": task.branch_name or f"wintermute/{task.id}",
+            "branch": task.branch_name or default_branch_name(task.id),
             "pull_requests": prs,
             "pr_url": str(prs[0].get("url") or "") if prs else "",
             "modified_repos": modified_repos,
@@ -2321,43 +2366,16 @@ class SessionRunnerService:
             work_unit_id: str = "",
         ) -> str:
             clean_summary = summary.strip() or "Verified up-to-date; no changes required."
-            target_wu: WorkUnit | None = None
-            clean_id = work_unit_id.strip()
-            if clean_id:
-                target_wu = await self._storage.get_work_unit(clean_id)
-                if target_wu is None:
-                    all_wus = await self._storage.list_work_units(task.id)
-                    target_wu = next(
-                        (
-                            w
-                            for w in all_wus
-                            if w.id == clean_id
-                            or w.target == clean_id
-                            or w.target == normalize_work_unit_target(w.domain, clean_id)
-                        ),
-                        None,
-                    )
-            if target_wu is None:
-                target_wu = default_work_unit
-            if target_wu is None:
-                all_wus = await self._storage.list_work_units(task.id)
-                target_wu = next(
-                    (w for w in all_wus if w.status != "COMPLETED"),
-                    all_wus[-1] if all_wus else None,
-                )
-            if target_wu is None:
-                return "No matching WorkUnit found to resolve."
-
-            # Guard 1: During single-unit escalation, forbid resolving unrelated WorkUnits.
-            if (
-                restrict_to_default
-                and default_work_unit is not None
-                and target_wu.id != default_work_unit.id
-            ):
-                return (
-                    f"Refusing to resolve '{target_wu.id}' during escalation of "
-                    f"'{default_work_unit.id}'."
-                )
+            target_wu, err_msg = await self._resolve_target_work_unit(
+                task.id,
+                work_unit_id,
+                default_work_unit=default_work_unit,
+                restrict_to_default=restrict_to_default,
+                action_label="resolve",
+                empty_message="No matching WorkUnit found to resolve.",
+            )
+            if err_msg is not None or target_wu is None:
+                return err_msg or "No matching WorkUnit found to resolve."
 
             # Guard 2: Never bypass a failed build or validation gate as a no-op.
             if target_wu.current_stage_name in _BLOCKED_NOOP_STAGES and (
@@ -2432,42 +2450,16 @@ class SessionRunnerService:
             work_unit_id: str = "",
             commit_message: str = "",
         ) -> str:
-            target_wu: WorkUnit | None = None
-            clean_id = work_unit_id.strip()
-            if clean_id:
-                target_wu = await self._storage.get_work_unit(clean_id)
-                if target_wu is None:
-                    all_wus = await self._storage.list_work_units(task.id)
-                    target_wu = next(
-                        (
-                            w
-                            for w in all_wus
-                            if w.id == clean_id
-                            or w.target == clean_id
-                            or w.target == normalize_work_unit_target(w.domain, clean_id)
-                        ),
-                        None,
-                    )
-            if target_wu is None:
-                target_wu = default_work_unit
-            if target_wu is None:
-                all_wus = await self._storage.list_work_units(task.id)
-                target_wu = next(
-                    (w for w in all_wus if w.status != "COMPLETED"),
-                    all_wus[-1] if all_wus else None,
-                )
-            if target_wu is None:
-                return "No matching WorkUnit found to validate and commit."
-
-            if (
-                restrict_to_default
-                and default_work_unit is not None
-                and target_wu.id != default_work_unit.id
-            ):
-                return (
-                    f"Refusing to commit '{target_wu.id}' during escalation of "
-                    f"'{default_work_unit.id}'."
-                )
+            target_wu, err_msg = await self._resolve_target_work_unit(
+                task.id,
+                work_unit_id,
+                default_work_unit=default_work_unit,
+                restrict_to_default=restrict_to_default,
+                action_label="commit",
+                empty_message="No matching WorkUnit found to validate and commit.",
+            )
+            if err_msg is not None or target_wu is None:
+                return err_msg or "No matching WorkUnit found to validate and commit."
 
             if target_wu.domain not in self._config.workspace.sub_repos:
                 return f"Domain '{target_wu.domain}' is not a git sub-repository."
@@ -2765,6 +2757,30 @@ class SessionRunnerService:
                     active_keys=active_keys,
                     failed_keys=failed_keys,
                 )
+                def _record_node_result(
+                    res_tuple: tuple[DagNode, list[WorkUnit], list[str], bool, str],
+                ) -> None:
+                    n_obj, wus, hist, ok, node_summary = res_tuple
+                    active_keys.discard(n_obj.node_key)
+                    stage_history.extend(f"{n_obj.domain}:{s}" for s in hist)
+                    final_wu = wus[-1]
+                    outcomes.append(
+                        PipelineRunResult(
+                            completed=ok,
+                            work_unit=final_wu,
+                            escalated_to_tech_lead=(final_wu.status == WorkUnitStatus.ESCALATED),
+                            escalation_reason=final_wu.summary if not ok else "",
+                            stage_history=hist,
+                        )
+                    )
+                    if node_summary:
+                        label = f"{n_obj.domain}/{n_obj.target}" if n_obj.target else n_obj.domain
+                        summaries.append(f"[{label}] {node_summary}")
+                    if ok:
+                        completed_keys.add(n_obj.node_key)
+                    else:
+                        failed_keys.add(n_obj.node_key)
+
                 if parallel:
                     for node in ready_nodes:
                         active_keys.add(node.node_key)
@@ -2781,53 +2797,12 @@ class SessionRunnerService:
                         break
                     node = ready_nodes[0]
                     active_keys.add(node.node_key)
-                    res_tuple = await _run_node(node)
-                    done_list = []
-                    # Process single sequential result inline
-                    n_obj, wus, hist, ok, node_summary = res_tuple
-                    active_keys.discard(n_obj.node_key)
-                    stage_history.extend(f"{n_obj.domain}:{s}" for s in hist)
-                    final_wu = wus[-1]
-                    outcomes.append(
-                        PipelineRunResult(
-                            completed=ok,
-                            work_unit=final_wu,
-                            escalated_to_tech_lead=(final_wu.status == "ESCALATED"),
-                            escalation_reason=final_wu.summary if not ok else "",
-                            stage_history=hist,
-                        )
-                    )
-                    if node_summary:
-                        label = f"{n_obj.domain}/{n_obj.target}" if n_obj.target else n_obj.domain
-                        summaries.append(f"[{label}] {node_summary}")
-                    if ok:
-                        completed_keys.add(n_obj.node_key)
-                    else:
-                        failed_keys.add(n_obj.node_key)
+                    _record_node_result(await _run_node(node))
                     continue
 
                 for finished in done_list:
                     running_tasks.pop(finished, None)
-                    n_obj, wus, hist, ok, node_summary = await finished
-                    active_keys.discard(n_obj.node_key)
-                    stage_history.extend(f"{n_obj.domain}:{s}" for s in hist)
-                    final_wu = wus[-1]
-                    outcomes.append(
-                        PipelineRunResult(
-                            completed=ok,
-                            work_unit=final_wu,
-                            escalated_to_tech_lead=(final_wu.status == "ESCALATED"),
-                            escalation_reason=final_wu.summary if not ok else "",
-                            stage_history=hist,
-                        )
-                    )
-                    if node_summary:
-                        label = f"{n_obj.domain}/{n_obj.target}" if n_obj.target else n_obj.domain
-                        summaries.append(f"[{label}] {node_summary}")
-                    if ok:
-                        completed_keys.add(n_obj.node_key)
-                    else:
-                        failed_keys.add(n_obj.node_key)
+                    _record_node_result(await finished)
         finally:
             for pending_task in running_tasks:
                 if not pending_task.done():
@@ -3342,7 +3317,6 @@ class SessionRunnerService:
         subagent_tools: dict[str, Sequence[Any]] | None = None
         if role_cfg.allowed_subagents:
             subagent_tools = {}
-            knowledge_svc = getattr(self._pipeline_engine, "knowledge", None)
             for sub_name in role_cfg.allowed_subagents:
                 if sub_name not in self._config.agents:
                     continue
@@ -3469,14 +3443,7 @@ class SessionRunnerService:
             )
         )
         normalized_stop = (turn.stop_reason or "UNSPECIFIED").removeprefix("StopReason.")
-        if normalized_stop in {
-            "MAX_MODEL_CALLS_EXCEEDED",
-            "MAX_TOOL_CALLS_EXCEEDED",
-            "MAX_INPUT_TOKENS_EXCEEDED",
-            "MAX_OUTPUT_TOKENS_EXCEEDED",
-            "MAX_TOTAL_TOKENS_EXCEEDED",
-            "QUOTA_EXHAUSTED",
-        }:
+        if normalized_stop in HALT_STOP_REASONS:
             halt_info = {"stage": stage_name, "role": role.value, "stop_reason": normalized_stop}
             if halted_reasons is not None:
                 halted_reasons.append(halt_info)
@@ -3819,12 +3786,7 @@ class SessionRunnerService:
             )
             await self._storage.upsert_work_unit(retry_wu)
             if work_unit.dag_node_id:
-                node = await self._storage.get_dag_node(work_unit.dag_node_id)
-                if node is not None:
-                    node.active_work_unit_id = retry_wu.id
-                    node.status = "PENDING"
-                    node.updated_at = utcnow_iso()
-                    await self._storage.upsert_dag_node(node)
+                await self._set_dag_node_pending(work_unit.dag_node_id, retry_wu.id)
             await self._emit_work_unit_event(
                 task.id,
                 retry_wu,
@@ -3869,12 +3831,7 @@ class SessionRunnerService:
             )
             await self._storage.upsert_work_unit(rep_wu)
             if work_unit.dag_node_id:
-                node = await self._storage.get_dag_node(work_unit.dag_node_id)
-                if node is not None:
-                    node.active_work_unit_id = rep_wu.id
-                    node.status = "PENDING"
-                    node.updated_at = utcnow_iso()
-                    await self._storage.upsert_dag_node(node)
+                await self._set_dag_node_pending(work_unit.dag_node_id, rep_wu.id)
             await self._emit_work_unit_event(
                 task.id,
                 rep_wu,
@@ -3949,14 +3906,7 @@ class SessionRunnerService:
             and Path(task.worktree_path).resolve()
             != self._config.workspace.workspace_root.resolve()
         )
-        git_check: dict[str, Any] = {
-            "ok": True,
-            "has_changes": False,
-            "dirty_repos": [],
-            "unpushed_repos": [],
-            "repos": [],
-            "blockers": [],
-        }
+        git_check = _empty_git_check()
         push_results: list[dict[str, Any]] = []
 
         if task.status in {
@@ -4011,16 +3961,9 @@ class SessionRunnerService:
 
             blockers: list[str] = _non_push_git_blockers(git_check)
             if outcomes or coordinator_report or all_dag_nodes:
-                for node in incomplete_nodes:
-                    blockers.append(
-                        f"DAG node '{node.node_key}' ({node.domain}/{node.target or 'general'}) is {node.status}"
-                    )
-                for wu in _unresolved_work_units(all_work_units):
-                    if wu.dag_node_id and any(n.id == wu.dag_node_id for n in incomplete_nodes):
-                        continue
-                    blockers.append(
-                        f"WorkUnit {wu.id} ({wu.domain}/{wu.target or 'general'}) is {wu.status}"
-                    )
+                blockers.extend(
+                    _collect_incomplete_blockers(incomplete_nodes, all_work_units)
+                )
 
             persisted_prs = await self._load_and_backfill_session_prs(
                 task,
@@ -4077,17 +4020,13 @@ class SessionRunnerService:
                     task.id, auto_push=False
                 )
             blockers = list(git_check.get("blockers") or [])
-            for node in incomplete_nodes:
-                blockers.append(
-                    f"DAG node '{node.node_key}' ({node.domain}/{node.target or 'general'}) is {node.status}"
+            blockers.extend(
+                _collect_incomplete_blockers(
+                    incomplete_nodes,
+                    all_work_units,
+                    require_non_completed_wu=True,
                 )
-            for wu in _unresolved_work_units(all_work_units):
-                if wu.dag_node_id and any(n.id == wu.dag_node_id for n in incomplete_nodes):
-                    continue
-                if wu.status != "COMPLETED":
-                    blockers.append(
-                        f"WorkUnit {wu.id} ({wu.domain}/{wu.target or 'general'}) is {wu.status}"
-                    )
+            )
             task.completion_report = await self._build_completion_report(
                 task,
                 summary=summary,

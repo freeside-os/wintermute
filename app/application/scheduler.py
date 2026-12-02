@@ -26,6 +26,7 @@ from app.application.session_runner_service import (
     PLAN_QA_INSTRUCTION_PREFIX,
     PLAN_QA_PREFIX,
     SessionRunnerService,
+    _is_plan_approval_questions,
 )
 from app.bootstrap.config import WintermuteConfig
 from app.domain.models import (
@@ -34,10 +35,20 @@ from app.domain.models import (
     TaskEvent,
     TaskMessage,
     TaskStatus,
+    WorkUnitStatus,
     new_conversation_id,
     new_id,
     utcnow_iso,
 )
+
+_DEFAULT_SERVER_HOST = "127.0.0.1"
+_DEFAULT_SERVER_PORT = 8420
+_ACTIVE_SERVER_LEASE_KEY = "active_server_lease"
+_DEFAULT_ATTACHMENT_PROMPT = "See attached screenshot."
+_MESSAGE_PREVIEW_MAX_LEN = 120
+_ABORT_WAIT_TIMEOUT_S = 3.0
+_LEASE_HEARTBEAT_INTERVAL_S = 5.0
+_WORKER_SHUTDOWN_TIMEOUT_S = 2.0
 
 # Events already persisted via storage.append_event (which triggers on_event_persisted -> EventBus).
 _PERSISTED_EVENT_TYPES = frozenset(
@@ -45,12 +56,23 @@ _PERSISTED_EVENT_TYPES = frozenset(
         "STAGE_STARTED",
         "STAGE_STOP_GATE_REJECTED",
         "STAGE_SKIPPED",
+        "STAGE_HALTED",
+        "STAGE_ADVANCED_WITH_EXISTING_EDITS",
         "GATE_PASSED",
         "GATE_FAILED",
+        "DAG_SUBMITTED",
+        "TROUBLESHOOTER_DISPATCHED",
+        "TROUBLESHOOTER_COMPLETED",
+        "WORK_UNIT_DISPATCHED",
+        "WORK_UNIT_UPDATED",
+        "WORK_UNIT_RETRY_SCHEDULED",
+        "WORK_UNIT_REPLACED",
         "WORK_UNIT_COMMITTED",
         "WORK_UNIT_ESCALATED",
         "WORK_UNIT_FAILED",
         "WORK_UNIT_RESOLVED",
+        "WORK_UNIT_CANCELLED",
+        "WORK_UNIT_PAUSED",
         "TASK_WAITING_FOR_INPUT",
         "TASK_INPUT_RECEIVED",
         "TASK_MESSAGE_QUEUED",
@@ -147,8 +169,8 @@ class SessionScheduler:
     _started: bool = field(default=False, init=False, repr=False)
     _stopping: bool = field(default=False, init=False, repr=False)
     _started_at: str = field(default_factory=utcnow_iso, init=False, repr=False)
-    _server_host: str = field(default="127.0.0.1", init=False, repr=False)
-    _server_port: int = field(default=8420, init=False, repr=False)
+    _server_host: str = field(default=_DEFAULT_SERVER_HOST, init=False, repr=False)
+    _server_port: int = field(default=_DEFAULT_SERVER_PORT, init=False, repr=False)
 
     def set_server_endpoint(self, host: str, port: int) -> None:
         self._server_host = host
@@ -236,11 +258,11 @@ class SessionScheduler:
             if not w.done():
                 w.cancel()
         if self._workers:
-            await asyncio.wait(self._workers, timeout=2.0)
+            await asyncio.wait(self._workers, timeout=_WORKER_SHUTDOWN_TIMEOUT_S)
         self._workers.clear()
 
         with contextlib.suppress(Exception):
-            await self.storage.set_setting("active_server_lease", "")
+            await self.storage.set_setting(_ACTIVE_SERVER_LEASE_KEY, "")
         with contextlib.suppress(Exception):
             await self.storage.checkpoint_wal()
         self._started = False
@@ -255,12 +277,12 @@ class SessionScheduler:
             "running_task_ids": sorted(self._running_tasks),
             "queued_task_ids": list(self._queued_ids),
         }
-        await self.storage.set_setting("active_server_lease", json.dumps(payload))
+        await self.storage.set_setting(_ACTIVE_SERVER_LEASE_KEY, json.dumps(payload))
 
     async def _lease_heartbeat_loop(self) -> None:
         while not self._stopping:
             try:
-                await asyncio.sleep(5.0)
+                await asyncio.sleep(_LEASE_HEARTBEAT_INTERVAL_S)
                 if not self._stopping:
                     await self._write_server_lease()
             except asyncio.CancelledError:
@@ -421,6 +443,40 @@ class SessionScheduler:
         pending = self._pending_followups.get(task_id)
         return len(pending) if pending else 0
 
+    def _resolve_use_worktree(self, task: Task) -> bool | None:
+        saved_opts = self._task_options.get(task.id, {})
+        use_wt = saved_opts.get("use_worktree")
+        if use_wt is None and task.worktree_path:
+            use_wt = (
+                os.path.abspath(task.worktree_path)
+                != os.path.abspath(self.config.workspace.workspace_root)
+            )
+        return use_wt
+
+    def _clear_halt_flags(self, task_id: str) -> None:
+        self._pause_requested.discard(task_id)
+        self._cancel_requested.discard(task_id)
+        if hasattr(self.harness, "uncancel_task"):
+            self.harness.uncancel_task(task_id)
+
+    async def _abort_active_execution(self, task_id: str) -> None:
+        if task_id in self._queued_jobs:
+            self._queued_jobs.pop(task_id, None)
+            if task_id in self._queued_ids:
+                self._queued_ids.remove(task_id)
+
+        pending = self._pending_interactions.get(task_id)
+        if pending is not None and not pending.future.done():
+            pending.future.cancel()
+
+        await self.harness.cancel_task(task_id)
+
+        running = self._running_tasks.get(task_id)
+        if running is not None and not running.done():
+            running.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait_for(asyncio.shield(running), timeout=_ABORT_WAIT_TIMEOUT_S)
+
     def _is_awaiting_plan_review(self, task: Task) -> bool:
         if not task.plan_mode or task.plan_approved:
             return False
@@ -429,18 +485,8 @@ class SessionScheduler:
         if (task.plan_markdown or "").strip():
             return True
         pending = self._pending_interactions.get(task.id)
-        if pending is not None:
-            for q in pending.questions:
-                if not isinstance(q, dict):
-                    continue
-                opts = q.get("options") or ()
-                opt_texts = [
-                    str(o.get("text") or o.get("id") or "").strip().lower()
-                    for o in opts
-                    if isinstance(o, dict)
-                ]
-                if any("approve" in t for t in opt_texts) and any("revise" in t for t in opt_texts):
-                    return True
+        if pending is not None and _is_plan_approval_questions(pending.questions):
+            return True
         return False
 
     @staticmethod
@@ -485,12 +531,7 @@ class SessionScheduler:
         if task.status == TaskStatus.WAITING_FOR_INPUT:
             if self._is_awaiting_plan_review(task):
                 saved_opts = self._task_options.get(task.id, {})
-                use_wt = saved_opts.get("use_worktree")
-                if use_wt is None and task.worktree_path:
-                    use_wt = (
-                        os.path.abspath(task.worktree_path)
-                        != os.path.abspath(self.config.workspace.workspace_root)
-                    )
+                use_wt = self._resolve_use_worktree(task)
                 msg_id = new_id("msg")
                 saved_attachments: list[Attachment] = []
                 if attachments:
@@ -510,7 +551,7 @@ class SessionScheduler:
                         attachments=list(saved_attachments),
                     )
                 )
-                qa_prompt = f"{PLAN_QA_INSTRUCTION_PREFIX}{clean or 'See attached screenshot.'}"
+                qa_prompt = f"{PLAN_QA_INSTRUCTION_PREFIX}{clean or _DEFAULT_ATTACHMENT_PROMPT}"
                 pending = self._pending_interactions.get(task.id)
                 if pending is not None and not pending.future.done():
                     self._pending_interactions.pop(task.id, None)
@@ -525,7 +566,7 @@ class SessionScheduler:
                             task_id=task.id,
                             source="scheduler",
                             event_type="TASK_INPUT_RECEIVED",
-                            content=(clean or "See attached screenshot.")[:400],
+                            content=(clean or _DEFAULT_ATTACHMENT_PROMPT)[:400],
                             metadata={"plan_qa": True, "message_id": msg_id},
                         )
                     )
@@ -575,17 +616,12 @@ class SessionScheduler:
                     )
                 )
                 return task
-            return await self.answer_interaction(task.id, [clean or "See attached screenshot."])
+            return await self.answer_interaction(task.id, [clean or _DEFAULT_ATTACHMENT_PROMPT])
         if task.status == TaskStatus.CANCELLED:
             raise RuntimeError(f"Session '{task.id}' is CANCELLED; resume it before sending messages.")
 
         saved_opts = self._task_options.get(task.id, {})
-        use_wt = saved_opts.get("use_worktree")
-        if use_wt is None and task.worktree_path:
-            use_wt = (
-                os.path.abspath(task.worktree_path)
-                != os.path.abspath(self.config.workspace.workspace_root)
-            )
+        use_wt = self._resolve_use_worktree(task)
 
         msg_id = new_id("msg")
         saved_attachments = []
@@ -628,7 +664,7 @@ class SessionScheduler:
             )
             self._pending_followups[task.id].append(job)
             queued_n = len(self._pending_followups[task.id])
-            preview = clean[:120] if clean else f"{len(saved_attachments)} attachment(s)"
+            preview = clean[:_MESSAGE_PREVIEW_MAX_LEN] if clean else f"{len(saved_attachments)} attachment(s)"
             await self.storage.append_event(
                 TaskEvent(
                     id=new_id("evt"),
@@ -642,13 +678,10 @@ class SessionScheduler:
             self._emit_scheduler_update(task.id)
             return task
 
-        self._pause_requested.discard(task.id)
-        self._cancel_requested.discard(task.id)
-        if hasattr(self.harness, "uncancel_task"):
-            self.harness.uncancel_task(task.id)
+        self._clear_halt_flags(task.id)
 
         if task.status == TaskStatus.READY_FOR_REVIEW:
-            await self.session_runner.request_changes(task.id, clean or "See attached screenshot.")
+            await self.session_runner.request_changes(task.id, clean or _DEFAULT_ATTACHMENT_PROMPT)
 
         task.status = TaskStatus.QUEUED
         task.error_message = None
@@ -664,7 +697,7 @@ class SessionScheduler:
                 attachments=list(saved_attachments),
             )
         )
-        preview = clean[:120] if clean else f"{len(saved_attachments)} attachment(s)"
+        preview = clean[:_MESSAGE_PREVIEW_MAX_LEN] if clean else f"{len(saved_attachments)} attachment(s)"
         await self.storage.append_event(
             TaskEvent(
                 id=new_id("evt"),
@@ -678,6 +711,19 @@ class SessionScheduler:
         await self._enqueue_job(job)
         return task
 
+    def _apply_plan_review_answer(
+        self,
+        task: Task,
+        cleaned_answers: Sequence[str],
+        questions: Sequence[dict[str, Any]] = (),
+    ) -> None:
+        if not task.plan_mode:
+            return
+        if self._is_plan_approval_answer(cleaned_answers, questions):
+            task.plan_approved = True
+        elif any("revise" in a.lower() for a in cleaned_answers):
+            task.plan_approved = False
+
     async def answer_interaction(self, task_id: str, answers: list[str]) -> Task:
         task = await self.session_runner.resolve_session(task_id)
         cleaned_answers = [str(a).strip() for a in answers if str(a).strip()]
@@ -688,11 +734,7 @@ class SessionScheduler:
         pending = self._pending_interactions.get(task.id)
         if pending is not None and not pending.future.done():
             self._pending_interactions.pop(task.id, None)
-            if task.plan_mode:
-                if self._is_plan_approval_answer(cleaned_answers, pending.questions):
-                    task.plan_approved = True
-                elif any("revise" in a.lower() for a in cleaned_answers):
-                    task.plan_approved = False
+            self._apply_plan_review_answer(task, cleaned_answers, pending.questions)
             task.status = TaskStatus.RUNNING
             task.pending_question = None
             task.updated_at = utcnow_iso()
@@ -732,11 +774,7 @@ class SessionScheduler:
                 content=f"[Answer] {answer_text}",
             )
         )
-        if task.plan_mode:
-            if self._is_plan_approval_answer(cleaned_answers):
-                task.plan_approved = True
-            elif any("revise" in a.lower() for a in cleaned_answers):
-                task.plan_approved = False
+        self._apply_plan_review_answer(task, cleaned_answers)
         task.pending_question = None
         task.status = TaskStatus.QUEUED
         task.error_message = None
@@ -796,22 +834,7 @@ class SessionScheduler:
             raise RuntimeError(f"Cannot pause terminal session '{task.id}' ({task.status.value}).")
 
         self._pause_requested.add(task.id)
-        if task.id in self._queued_jobs:
-            self._queued_jobs.pop(task.id, None)
-            if task.id in self._queued_ids:
-                self._queued_ids.remove(task.id)
-
-        pending = self._pending_interactions.get(task.id)
-        if pending is not None and not pending.future.done():
-            pending.future.cancel()
-
-        await self.harness.cancel_task(task.id)
-
-        running = self._running_tasks.get(task.id)
-        if running is not None and not running.done():
-            running.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await asyncio.wait_for(asyncio.shield(running), timeout=3.0)
+        await self._abort_active_execution(task.id)
 
         task = await self.storage.get_task(task.id) or task
         task.status = TaskStatus.PAUSED
@@ -837,10 +860,7 @@ class SessionScheduler:
         task = await self.session_runner.resolve_session(task_id)
         if task.id in self._running_tasks or task.id in self._queued_jobs:
             return task
-        self._pause_requested.discard(task.id)
-        self._cancel_requested.discard(task.id)
-        if hasattr(self.harness, "uncancel_task"):
-            self.harness.uncancel_task(task.id)
+        self._clear_halt_flags(task.id)
 
         if task.status == TaskStatus.PAUSED_BUDGET:
             verdict = await self.cost_controller.check_budget(task)
@@ -864,12 +884,7 @@ class SessionScheduler:
             )
         )
         saved_opts = self._task_options.get(task.id, {})
-        use_wt = saved_opts.get("use_worktree")
-        if use_wt is None and task.worktree_path:
-            use_wt = (
-                os.path.abspath(task.worktree_path)
-                != os.path.abspath(self.config.workspace.workspace_root)
-            )
+        use_wt = self._resolve_use_worktree(task)
         if prompt and prompt.strip():
             resume_prompt = prompt.strip()
         else:
@@ -904,23 +919,7 @@ class SessionScheduler:
         self._cancel_requested.add(task.id)
         self._pause_requested.discard(task.id)
         self._pending_followups.pop(task.id, None)
-
-        if task.id in self._queued_jobs:
-            self._queued_jobs.pop(task.id, None)
-            if task.id in self._queued_ids:
-                self._queued_ids.remove(task.id)
-
-        pending = self._pending_interactions.get(task.id)
-        if pending is not None and not pending.future.done():
-            pending.future.cancel()
-
-        await self.harness.cancel_task(task.id)
-
-        running = self._running_tasks.get(task.id)
-        if running is not None and not running.done():
-            running.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await asyncio.wait_for(asyncio.shield(running), timeout=3.0)
+        await self._abort_active_execution(task.id)
 
         task = await self.storage.get_task(task.id) or task
         task.status = TaskStatus.CANCELLED
@@ -928,8 +927,8 @@ class SessionScheduler:
         task.updated_at = utcnow_iso()
         await self.storage.upsert_task(task)
         for wu in await self.storage.list_work_units(task.id):
-            if wu.status in {"RUNNING", "PENDING"}:
-                wu.status = "CANCELLED"
+            if wu.status in {WorkUnitStatus.RUNNING, WorkUnitStatus.PENDING}:
+                wu.status = WorkUnitStatus.CANCELLED
                 await self.storage.upsert_work_unit(wu)
         await self.storage.append_event(
             TaskEvent(
@@ -960,10 +959,7 @@ class SessionScheduler:
         if task.id in self._running_tasks or task.id in self._queued_jobs:
             raise RuntimeError(f"Session '{task.id}' is already running or queued.")
 
-        self._pause_requested.discard(task.id)
-        self._cancel_requested.discard(task.id)
-        if hasattr(self.harness, "uncancel_task"):
-            self.harness.uncancel_task(task.id)
+        self._clear_halt_flags(task.id)
 
         task.status = TaskStatus.QUEUED
         task.error_message = None
@@ -1085,7 +1081,7 @@ class SessionScheduler:
         if task_row.status == TaskStatus.READY_FOR_REVIEW:
             with contextlib.suppress(Exception):
                 await self.session_runner.request_changes(
-                    task_row.id, next_job.prompt or "See attached screenshot."
+                    task_row.id, next_job.prompt or _DEFAULT_ATTACHMENT_PROMPT
                 )
         task_row.status = TaskStatus.QUEUED
         task_row.error_message = None

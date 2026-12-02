@@ -13,11 +13,71 @@ from blacksheep import Application, Request, Response
 from blacksheep import json as json_response
 from jinja2 import Environment
 
+from app.adapters.inbound.web.http import (
+    as_bool,
+    htmx_refresh,
+    parse_body,
+    query_param,
+)
 from app.adapters.inbound.web.rendering import is_htmx, render_template
-from app.adapters.inbound.web.routes_sessions import _as_bool, _parse_body, _query_param
 from app.adapters.inbound.web.security import safe_resolve_under, validate_safe_id
 from app.bootstrap.container import AppContainer
 from app.domain.models import AgentRole, TaskStatus, utcnow_iso
+
+
+def _pricing_to_dict(p: Any) -> dict[str, Any]:
+    return {
+        "model_id": p.model_id,
+        "input_cost_per_1m": p.input_cost_per_1m,
+        "cached_input_cost_per_1m": p.cached_input_cost_per_1m,
+        "output_cost_per_1m": p.output_cost_per_1m,
+        "thinking_cost_per_1m": p.thinking_cost_per_1m,
+        "source": p.source,
+        "fetched_at": p.fetched_at,
+    }
+
+
+def _knowledge_to_dict(e: Any) -> dict[str, Any]:
+    return {
+        "id": e.id,
+        "domain": e.domain,
+        "target": e.target,
+        "issue": e.issue,
+        "resolution": e.resolution,
+        "outcome": e.outcome,
+        "capture_type": e.capture_type,
+        "created_at": e.created_at,
+    }
+
+
+async def _query_knowledge_entries(
+    request: Request,
+    container: AppContainer,
+    *,
+    default_limit: int,
+    allow_limit_override: bool = False,
+) -> tuple[list[Any], str, str | None, str | None, str | None]:
+    q = query_param(request, "q", "").strip()
+    domain = query_param(request, "domain", "").strip() or None
+    target = query_param(request, "target", "").strip() or None
+    outcome = query_param(request, "outcome", "").strip() or None
+    limit = default_limit
+    if allow_limit_override:
+        try:
+            limit = max(1, min(50, int(query_param(request, "limit", str(default_limit)))))
+        except ValueError:
+            limit = default_limit
+    if q:
+        entries = await container.knowledge_service.search(
+            q, domain=domain, target=target, limit=limit
+        )
+        if outcome:
+            entries = [e for e in entries if e.outcome == outcome]
+    else:
+        entries = await container.storage.list_knowledge(
+            domain=domain, target=target, outcome=outcome, limit=limit if allow_limit_override else 100
+        )
+    return entries, q, domain, target, outcome
 
 
 async def _load_budget_context(container: AppContainer) -> dict[str, Any]:
@@ -74,18 +134,7 @@ async def _load_budget_context(container: AppContainer) -> dict[str, Any]:
             }
             for e in recent_ledger
         ],
-        "pricing_cache": [
-            {
-                "model_id": p.model_id,
-                "input_cost_per_1m": p.input_cost_per_1m,
-                "cached_input_cost_per_1m": p.cached_input_cost_per_1m,
-                "output_cost_per_1m": p.output_cost_per_1m,
-                "thinking_cost_per_1m": p.thinking_cost_per_1m,
-                "source": p.source,
-                "fetched_at": p.fetched_at,
-            }
-            for p in pricing_rows
-        ],
+        "pricing_cache": [_pricing_to_dict(p) for p in pricing_rows],
     }
 
 
@@ -416,11 +465,11 @@ def register_admin_routes(
 
     @app.router.post("/api/sessions/{task_id}/budget")
     async def api_grant_session_budget(request: Request, task_id: str) -> Response:
-        body = await _parse_body(request)
+        body = await parse_body(request)
         try:
             validate_safe_id(task_id, label="session_id")
             amount = float(body.get("amount") or body.get("additional_usd") or 0.0)
-            auto_resume = _as_bool(body.get("auto_resume"), default=True)
+            auto_resume = as_bool(body.get("auto_resume"), default=True)
             task = await container.scheduler.grant_budget_and_maybe_resume(
                 task_id, amount, auto_resume=auto_resume
             )
@@ -430,9 +479,7 @@ def register_admin_routes(
             return json_response({"error": str(exc)}, status=404)
 
         if is_htmx(request):
-            resp = Response(204)
-            resp.add_header(b"HX-Refresh", b"true")
-            return resp
+            return htmx_refresh()
         return json_response(
             {
                 "task_id": task.id,
@@ -443,11 +490,11 @@ def register_admin_routes(
 
     @app.router.post("/api/admin/budget/daily")
     async def api_update_daily_budget(request: Request) -> Response:
-        body = await _parse_body(request)
+        body = await parse_body(request)
         try:
             amount = float(body.get("amount") or 0.0)
-            additive = _as_bool(body.get("additive"), default=False)
-            auto_resume = _as_bool(body.get("auto_resume"), default=True)
+            additive = as_bool(body.get("additive"), default=False)
+            auto_resume = as_bool(body.get("auto_resume"), default=True)
             new_limit, resumed_ids = (
                 await container.scheduler.update_daily_budget_and_maybe_resume(
                     amount, additive=additive, auto_resume=auto_resume
@@ -457,57 +504,36 @@ def register_admin_routes(
             return json_response({"error": str(exc)}, status=400)
 
         if is_htmx(request):
-            resp = Response(204)
-            resp.add_header(b"HX-Refresh", b"true")
-            return resp
+            return htmx_refresh()
         return json_response({"max_daily_usd": new_limit, "resumed_task_ids": resumed_ids})
 
     @app.router.post("/api/admin/budget/reset")
     async def api_reset_monthly_budget(request: Request) -> Response:
-        body = await _parse_body(request)
+        body = await parse_body(request)
         month_prefix = str(body.get("month") or "").strip() or None
         summary, _ = await container.session_runner.reset_current_month_budget(
             month_prefix=month_prefix
         )
         if is_htmx(request):
-            resp = Response(204)
-            resp.add_header(b"HX-Refresh", b"true")
-            return resp
+            return htmx_refresh()
         return json_response(summary)
 
     @app.router.get("/api/admin/pricing")
     async def api_list_pricing(_request: Request) -> Response:
         rows = await container.storage.list_cached_pricing()
-        return json_response(
-            {
-                "pricing": [
-                    {
-                        "model_id": p.model_id,
-                        "input_cost_per_1m": p.input_cost_per_1m,
-                        "cached_input_cost_per_1m": p.cached_input_cost_per_1m,
-                        "output_cost_per_1m": p.output_cost_per_1m,
-                        "thinking_cost_per_1m": p.thinking_cost_per_1m,
-                        "source": p.source,
-                        "fetched_at": p.fetched_at,
-                    }
-                    for p in rows
-                ]
-            }
-        )
+        return json_response({"pricing": [_pricing_to_dict(p) for p in rows]})
 
     @app.router.post("/api/admin/pricing/refresh")
     async def api_refresh_pricing(request: Request) -> Response:
         discovered = await container.pricing_catalog.sync_catalog(force=True)
         if is_htmx(request):
-            resp = Response(204)
-            resp.add_header(b"HX-Refresh", b"true")
-            return resp
+            return htmx_refresh()
         return json_response({"refreshed_count": len(discovered)})
 
     @app.router.get("/admin/operations")
     async def admin_operations_page(request: Request) -> Response:
         ctx = await _load_operations_context(container)
-        partial = _query_param(request, "partial", "").strip()
+        partial = query_param(request, "partial", "").strip()
         tpl = "partials/operations_body.html" if partial == "body" else "admin/operations.html"
         return render_template(jinja_env, request, tpl, ctx)
 
@@ -556,42 +582,29 @@ def register_admin_routes(
                 status=403,
             )
         if is_htmx(request):
-            resp = Response(204)
-            resp.add_header(b"HX-Refresh", b"true")
-            return resp
+            return htmx_refresh()
         return json_response({"pruned": safe_id})
 
     @app.router.get("/admin/platform")
     async def admin_platform_page(request: Request) -> Response:
-        role = _query_param(request, "role", "senior_coder")
-        domain = _query_param(request, "domain", "")
+        role = query_param(request, "role", "senior_coder")
+        domain = query_param(request, "domain", "")
         ctx = _load_platform_context(container, role_filter=role, domain_filter=domain)
         return render_template(jinja_env, request, "admin/platform.html", ctx)
 
     @app.router.get("/api/admin/platform")
     async def api_admin_platform(request: Request) -> Response:
-        role = _query_param(request, "role", "senior_coder")
-        domain = _query_param(request, "domain", "")
+        role = query_param(request, "role", "senior_coder")
+        domain = query_param(request, "domain", "")
         return json_response(
             _load_platform_context(container, role_filter=role, domain_filter=domain)
         )
 
     @app.router.get("/admin/memory")
     async def admin_memory_page(request: Request) -> Response:
-        q = _query_param(request, "q", "").strip()
-        domain = _query_param(request, "domain", "").strip() or None
-        target = _query_param(request, "target", "").strip() or None
-        outcome = _query_param(request, "outcome", "").strip() or None
-        if q:
-            entries = await container.knowledge_service.search(
-                q, domain=domain, target=target, limit=25
-            )
-            if outcome:
-                entries = [e for e in entries if e.outcome == outcome]
-        else:
-            entries = await container.storage.list_knowledge(
-                domain=domain, target=target, outcome=outcome, limit=100
-            )
+        entries, q, domain, target, outcome = await _query_knowledge_entries(
+            request, container, default_limit=25
+        )
         ctx = {
             "entries": entries,
             "q": q,
@@ -604,71 +617,24 @@ def register_admin_routes(
 
     @app.router.get("/api/admin/memory")
     async def api_list_memory(request: Request) -> Response:
-        domain = _query_param(request, "domain", "").strip() or None
-        target = _query_param(request, "target", "").strip() or None
-        outcome = _query_param(request, "outcome", "").strip() or None
+        domain = query_param(request, "domain", "").strip() or None
+        target = query_param(request, "target", "").strip() or None
+        outcome = query_param(request, "outcome", "").strip() or None
         entries = await container.storage.list_knowledge(
             domain=domain, target=target, outcome=outcome, limit=100
         )
-        return json_response(
-            {
-                "entries": [
-                    {
-                        "id": e.id,
-                        "domain": e.domain,
-                        "target": e.target,
-                        "issue": e.issue,
-                        "resolution": e.resolution,
-                        "outcome": e.outcome,
-                        "capture_type": e.capture_type,
-                        "created_at": e.created_at,
-                    }
-                    for e in entries
-                ]
-            }
-        )
+        return json_response({"entries": [_knowledge_to_dict(e) for e in entries]})
 
     @app.router.get("/api/admin/memory/search")
     async def api_search_memory(request: Request) -> Response:
-        q = _query_param(request, "q", "").strip()
-        domain = _query_param(request, "domain", "").strip() or None
-        target = _query_param(request, "target", "").strip() or None
-        outcome = _query_param(request, "outcome", "").strip() or None
-        try:
-            limit = max(1, min(50, int(_query_param(request, "limit", "10"))))
-        except ValueError:
-            limit = 10
-        if not q:
-            entries = await container.storage.list_knowledge(
-                domain=domain, target=target, outcome=outcome, limit=limit
-            )
-        else:
-            entries = await container.knowledge_service.search(
-                q, domain=domain, target=target, limit=limit
-            )
-            if outcome:
-                entries = [e for e in entries if e.outcome == outcome]
-        return json_response(
-            {
-                "entries": [
-                    {
-                        "id": e.id,
-                        "domain": e.domain,
-                        "target": e.target,
-                        "issue": e.issue,
-                        "resolution": e.resolution,
-                        "outcome": e.outcome,
-                        "capture_type": e.capture_type,
-                        "created_at": e.created_at,
-                    }
-                    for e in entries
-                ]
-            }
+        entries, _, _, _, _ = await _query_knowledge_entries(
+            request, container, default_limit=10, allow_limit_override=True
         )
+        return json_response({"entries": [_knowledge_to_dict(e) for e in entries]})
 
     @app.router.post("/api/admin/memory")
     async def api_add_memory(request: Request) -> Response:
-        body = await _parse_body(request)
+        body = await parse_body(request)
         domain = str(body.get("domain") or "packages").strip()
         target = str(body.get("target") or "general").strip()
         issue = str(body.get("issue") or "").strip()
@@ -685,9 +651,7 @@ def register_admin_routes(
             capture_type="explicit",
         )
         if is_htmx(request):
-            resp = Response(204)
-            resp.add_header(b"HX-Refresh", b"true")
-            return resp
+            return htmx_refresh()
         return json_response({"entry": {"id": entry.id, "domain": entry.domain, "target": entry.target}}, status=201)
 
     @app.router.delete("/api/admin/memory/{entry_id}")
@@ -701,21 +665,17 @@ def register_admin_routes(
         if not deleted:
             return json_response({"error": f"Knowledge entry '{entry_id}' not found."}, status=404)
         if is_htmx(request):
-            resp = Response(204)
-            resp.add_header(b"HX-Refresh", b"true")
-            return resp
+            return htmx_refresh()
         return json_response({"deleted": entry_id})
 
     @app.router.post("/api/admin/memory/consolidate")
     async def api_consolidate_memory(request: Request) -> Response:
-        body = await _parse_body(request)
+        body = await parse_body(request)
         domain = str(body.get("domain") or "packages").strip()
         target = str(body.get("target") or "general").strip()
         consolidated = await container.knowledge_service.consolidate_target(domain, target)
         if is_htmx(request):
-            resp = Response(204)
-            resp.add_header(b"HX-Refresh", b"true")
-            return resp
+            return htmx_refresh()
         return json_response(
             {
                 "consolidated": (

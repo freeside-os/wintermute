@@ -945,3 +945,126 @@ async def test_finalize_task_status_transitions_ready_for_review_completed_and_b
     )
     assert t_dirty.status == TaskStatus.BLOCKED
     assert "uncommitted changes present" in (t_dirty.error_message or "")
+
+
+@pytest.mark.asyncio
+async def test_approve_session_edge_and_failure_branches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.application.session_runner_service import ApprovalError
+    from app.domain.models import SessionPullRequest, Task, TaskStatus
+
+    default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
+    cfg = load_config(workspace_root=tmp_path, default_toml_path=default_toml)
+    container = build_container(cfg)
+    await container.initialize(sync_pricing=False)
+    try:
+        wt = tmp_path / "wt"
+        wt.mkdir()
+        task = Task(
+            id="t_approve_edges",
+            title="Approve edges",
+            prompt="edit",
+            status=TaskStatus.READY_FOR_REVIEW,
+            branch_name="wintermute/t_approve_edges",
+            worktree_path=str(wt),
+        )
+        await container.storage.upsert_task(task)
+
+        # 1. Dirty worktree -> ApprovalError
+        async def _verify_dirty(_tid: str, *, auto_push: bool = True):
+            return (
+                {
+                    "ok": False,
+                    "has_changes": True,
+                    "dirty_repos": ["docs"],
+                    "unpushed_repos": [],
+                    "repos": [{"repo": "docs", "branch": task.branch_name, "commits": ["abc"]}],
+                    "blockers": ["docs: uncommitted changes present"],
+                },
+                [],
+            )
+
+        monkeypatch.setattr(container.session_runner, "_verify_and_push_worktree", _verify_dirty)
+        with pytest.raises(ApprovalError, match="uncommitted changes"):
+            await container.session_runner.approve_session(task.id)
+
+        # 2. Push failure -> ApprovalError
+        async def _verify_push_fail(_tid: str, *, auto_push: bool = True):
+            return (
+                {
+                    "ok": False,
+                    "has_changes": True,
+                    "dirty_repos": [],
+                    "unpushed_repos": ["docs"],
+                    "repos": [{"repo": "docs", "branch": task.branch_name, "commits": ["abc"]}],
+                    "blockers": ["docs: git push failed"],
+                },
+                [],
+            )
+
+        monkeypatch.setattr(container.session_runner, "_verify_and_push_worktree", _verify_push_fail)
+        with pytest.raises(ApprovalError, match="git push failed"):
+            await container.session_runner.approve_session(task.id)
+
+        # 3. Partial multi-repo PR failure -> ApprovalError
+        async def _verify_two_repos(_tid: str, *, auto_push: bool = True):
+            return (
+                {
+                    "ok": True,
+                    "has_changes": True,
+                    "dirty_repos": [],
+                    "unpushed_repos": [],
+                    "repos": [
+                        {"repo": "docs", "branch": task.branch_name, "commits": ["abc"]},
+                        {"repo": "packages", "branch": task.branch_name, "commits": ["def"]},
+                    ],
+                    "blockers": [],
+                },
+                [],
+            )
+
+        async def _partial_pr(repos=None, **_kwargs):
+            # Only create PR for docs, leaving packages still pending
+            await container.storage.upsert_session_pull_request(
+                SessionPullRequest(
+                    id="pr_docs",
+                    task_id=task.id,
+                    repo="docs",
+                    owner="freeside-os",
+                    gh_repo="docs",
+                    number=10,
+                    title="docs PR",
+                    url="https://github.com/freeside-os/docs/pull/10",
+                    branch=task.branch_name or "",
+                )
+            )
+            return "Created PR for docs; failed for packages"
+
+        monkeypatch.setattr(container.session_runner, "_verify_and_push_worktree", _verify_two_repos)
+        monkeypatch.setattr(
+            container.session_runner,
+            "_make_create_pr_callback",
+            lambda *_a, **_kw: _partial_pr,
+        )
+        with pytest.raises(ApprovalError, match="packages"):
+            await container.session_runner.approve_session(task.id)
+
+        # 4. Idempotent approval when PRs already exist for all modified repos
+        await container.storage.upsert_session_pull_request(
+            SessionPullRequest(
+                id="pr_pkgs",
+                task_id=task.id,
+                repo="packages",
+                owner="freeside-os",
+                gh_repo="packages",
+                number=11,
+                title="packages PR",
+                url="https://github.com/freeside-os/packages/pull/11",
+                branch=task.branch_name or "",
+            )
+        )
+        completed = await container.session_runner.approve_session(task.id)
+        assert completed.status == TaskStatus.COMPLETED
+    finally:
+        container.shutdown()
