@@ -4030,3 +4030,66 @@ dialog.wm-lightbox::backdrop {
   margin: auto;
   background: var(--wm-code-bg);
 }
+
+.wm-wu-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.05rem 0.35rem;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-family: var(--wm-mono);
+  background: var(--wm-surface-2, rgba(255, 255, 255, 0.06));
+  border: 1px solid var(--wm-border);
+}
+
+.wm-dag-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin-block-end: 0.85rem;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--wm-border);
+  border-radius: var(--wm-radius, 6px);
+  background: var(--wm-surface-2, rgba(255, 255, 255, 0.02));
+}
+
+.wm-dag-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.wm-dag-dep-chip {
+  cursor: pointer;
+}
+
+.wm-attempt-list,
+.wm-ts-list {
+  list-style: none;
+  margin: 0 0 0.9rem;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.wm-attempt-item,
+.wm-ts-item {
+  border: 1px solid var(--wm-border);
+  border-radius: var(--wm-radius, 6px);
+  padding: 0.5rem 0.65rem;
+  background: var(--wm-surface-2, rgba(255, 255, 255, 0.02));
+}
+
+.wm-attempt-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.wm-attempt-summary {
+  margin-top: 0.3rem;
+  color: var(--wm-muted);
+}

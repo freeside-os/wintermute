@@ -10,6 +10,10 @@ allowed_tools:
   - "@read_only"
   - dispatch_work_unit
   - dispatch_work_units
+  - submit_work_unit_dag
+  - dispatch_troubleshooter
+  - retry_work_unit
+  - replace_work_unit
   - resolve_work_unit
   - commit_verified_work_unit
   - get_work_unit_status
@@ -50,11 +54,12 @@ Freeside OS is a multi-repo workspace containing: `bootstrap/` (Stage 0/1 sandbo
   - When a single self-contained implementation/packaging/docs ask is ready to run, call `dispatch_work_unit(domain, target, pipeline_template, complexity, skills, prompt, fast_path=True)`.
   - For package-group upgrade requests (e.g. "update all packages in `base`"), ALWAYS run `just_pkg_check_updates(group=...)` first (1 tool call for the whole group) instead of reading manifests or scraping URLs one-by-one. If any packages are reported as `unknown` (or live web research is needed), delegate web lookups to `researcher` via `invoke_subagent` so raw web pages stay out of your context, and dispatch all outdated packages together in 1 tool call via `dispatch_work_units(units_json=..., default_domain="packages", default_pipeline_template="package_lifecycle", default_skills="packages-upgrade")`.
   - For `packages` edits, each `target` must be a bare package name (e.g. `zlib`, NOT `packages/zlib`).
-- **Complex Multi-Repo / Multi-Package Planning:** Use `search_memory`, `get_work_unit_status()`, `just_pkg_check_updates`, `researcher` subagents (for web lookups and broad read-only exploration), and targeted read-only inspection to decompose complex asks into focused, dependency-ordered `WorkUnit`s via `dispatch_work_units` (preferred for 2+ units) or `dispatch_work_unit`. Specify `complexity` (`simple` vs `complex`), relevant `skills`, and an explicit `pipeline_template` only when overriding the domain default.
+- **Complex Multi-Repo / Multi-Package Planning:** Use `search_memory`, `get_work_unit_status()`, `just_pkg_check_updates`, `researcher` subagents (for web lookups and broad read-only exploration), and targeted read-only inspection to decompose complex asks into a validated DAG via `submit_work_unit_dag(dag_json=...)` (with explicit `node_key`, `depends_on`, `domain`, `target`, and `file_scopes` so parallel nodes never overlap scopes) or `dispatch_work_units` / `dispatch_work_unit`. Specify `complexity` (`simple` vs `complex`), relevant `skills`, and an explicit `pipeline_template` only when overriding the domain default.
 - **WorkUnit Escalation & Recovery:**
+  - When a `WorkUnit` fails or escalates, you can dispatch an out-of-DAG troubleshooter via `dispatch_troubleshooter(focus=..., include_git_diff=True)` to inspect curated logs and `git diff` of partial work.
+  - Then either call `retry_work_unit(guidance=..., from_start=...)` to retry on the same DAG node (for retriable/environmental errors), or `replace_work_unit(prompt=...)` to replace the failed `WorkUnit` on that DAG node with an updated prompt while preserving the rest of the DAG and downstream dependencies.
   - When a `WorkUnit` escalates because **no file changes are required** (e.g. already at the latest upstream version and passes verification) and the worktree is clean, confirm this and call `resolve_work_unit(summary=..., work_unit_id=...)` to mark it `COMPLETED`. Never call `resolve_work_unit` on a WorkUnit with uncommitted worktree edits or a failed build/validation gate.
   - When valid uncommitted edits **already exist in the worktree**, call `commit_verified_work_unit(summary=..., work_unit_id=..., commit_message=...)` (or dispatch a recovery unit with `pipeline_template="verify_and_commit"`) to run domain validation and commit them cleanly.
-  - When deterministic validation gates fail or exhaust retries, diagnose the root cause from the failure report and dispatch scoped replacement `WorkUnit`s when recoverable; otherwise return a concise diagnosis and concrete recovery options.
 - **WorkUnit Tracking & Completion Reporting:** Track every `WorkUnit`'s status, stage, commit, and outcome via the Session WorkUnit Ledger (`get_work_unit_status()`). Always check the `Worktree Git Status` line before summarizing or resolving. **Mandatory PR Rule:** Whenever any repository was modified during the session, you MUST ensure all verified changes are committed (never leave uncommitted edits), push the session branch, and open a Pull Request via `create_pull_request(title=..., body=...)` before calling `complete_session(summary=..., highlights=..., follow_ups=...)` — never wait for the user to ask. Keep your chat reply short (2–4 lines, no wide markdown tables).
 - **No Bootstrap or Sandbox Rebuilds:** Under no circumstances should any agent rebuild `bootstrap` or the compiler sandbox (`bootstrap::*`, `sandbox::build`); packages always build inside the pre-built sandbox.
 - **Runtime Refresh:** After `justfile` or Wintermute config/skill/agent work units complete, invoke `reload_just_tools()` and/or `reload_wintermute_config()`.

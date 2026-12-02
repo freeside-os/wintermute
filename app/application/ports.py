@@ -11,6 +11,7 @@ from app.domain.cost import CostLedgerEntry, ModelPricing, TokenUsage
 from app.domain.models import (
     AgentRole,
     Attachment,
+    DagNode,
     JustRecipeSpec,
     KnowledgeEntry,
     SessionPullRequest,
@@ -128,6 +129,14 @@ class StoragePort(Protocol):
     async def get_work_unit(self, work_unit_id: str) -> WorkUnit | None: ...
 
     async def list_work_units(self, task_id: str) -> list[WorkUnit]: ...
+
+    async def upsert_dag_node(self, node: DagNode) -> None: ...
+
+    async def upsert_dag_nodes(self, nodes: Sequence[DagNode]) -> None: ...
+
+    async def get_dag_node(self, node_id: str) -> DagNode | None: ...
+
+    async def list_dag_nodes(self, task_id: str) -> list[DagNode]: ...
 
     async def upsert_subagent_run(self, run: SubagentRun) -> None: ...
 
@@ -336,6 +345,10 @@ class JustToolProviderPort(Protocol):
         domain: str | None = None,
         task_id: str | None = None,
         dispatch_callback: Callable[..., Awaitable[str]] | None = None,
+        submit_dag_callback: Callable[..., Awaitable[str]] | None = None,
+        troubleshoot_callback: Callable[..., Awaitable[str]] | None = None,
+        retry_work_unit_callback: Callable[..., Awaitable[str]] | None = None,
+        replace_work_unit_callback: Callable[..., Awaitable[str]] | None = None,
         escalate_callback: Callable[..., Awaitable[str]] | None = None,
         resolve_callback: Callable[..., Awaitable[str]] | None = None,
         commit_verified_callback: Callable[..., Awaitable[str]] | None = None,

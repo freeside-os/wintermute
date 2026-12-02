@@ -28,6 +28,7 @@ from app.domain.cost import (
 from app.domain.models import (
     AgentRole,
     Attachment,
+    DagNode,
     KnowledgeEntry,
     SessionPullRequest,
     SubagentRun,
@@ -175,6 +176,30 @@ class SQLiteStorageAdapter(StoragePort):
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS dag_nodes (
+                    id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL,
+                    node_key TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    domain TEXT NOT NULL,
+                    target TEXT,
+                    file_scopes_json TEXT NOT NULL DEFAULT '[]',
+                    depends_on_json TEXT NOT NULL DEFAULT '[]',
+                    pipeline_template TEXT NOT NULL DEFAULT '',
+                    complexity TEXT NOT NULL DEFAULT 'simple',
+                    skills_json TEXT NOT NULL DEFAULT '[]',
+                    prompt TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'PENDING',
+                    active_work_unit_id TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE (task_id, node_key),
+                    FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_dag_nodes_task_id
+                    ON dag_nodes(task_id);
+
                 CREATE TABLE IF NOT EXISTS work_units (
                     id TEXT PRIMARY KEY,
                     task_id TEXT NOT NULL,
@@ -193,6 +218,10 @@ class SQLiteStorageAdapter(StoragePort):
                     commit_sha TEXT,
                     status TEXT NOT NULL,
                     summary TEXT NOT NULL DEFAULT '',
+                    dag_node_id TEXT,
+                    attempt INTEGER NOT NULL DEFAULT 1,
+                    kind TEXT NOT NULL DEFAULT 'execution',
+                    replaces_work_unit_id TEXT,
                     FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
                 );
 
@@ -427,6 +456,20 @@ class SQLiteStorageAdapter(StoragePort):
             if "skills_json" not in cols:
                 await conn.execute(
                     "ALTER TABLE work_units ADD COLUMN skills_json TEXT NOT NULL DEFAULT '[]'"
+                )
+            if "dag_node_id" not in cols:
+                await conn.execute("ALTER TABLE work_units ADD COLUMN dag_node_id TEXT")
+            if "attempt" not in cols:
+                await conn.execute(
+                    "ALTER TABLE work_units ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1"
+                )
+            if "kind" not in cols:
+                await conn.execute(
+                    "ALTER TABLE work_units ADD COLUMN kind TEXT NOT NULL DEFAULT 'execution'"
+                )
+            if "replaces_work_unit_id" not in cols:
+                await conn.execute(
+                    "ALTER TABLE work_units ADD COLUMN replaces_work_unit_id TEXT"
                 )
             t_cursor = await conn.execute("PRAGMA table_info(tasks)")
             t_cols = {row[1] for row in await t_cursor.fetchall()}
@@ -848,6 +891,12 @@ class SQLiteStorageAdapter(StoragePort):
             commit_sha=row["commit_sha"],
             status=row["status"],
             summary=row["summary"],
+            dag_node_id=row["dag_node_id"] if "dag_node_id" in raw_keys else None,
+            attempt=int(row["attempt"]) if "attempt" in raw_keys and row["attempt"] is not None else 1,
+            kind=(row["kind"] or "execution") if "kind" in raw_keys else "execution",
+            replaces_work_unit_id=(
+                row["replaces_work_unit_id"] if "replaces_work_unit_id" in raw_keys else None
+            ),
         )
 
     async def upsert_work_unit(self, work_unit: WorkUnit) -> None:
@@ -857,8 +906,9 @@ class SQLiteStorageAdapter(StoragePort):
                 INSERT INTO work_units (
                     id, task_id, title, domain, target, pipeline_template, complexity,
                     skills_json, prompt, current_stage_idx, current_stage_name, gate_attempts_json,
-                    last_file_modified_at, last_gate_passed_at, commit_sha, status, summary
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    last_file_modified_at, last_gate_passed_at, commit_sha, status, summary,
+                    dag_node_id, attempt, kind, replaces_work_unit_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     title=excluded.title,
                     domain=excluded.domain,
@@ -874,7 +924,11 @@ class SQLiteStorageAdapter(StoragePort):
                     last_gate_passed_at=excluded.last_gate_passed_at,
                     commit_sha=excluded.commit_sha,
                     status=excluded.status,
-                    summary=excluded.summary
+                    summary=excluded.summary,
+                    dag_node_id=excluded.dag_node_id,
+                    attempt=excluded.attempt,
+                    kind=excluded.kind,
+                    replaces_work_unit_id=excluded.replaces_work_unit_id
                 """,
                 (
                     work_unit.id,
@@ -894,6 +948,10 @@ class SQLiteStorageAdapter(StoragePort):
                     work_unit.commit_sha,
                     work_unit.status,
                     work_unit.summary,
+                    work_unit.dag_node_id,
+                    int(work_unit.attempt or 1),
+                    work_unit.kind or "execution",
+                    work_unit.replaces_work_unit_id,
                 ),
             )
 
@@ -914,6 +972,94 @@ class SQLiteStorageAdapter(StoragePort):
                 (task_id,),
             )
             return [self._row_to_work_unit(r) for r in await cursor.fetchall()]
+
+    @staticmethod
+    def _row_to_dag_node(row: aiosqlite.Row) -> DagNode:
+        return DagNode(
+            id=row["id"],
+            task_id=row["task_id"],
+            node_key=row["node_key"],
+            title=row["title"],
+            domain=row["domain"],
+            target=row["target"],
+            file_scopes=list(json.loads(row["file_scopes_json"] or "[]")),
+            depends_on=list(json.loads(row["depends_on_json"] or "[]")),
+            pipeline_template=row["pipeline_template"],
+            complexity=row["complexity"],
+            skills=list(json.loads(row["skills_json"] or "[]")),
+            prompt=row["prompt"],
+            status=row["status"],
+            active_work_unit_id=row["active_work_unit_id"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    async def upsert_dag_node(self, node: DagNode) -> None:
+        await self.upsert_dag_nodes([node])
+
+    async def upsert_dag_nodes(self, nodes: Sequence[DagNode]) -> None:
+        if not nodes:
+            return
+
+        async def _op(conn: aiosqlite.Connection) -> None:
+            for node in nodes:
+                await conn.execute(
+                    """
+                    INSERT INTO dag_nodes (
+                        id, task_id, node_key, title, domain, target, file_scopes_json,
+                        depends_on_json, pipeline_template, complexity, skills_json,
+                        prompt, status, active_work_unit_id, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        node_key=excluded.node_key,
+                        title=excluded.title,
+                        domain=excluded.domain,
+                        target=excluded.target,
+                        file_scopes_json=excluded.file_scopes_json,
+                        depends_on_json=excluded.depends_on_json,
+                        pipeline_template=excluded.pipeline_template,
+                        complexity=excluded.complexity,
+                        skills_json=excluded.skills_json,
+                        prompt=excluded.prompt,
+                        status=excluded.status,
+                        active_work_unit_id=excluded.active_work_unit_id,
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        node.id,
+                        node.task_id,
+                        node.node_key,
+                        node.title,
+                        node.domain,
+                        node.target,
+                        json.dumps(list(node.file_scopes)),
+                        json.dumps(list(node.depends_on)),
+                        node.pipeline_template,
+                        node.complexity,
+                        json.dumps(list(node.skills)),
+                        node.prompt,
+                        node.status,
+                        node.active_work_unit_id,
+                        node.created_at,
+                        node.updated_at,
+                    ),
+                )
+
+        await self._run_write(_op)
+
+    async def get_dag_node(self, node_id: str) -> DagNode | None:
+        async with self._connect() as conn:
+            cursor = await conn.execute("SELECT * FROM dag_nodes WHERE id = ?", (node_id,))
+            row = await cursor.fetchone()
+            return self._row_to_dag_node(row) if row else None
+
+    async def list_dag_nodes(self, task_id: str) -> list[DagNode]:
+        async with self._connect() as conn:
+            cursor = await conn.execute(
+                "SELECT * FROM dag_nodes WHERE task_id = ? ORDER BY rowid ASC",
+                (task_id,),
+            )
+            return [self._row_to_dag_node(r) for r in await cursor.fetchall()]
 
     async def upsert_subagent_run(self, run: SubagentRun) -> None:
         async def _op(conn: aiosqlite.Connection) -> None:
@@ -1888,6 +2034,10 @@ class SQLiteStorageAdapter(StoragePort):
                 await conn.execute(
                     "UPDATE work_units SET status = 'PENDING' WHERE task_id = ? AND status = 'RUNNING'",
                     (task.id,),
+                )
+                await conn.execute(
+                    "UPDATE dag_nodes SET status = 'PENDING', updated_at = ? WHERE task_id = ? AND status = 'RUNNING'",
+                    (now, task.id),
                 )
 
             cur_runs = await conn.execute(

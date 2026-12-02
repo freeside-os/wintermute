@@ -1,6 +1,6 @@
-{#- Swap target for WorkUnit actions + live refresh. The list swaps in place;
+{#- Swap target for Sub-task / WorkUnit actions + live refresh. The list swaps in place;
     the center-pane details ride along as an out-of-band swap. -#}
 {% include "partials/wu_list.html" %}
-<span id="wu-count" class="wm-count" hx-swap-oob="true">{{ work_units | length }}</span>
+<span id="wu-count" class="wm-count" hx-swap-oob="true">{{ subtasks | length }}</span>
 {% set wu_oob = true %}
 {% include "partials/wu_details.html" %}
