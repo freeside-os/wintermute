@@ -186,10 +186,10 @@ async def test_web_session_lifecycle_hitl_diff_and_approve(tmp_path: Path) -> No
         for _ in range(60):
             d_r = await client.get(f"/api/sessions/{fp_id}")
             d_j = await d_r.json()
-            if d_j["session"]["status"] == "COMPLETED":
+            if d_j["session"]["status"] == "READY_FOR_REVIEW":
                 break
             await asyncio.sleep(0.02)
-        assert d_j["session"]["status"] == "COMPLETED"
+        assert d_j["session"]["status"] == "READY_FOR_REVIEW"
         assert len(d_j["work_units"]) == 1
         wu_id = d_j["work_units"][0]["id"]
         assert d_j["cost"]["total_usd"] > 0.0
@@ -214,9 +214,9 @@ async def test_web_session_lifecycle_hitl_diff_and_approve(tmp_path: Path) -> No
             assert marker in frag_html
             assert "<html" not in frag_html
 
-        # Quick-filter groups on the sessions list
-        done = await client.get("/sessions?partial=rows&group=done", headers=hx)
-        assert fp_id in await done.text()
+        # Quick-filter groups on the sessions list (READY_FOR_REVIEW is in reviewable/actionable)
+        review_grp = await client.get("/sessions?partial=rows&group=review", headers=hx)
+        assert fp_id in await review_grp.text()
 
         # Rename session
         ren_r = await client.patch(
@@ -234,7 +234,7 @@ async def test_web_session_lifecycle_hitl_diff_and_approve(tmp_path: Path) -> No
         assert diffs and diffs[0]["repo"] == "docs"
         assert diffs[0]["has_changes"] is True
 
-        # Request Changes -> runs follow-up and returns to COMPLETED
+        # Request Changes -> runs follow-up and returns to READY_FOR_REVIEW
         rc_r = await client.post(
             f"/api/sessions/{fp_id}/request-changes",
             content=JSONContent({"feedback": "Also polish heading"}),
@@ -243,7 +243,7 @@ async def test_web_session_lifecycle_hitl_diff_and_approve(tmp_path: Path) -> No
         assert rc_r.status == 202
         for _ in range(60):
             d_r2 = await client.get(f"/api/sessions/{fp_id}")
-            if (await d_r2.json())["session"]["status"] == "COMPLETED":
+            if (await d_r2.json())["session"]["status"] in {"READY_FOR_REVIEW", "COMPLETED"}:
                 break
             await asyncio.sleep(0.02)
 
@@ -1122,7 +1122,7 @@ async def test_work_units_partial_reflects_new_units_status_and_no_store(tmp_pat
         r0 = await client.get(f"/sessions/{task.id}?partial=work_units", headers=hx)
         assert r0.status == 200
         assert r0.headers.get_first(b"cache-control") == b"no-store"
-        assert "No work units dispatched yet." in await r0.text()
+        assert "No sub-tasks dispatched yet." in await r0.text()
 
         wu1 = WorkUnit(
             id="wu_part_1",
@@ -1559,6 +1559,7 @@ async def test_web_plan_review_routes_and_context(tmp_path: Path) -> None:
     await app.start()
     try:
         client = TestClient(app)
+        csrf_hdr = await _get_csrf_headers(client)
 
         # 1. Context & API flags with persisted plan_markdown + subsequent Q&A assistant reply
         qa_task = Task(
@@ -1689,5 +1690,162 @@ async def test_web_plan_review_routes_and_context(tmp_path: Path) -> None:
         assert r3["session"]["plan_approved"] is True
         assert len(r3["work_units"]) == 1
         assert r3["work_units"][0]["status"] == "COMPLETED"
+    finally:
+        await app.stop()
+
+
+@pytest.mark.asyncio
+async def test_web_approve_session_and_diff_panel_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.domain.models import Task, TaskStatus
+
+    container, _state = _make_web_container(tmp_path)
+    app = create_app(
+        container=container,
+        sync_pricing=False,
+        enable_telemetry_middleware=False,
+        start_scheduler=False,
+    )
+    await app.start()
+    try:
+        client = TestClient(app)
+        csrf_hdr = await _get_csrf_headers(client)
+        hx_headers = {**csrf_hdr, "HX-Request": "true"}
+
+        # 1. Plan review mode on GET /diff (HTMX)
+        plan_task = Task(
+            id="session_diff_plan",
+            title="Plan diff mode",
+            prompt="Plan feature",
+            status=TaskStatus.WAITING_FOR_INPUT,
+            mode="multi",
+            plan_mode=True,
+            plan_markdown="## Proposed Plan\n1. Step A",
+            plan_approved=False,
+            pending_question="Review the proposed plan above.",
+        )
+        await container.storage.upsert_task(plan_task)
+        r_plan_diff = await client.get(
+            f"/api/sessions/{plan_task.id}/diff", headers={"HX-Request": "true"}
+        )
+        assert r_plan_diff.status == 200
+        plan_diff_html = await r_plan_diff.text()
+        assert 'data-plan-review="1"' in plan_diff_html
+        assert "Proposed Plan" in plan_diff_html
+        assert f'/api/sessions/{plan_task.id}/plan/approve' in plan_diff_html
+
+        # 2. Wrong status for POST /approve -> 409
+        r_409 = await client.post(
+            f"/api/sessions/{plan_task.id}/approve",
+            content=JSONContent({}),
+            headers=csrf_hdr,
+        )
+        assert r_409.status == 409
+
+        # 3. READY_FOR_REVIEW session: GET /diff (HTMX) + ApprovalError -> 502 JSON / HTMX banner
+        rev_task = Task(
+            id="session_approve_flow",
+            title="Approve flow session",
+            prompt="Implement feature",
+            status=TaskStatus.READY_FOR_REVIEW,
+            mode="multi",
+            branch_name="wintermute/session_approve_flow",
+            worktree_path=str(tmp_path / "wt_app"),
+            completion_report={"summary": "Implemented feature", "awaiting_change_approval": True},
+        )
+        await container.storage.upsert_task(rev_task)
+
+        r_rev_diff = await client.get(
+            f"/api/sessions/{rev_task.id}/diff", headers={"HX-Request": "true"}
+        )
+        assert r_rev_diff.status == 200
+        rev_diff_html = await r_rev_diff.text()
+        assert 'data-task-status="READY_FOR_REVIEW"' in rev_diff_html
+        assert "Approve, Push &amp; Create PR" in rev_diff_html
+
+        async def _verify_ok(_task_id: str, *, auto_push: bool = True):
+            return (
+                {
+                    "ok": True,
+                    "has_changes": True,
+                    "dirty_repos": [],
+                    "unpushed_repos": [] if auto_push else ["docs"],
+                    "repos": [
+                        {
+                            "repo": "docs",
+                            "branch": "wintermute/session_approve_flow",
+                            "commits": [{"sha": "abc1234", "subject": "docs: update"}],
+                        }
+                    ],
+                    "blockers": [],
+                },
+                [{"repo": "docs", "ok": True}] if auto_push else [],
+            )
+
+        monkeypatch.setattr(container.session_runner, "_verify_and_push_worktree", _verify_ok)
+        monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+        monkeypatch.delenv("GITHUB_PAT", raising=False)
+
+        # Missing token -> ApprovalError (502 JSON)
+        r_err_json = await client.post(
+            f"/api/sessions/{rev_task.id}/approve",
+            content=JSONContent({}),
+            headers=csrf_hdr,
+        )
+        assert r_err_json.status == 502
+        assert "GITHUB_TOKEN" in (await r_err_json.json())["error"]
+
+        # HTMX failure returns session_header with failure notice while keeping READY_FOR_REVIEW
+        r_err_hx = await client.post(
+            f"/api/sessions/{rev_task.id}/approve",
+            content=JSONContent({}),
+            headers=hx_headers,
+        )
+        assert r_err_hx.status == 200
+        err_hx_html = await r_err_hx.text()
+        assert 'data-task-status="READY_FOR_REVIEW"' in err_hx_html
+        assert "Approval failed" in err_hx_html
+
+        # 4. Successful approval with mocked token & PR creation -> COMPLETED
+        async def _fake_create_pr(**kwargs: Any) -> dict[str, Any]:
+            return {
+                "url": "https://github.com/freeside-os/docs/pull/777",
+                "number": 777,
+                "title": kwargs["title"],
+                "existing": False,
+            }
+
+        async def _fake_remote(*_args: Any, **_kwargs: Any) -> Any:
+            class _Proc:
+                returncode = 0
+
+                async def communicate(self) -> tuple[bytes, bytes]:
+                    return b"https://github.com/freeside-os/docs.git\n", b""
+
+            return _Proc()
+
+        monkeypatch.setenv("GITHUB_TOKEN", "ghp-test-token")
+        monkeypatch.setattr("app.adapters.outbound.github_pr.create_github_pull_request", _fake_create_pr)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_remote)
+
+        r_ok_hx = await client.post(
+            f"/api/sessions/{rev_task.id}/approve",
+            content=JSONContent({}),
+            headers=hx_headers,
+        )
+        assert r_ok_hx.status == 200
+        ok_hx_html = await r_ok_hx.text()
+        assert 'data-task-status="COMPLETED"' in ok_hx_html
+
+        # COMPLETED session GET /diff (HTMX) renders read-only diff panel
+        r_done_diff = await client.get(
+            f"/api/sessions/{rev_task.id}/diff", headers={"HX-Request": "true"}
+        )
+        assert r_done_diff.status == 200
+        done_diff_html = await r_done_diff.text()
+        assert 'data-task-status="COMPLETED"' in done_diff_html
+        assert "Approve, Push &amp; Create PR" not in done_diff_html
+        assert "https://github.com/freeside-os/docs/pull/777" in done_diff_html
     finally:
         await app.stop()

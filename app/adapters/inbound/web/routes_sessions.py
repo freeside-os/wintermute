@@ -27,7 +27,7 @@ from app.application.attachments import (
     ValidatedUpload,
     validate_image_uploads,
 )
-from app.application.session_runner_service import OpenPullRequestsError
+from app.application.session_runner_service import ApprovalError, OpenPullRequestsError
 from app.bootstrap.container import AppContainer
 from app.domain.models import AgentRole, StageKind, TaskStatus, utcnow_iso
 
@@ -1897,13 +1897,32 @@ def register_session_routes(
                 request,
                 "partials/diff_panel.html",
                 {
-                    "task": task,
+                    **ctx,
                     "diffs": diffs,
-                    "completion_report": ctx.get("completion_report"),
-                    "has_completion_report": ctx.get("has_completion_report", False),
                 },
             )
         return json_response({"task_id": task.id, "diffs": diffs})
+
+    @app.router.post("/api/sessions/{task_id}/approve")
+    async def api_approve_session(request: Request, task_id: str) -> Response:
+        try:
+            validate_safe_id(task_id, label="session_id")
+            task = await container.scheduler.approve_session(task_id)
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=400)
+        except KeyError as exc:
+            return json_response({"error": str(exc)}, status=404)
+        except ApprovalError as exc:
+            if is_htmx(request):
+                ctx = await _load_session_detail_context(container, task_id)
+                return render_template(jinja_env, request, "partials/session_header.html", ctx)
+            return json_response({"error": str(exc)}, status=502)
+        except RuntimeError as exc:
+            return json_response({"error": str(exc)}, status=409)
+        if is_htmx(request):
+            ctx = await _load_session_detail_context(container, task.id)
+            return render_template(jinja_env, request, "partials/session_header.html", ctx)
+        return json_response({"session": _task_to_dict(task)}, status=200)
 
     @app.router.post("/api/sessions/{task_id}/request-changes")
     async def api_request_changes(request: Request, task_id: str) -> Response:

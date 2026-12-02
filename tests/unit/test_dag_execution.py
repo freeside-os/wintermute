@@ -306,7 +306,7 @@ async def test_out_of_dag_troubleshooter_retry_and_replacement_recovery(tmp_path
 
     res = await container.session_runner.execute_prompt("Run DAG with retry", mode="multi", use_worktree=True)
     assert res.completed is True
-    assert res.task.status == TaskStatus.COMPLETED
+    assert res.task.status == TaskStatus.READY_FOR_REVIEW
     assert len(troubleshooter_prompts) == 1
     assert "Partial Work Git Diff:" in troubleshooter_prompts[0]
     assert "README.md" in troubleshooter_prompts[0]

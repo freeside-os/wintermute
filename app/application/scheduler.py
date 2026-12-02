@@ -773,6 +773,23 @@ class SessionScheduler:
         )
         return task
 
+    async def approve_session(self, task_id: str) -> Task:
+        if task_id in self._running_tasks or task_id in self._queued_jobs:
+            raise RuntimeError(
+                "Session has an active or queued run; wait for it to finish before approving."
+            )
+        task = await self.session_runner.approve_session(task_id)
+        self.event_bus.publish(
+            task.id,
+            "TASK_COMPLETED",
+            {
+                "status": task.status.value,
+                "approved": True,
+            },
+        )
+        self._emit_scheduler_update(task.id)
+        return task
+
     async def pause_session(self, task_id: str) -> Task:
         task = await self.session_runner.resolve_session(task_id)
         if task.status.is_terminal:

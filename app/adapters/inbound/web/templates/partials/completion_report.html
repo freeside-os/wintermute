@@ -34,7 +34,7 @@
       rep.blockers | length != 1 }}</span>
     {% endif %}
     <span class="wm-grow"></span>
-    <span class="wm-mono wm-small">{{ rep.total_usd | usd2 }} · {{ rep.total_tokens | tokens_short }} tok</span>
+    <span class="wm-mono wm-small">{{ (rep.total_usd | default(0, true)) | usd2 }} · {{ (rep.total_tokens | default(0, true)) | tokens_short }} tok</span>
   </div>
 
   {% if rep.approval_error %}

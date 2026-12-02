@@ -402,15 +402,35 @@ async def test_complete_session_auto_creates_pr_when_committed_without_pr(
     monkeypatch.setattr(container.session_runner, "_verify_and_push_worktree", _fake_verify)
     monkeypatch.setattr("app.adapters.outbound.github_pr.create_github_pull_request", _fake_create_pr)
 
+    from app.domain.models import TaskStatus
+
+    await container.storage.upsert_task(task)
     holder: dict[str, Any] = {}
     on_create_pr = container.session_runner._make_create_pr_callback(task, report_holder=holder)
     on_complete = container.session_runner._make_complete_session_callback(
         task, report_holder=holder, create_pr_callback=on_create_pr
     )
     out = await on_complete(summary="docs: update guide", highlights="Updated guide")
+    # complete_session must NOT push or create PRs before user approval
+    assert len(pr_calls) == 0
+    assert holder["awaiting_change_approval"] is True
+    assert "Review drawer" in out
+
+    # Explicit approval pushes and creates the PR, then marks COMPLETED
+    task.status = TaskStatus.READY_FOR_REVIEW
+    task.completion_report = {
+        "summary": "docs: update guide",
+        "highlights": ["Updated guide"],
+        "awaiting_change_approval": True,
+    }
+    await container.storage.upsert_task(task)
+    approved = await container.session_runner.approve_session(task.id)
     assert len(pr_calls) == 1
-    assert "https://github.com/freeside-os/docs/pull/201" in out
-    assert len(holder["pull_requests"]) == 1
+    assert approved.status == TaskStatus.COMPLETED
+    assert approved.completion_report is not None
+    assert approved.completion_report["awaiting_change_approval"] is False
+    assert approved.completion_report["pr_url"] == "https://github.com/freeside-os/docs/pull/201"
+    assert len(approved.completion_report["pull_requests"]) == 1
 
 
 @pytest.mark.asyncio
@@ -598,15 +618,30 @@ async def test_complete_session_handles_missing_token_gracefully(
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     monkeypatch.delenv("GITHUB_PAT", raising=False)
     monkeypatch.setattr(container.session_runner, "_verify_and_push_worktree", _fake_verify)
+    from app.application.session_runner_service import ApprovalError
+    from app.domain.models import TaskStatus
+
+    await container.storage.upsert_task(task)
     holder: dict[str, Any] = {}
     on_create_pr = container.session_runner._make_create_pr_callback(task, report_holder=holder)
     on_complete = container.session_runner._make_complete_session_callback(
         task, report_holder=holder, create_pr_callback=on_create_pr
     )
     out = await on_complete(summary="docs: update guide")
-    assert "did not complete" in out
-    assert "GITHUB_TOKEN" in out
+    assert "Review drawer" in out
     assert not holder.get("pull_requests")
+
+    task.status = TaskStatus.READY_FOR_REVIEW
+    task.completion_report = {"summary": "docs: update guide", "awaiting_change_approval": True}
+    await container.storage.upsert_task(task)
+    with pytest.raises(ApprovalError, match="GITHUB_TOKEN"):
+        await container.session_runner.approve_session(task.id)
+
+    persisted = await container.storage.get_task(task.id)
+    assert persisted is not None
+    assert persisted.status == TaskStatus.READY_FOR_REVIEW
+    assert persisted.completion_report is not None
+    assert "GITHUB_TOKEN" in persisted.completion_report.get("approval_error", "")
 
 
 @pytest.mark.asyncio
@@ -809,3 +844,104 @@ async def test_list_github_pr_comments_and_reviews() -> None:
     assert len(reviews) == 1
     assert reviews[0]["id"] == 501
     assert reviews[0]["state"] == "CHANGES_REQUESTED"
+
+
+@pytest.mark.asyncio
+async def test_finalize_task_status_transitions_ready_for_review_completed_and_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.domain.models import Task, TaskStatus
+
+    ws = tmp_path / "ws"
+    wt = tmp_path / "wt"
+    (ws / "docs").mkdir(parents=True)
+    (wt / "docs").mkdir(parents=True)
+    cfg = load_config(workspace_root=ws)
+    container = build_container(config=cfg)
+    await container.initialize(sync_pricing=False)
+
+    # 1. Local commits exist without PR -> READY_FOR_REVIEW (never auto-pushed)
+    push_flags: list[bool] = []
+
+    async def _verify_commits(_task_id: str, *, auto_push: bool = True) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        push_flags.append(auto_push)
+        return (
+            {
+                "ok": False,
+                "has_changes": True,
+                "dirty_repos": [],
+                "unpushed_repos": ["docs"],
+                "repos": [{"repo": "docs", "branch": "wintermute/t_rev", "commits": 1}],
+                "blockers": ["docs: 1 unpushed commit(s) on wintermute/t_rev"],
+            },
+            [],
+        )
+
+    monkeypatch.setattr(container.session_runner, "_verify_and_push_worktree", _verify_commits)
+    t_rev = Task(
+        id="t_rev",
+        title="Needs review",
+        prompt="Edit docs",
+        branch_name="wintermute/t_rev",
+        worktree_path=str(wt),
+    )
+    await container.storage.upsert_task(t_rev)
+    await container.session_runner._finalize_task_status(
+        t_rev, [], "Summary of changes", coordinator_report={"summary": "Summary of changes"}
+    )
+    assert push_flags == [False]
+    assert t_rev.status == TaskStatus.READY_FOR_REVIEW
+    assert t_rev.completion_report is not None
+    assert t_rev.completion_report["awaiting_change_approval"] is True
+
+    # 2. No repo changes -> COMPLETED
+    async def _verify_clean(_task_id: str, *, auto_push: bool = True) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        return (
+            {"ok": True, "has_changes": False, "dirty_repos": [], "unpushed_repos": [], "repos": [], "blockers": []},
+            [],
+        )
+
+    monkeypatch.setattr(container.session_runner, "_verify_and_push_worktree", _verify_clean)
+    t_clean = Task(
+        id="t_clean",
+        title="No changes",
+        prompt="Check docs",
+        branch_name="wintermute/t_clean",
+        worktree_path=str(wt),
+    )
+    await container.storage.upsert_task(t_clean)
+    await container.session_runner._finalize_task_status(
+        t_clean, [], "No changes needed", coordinator_report={"summary": "No changes needed"}
+    )
+    assert t_clean.status == TaskStatus.COMPLETED
+    assert t_clean.completion_report is not None
+    assert t_clean.completion_report["awaiting_change_approval"] is False
+
+    # 3. Dirty uncommitted files -> BLOCKED
+    async def _verify_dirty(_task_id: str, *, auto_push: bool = True) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        return (
+            {
+                "ok": False,
+                "has_changes": True,
+                "dirty_repos": ["docs"],
+                "unpushed_repos": [],
+                "repos": [{"repo": "docs", "branch": "wintermute/t_dirty", "commits": 0}],
+                "blockers": ["docs: uncommitted changes present"],
+            },
+            [],
+        )
+
+    monkeypatch.setattr(container.session_runner, "_verify_and_push_worktree", _verify_dirty)
+    t_dirty = Task(
+        id="t_dirty",
+        title="Dirty changes",
+        prompt="Edit docs",
+        branch_name="wintermute/t_dirty",
+        worktree_path=str(wt),
+    )
+    await container.storage.upsert_task(t_dirty)
+    await container.session_runner._finalize_task_status(
+        t_dirty, [], "Partial edits", coordinator_report={"summary": "Partial edits"}
+    )
+    assert t_dirty.status == TaskStatus.BLOCKED
+    assert "uncommitted changes present" in (t_dirty.error_message or "")

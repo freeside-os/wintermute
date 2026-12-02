@@ -3994,7 +3994,7 @@ class SessionRunnerService:
             )
             if should_check_git:
                 git_check, push_results = await self._verify_and_push_worktree(
-                    task.id, auto_push=True
+                    task.id, auto_push=False
                 )
 
             has_committed_or_dirty = bool(git_check.get("has_changes")) or any(
@@ -4009,7 +4009,7 @@ class SessionRunnerService:
                 except Exception:
                     has_committed_or_dirty = False
 
-            blockers: list[str] = list(git_check.get("blockers") or [])
+            blockers: list[str] = _non_push_git_blockers(git_check)
             if outcomes or coordinator_report or all_dag_nodes:
                 for node in incomplete_nodes:
                     blockers.append(
@@ -4022,15 +4022,31 @@ class SessionRunnerService:
                         f"WorkUnit {wu.id} ({wu.domain}/{wu.target or 'general'}) is {wu.status}"
                     )
 
+            persisted_prs = await self._load_and_backfill_session_prs(
+                task,
+                extra_prs=(coordinator_report or {}).get("pull_requests") or (),
+            )
+            _, pending_approval = _find_pending_approval_repos(
+                git_check, [p.to_dict() for p in persisted_prs]
+            )
+            awaiting_change_approval = False
+
             if blockers and (outcomes or has_committed_or_dirty or coordinator_report or incomplete_nodes):
-                # Hard completion gate: never mark COMPLETED while dirty files,
-                # unpushed commits, unfinished WorkUnits, or incomplete DAG nodes remain.
+                # Hard completion gate: never mark COMPLETED or READY_FOR_REVIEW while dirty files,
+                # unfinished WorkUnits, or incomplete DAG nodes remain.
                 task.status = TaskStatus.BLOCKED
                 task.review_summary = summary[:2000]
                 task.error_message = (
-                    "Completion blocked until all DAG nodes and changes are completed, committed, and pushed: "
+                    "Completion blocked until all DAG nodes and changes are completed and committed: "
                     + "; ".join(blockers[:4])
                 )
+            elif pending_approval:
+                # Mandatory review gate: any session with local commits awaiting push/PR
+                # transitions to READY_FOR_REVIEW until the user approves in the Review drawer.
+                task.status = TaskStatus.READY_FOR_REVIEW
+                task.review_summary = summary[:1000]
+                task.error_message = None
+                awaiting_change_approval = True
             elif not outcomes and not all_work_units and not all_dag_nodes and not coordinator_report and not has_committed_or_dirty:
                 # Conversational / Q&A / open planning turn without WorkUnit execution or explicit completion.
                 task.status = TaskStatus.IDLE
@@ -4050,6 +4066,8 @@ class SessionRunnerService:
                     push_results=push_results,
                     coordinator_report=coordinator_report,
                     blockers=blockers,
+                    pull_requests=[p.to_dict() for p in persisted_prs],
+                    awaiting_change_approval=awaiting_change_approval,
                 )
         else:
             task.status = TaskStatus.FAILED
@@ -4096,6 +4114,159 @@ class SessionRunnerService:
                 },
             )
         )
+
+    async def approve_session(self, task_id: str) -> Task:
+        """Approve a session in READY_FOR_REVIEW, push commits, create PRs, and mark COMPLETED."""
+        task = await self.resolve_session(task_id)
+        if task.status != TaskStatus.READY_FOR_REVIEW:
+            raise RuntimeError(
+                f"Session '{task.id}' is not ready for review (status: {task.status.value})."
+            )
+
+        existing_report = dict(task.completion_report or {})
+
+        async def _fail_approval(err_msg: str) -> None:
+            updated_report = dict(existing_report)
+            updated_report["approval_error"] = err_msg
+            updated_report["awaiting_change_approval"] = True
+            updated_report["status"] = TaskStatus.READY_FOR_REVIEW.value
+            task.completion_report = updated_report
+            task.status = TaskStatus.READY_FOR_REVIEW
+            task.updated_at = utcnow_iso()
+            await self._storage.upsert_task(task)
+            raise ApprovalError(err_msg)
+
+        git_check, _ = await self._verify_and_push_worktree(task.id, auto_push=False)
+        non_push_blockers = _non_push_git_blockers(git_check)
+        if non_push_blockers:
+            await _fail_approval(
+                "Cannot approve while uncommitted or blocked git state remains: "
+                + "; ".join(non_push_blockers[:4])
+            )
+
+        git_check, push_results = await self._verify_and_push_worktree(
+            task.id, auto_push=True
+        )
+        if git_check.get("blockers"):
+            await _fail_approval(
+                "Failed to push session branch: "
+                + "; ".join(str(b) for b in git_check["blockers"][:4])
+            )
+
+        persisted_prs = await self._load_and_backfill_session_prs(
+            task, extra_prs=existing_report.get("pull_requests") or ()
+        )
+        pr_dicts = [p.to_dict() for p in persisted_prs]
+        _, pending_approval = _find_pending_approval_repos(
+            git_check, pr_dicts
+        )
+
+        report_holder: dict[str, Any] = {
+            "summary": str(
+                existing_report.get("summary") or task.review_summary or ""
+            ).strip(),
+            "highlights": list(existing_report.get("highlights") or ()),
+            "follow_ups": list(existing_report.get("follow_ups") or ()),
+            "pull_requests": list(pr_dicts),
+        }
+
+        if pending_approval:
+            summary_body = report_holder["summary"] or f"Wintermute session {task.id}"
+            raw_title = (
+                (task.title or "").strip()
+                or (summary_body.splitlines()[0].strip() if summary_body else "")
+                or f"Wintermute session {task.id}"
+            )
+            pr_title = raw_title[:72] if len(raw_title) > 72 else raw_title
+            pr_body = summary_body
+            if report_holder["highlights"]:
+                pr_body += "\n\n### Highlights\n" + "\n".join(
+                    f"- {h}" for h in report_holder["highlights"]
+                )
+            create_pr_cb = self._make_create_pr_callback(
+                task, report_holder=report_holder
+            )
+            pr_result = await create_pr_cb(
+                title=pr_title,
+                body=pr_body,
+                base="main",
+            )
+            updated_prs = await self._load_and_backfill_session_prs(
+                task, extra_prs=report_holder.get("pull_requests") or ()
+            )
+            pr_dicts = [p.to_dict() for p in updated_prs]
+            existing_report["pull_requests"] = pr_dicts
+            if pr_dicts:
+                existing_report["pr_url"] = str(pr_dicts[0].get("url") or "")
+            _, still_pending = _find_pending_approval_repos(git_check, pr_dicts)
+            if still_pending:
+                await _fail_approval(
+                    pr_result
+                    or "Pull request creation did not complete for all modified repositories."
+                )
+
+        all_wus = await self._storage.list_work_units(task.id)
+        task.status = TaskStatus.COMPLETED
+        task.error_message = None
+        summary_text = (
+            report_holder["summary"]
+            or task.review_summary
+            or "Session changes approved and landed."
+        )
+        task.completion_report = await self._build_completion_report(
+            task,
+            summary=summary_text,
+            work_units=all_wus,
+            git_check=git_check,
+            push_results=push_results,
+            coordinator_report={
+                "summary": report_holder["summary"],
+                "highlights": report_holder["highlights"],
+                "follow_ups": report_holder["follow_ups"],
+            }
+            if report_holder["summary"] or report_holder["highlights"]
+            else None,
+            pull_requests=pr_dicts,
+            awaiting_change_approval=False,
+        )
+        if isinstance(task.completion_report, dict):
+            task.completion_report.pop("approval_error", None)
+        task.updated_at = utcnow_iso()
+        await self._storage.upsert_task(task)
+
+        pr_links = ", ".join(
+            str(p.get("url")) for p in pr_dicts if isinstance(p, dict) and p.get("url")
+        )
+        confirm_msg = (
+            f"Changes approved, pushed to `{task.branch_name or f'wintermute/{task.id}'}`, "
+            f"and Pull Request(s) created: {pr_links}"
+            if pr_links
+            else "Changes approved and session marked completed."
+        )
+        await self._storage.append_event(
+            TaskEvent(
+                id=new_id("evt"),
+                task_id=task.id,
+                source="session_runner",
+                event_type="TASK_COMPLETED",
+                content=confirm_msg[:500],
+                metadata={
+                    "status": TaskStatus.COMPLETED.value,
+                    "approved": True,
+                    "pull_requests": pr_dicts,
+                    "push_results": push_results,
+                },
+            )
+        )
+        await self._storage.append_task_message(
+            TaskMessage(
+                id=new_id("msg"),
+                task_id=task.id,
+                sender="assistant",
+                content=confirm_msg,
+            )
+        )
+        return task
 
     async def request_changes(self, task_id: str, feedback: str) -> Task:
         """Record review feedback on a session so it continues iterating in its worktree."""

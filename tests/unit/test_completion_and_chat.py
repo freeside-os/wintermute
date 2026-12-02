@@ -163,19 +163,29 @@ async def test_session_completion_gate_auto_pushes_and_blocks_dirty_worktree(tmp
     )
     await container.initialize()
 
-    # Run session: should commit, auto-push wintermute/<id>, mark COMPLETED, and populate completion_report
+    # Run session: should commit locally, transition to READY_FOR_REVIEW without pushing, and populate completion_report
     res = await container.session_runner.execute_prompt(
         "Update docs README", domain="docs"
     )
-    assert res.task.status == TaskStatus.COMPLETED
+    assert res.task.status == TaskStatus.READY_FOR_REVIEW
     assert res.task.completion_report is not None
     rep = res.task.completion_report
     assert rep["summary"] == "Updated docs README and verified."
     assert rep["highlights"] == ["Updated README heading", "Verified clean diff"]
-    assert rep["git"]["ok"] is True
+    assert rep["awaiting_change_approval"] is True
     assert rep["blockers"] == []
 
-    # Verify session branch was pushed to origin
+    # Verify session branch was NOT pushed to origin before user approval
+    refs_before = subprocess.run(
+        ["git", "show-ref", "--heads"], cwd=bare_docs, check=True, capture_output=True, text=True
+    ).stdout
+    assert f"refs/heads/wintermute/{res.task.id}" not in refs_before
+
+    # Pushing on approval pushes the session branch to origin
+    git_after, _ = await container.session_runner._verify_and_push_worktree(
+        res.task.id, auto_push=True
+    )
+    assert git_after["ok"] is True
     refs = subprocess.run(
         ["git", "show-ref", "--heads"], cwd=bare_docs, check=True, capture_output=True, text=True
     ).stdout
@@ -410,11 +420,11 @@ async def test_tdd_implement_advances_when_uncommitted_edits_already_exist_and_w
     assert pre_write_rejections[0] is not None and "production file" in pre_write_rejections[0]
     assert pre_write_rejections[1] is None
     assert res.completed is True
-    assert res.task.status == TaskStatus.COMPLETED
+    assert res.task.status == TaskStatus.READY_FOR_REVIEW
     assert res.work_units[0].status == "COMPLETED"
     assert res.work_units[0].commit_sha
     assert res.task.completion_report is not None
-    assert res.task.completion_report["git"]["ok"] is True
+    assert res.task.completion_report["awaiting_change_approval"] is True
 
 
 @pytest.mark.asyncio
@@ -538,14 +548,18 @@ async def test_commit_verified_work_unit_and_worktree_justfile_copy_and_rebase_f
         "commit all the changes and push",
         task_id=task_id,
     )
-    assert res.task.status == TaskStatus.COMPLETED
+    assert res.task.status == TaskStatus.READY_FOR_REVIEW
     assert res.task.completion_report is not None
-    assert res.task.completion_report["git"]["ok"] is True
     assert res.task.completion_report["blockers"] == []
 
     wus = {w.id: w for w in await container.storage.list_work_units(task_id)}
     assert wus["wu_dirty"].status == "COMPLETED"
     assert wus["wu_sib"].status == "COMPLETED"
+
+    git_after, _ = await container.session_runner._verify_and_push_worktree(
+        task_id, auto_push=True
+    )
+    assert git_after["ok"] is True
 
     # Confirm both commits are on origin/wintermute/<task_id>
     origin_log = subprocess.run(
@@ -784,7 +798,7 @@ async def test_promote_built_packages_survives_worktree_cleanup_and_prunes_super
     res = await container.session_runner.execute_prompt(
         "Update bash", domain="packages"
     )
-    assert res.task.status == TaskStatus.COMPLETED
+    assert res.task.status == TaskStatus.READY_FOR_REVIEW
     # Host build/packages remains isolated from worktree builds
     assert (host_pkgs / "bash-5.2.21-1.tar.gz").exists()
     assert not (host_pkgs / "bash-5.2.37-1.tar.gz").exists()
