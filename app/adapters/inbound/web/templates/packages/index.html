@@ -6,9 +6,20 @@
   <div class="wm-page-head">
     <div>
       <h1>Packages</h1>
-      <p>Package build state, artifact versions, zero-LLM upstream tracking, and 1-click upgrades.</p>
+      <p>Package build staleness, sandbox &amp; live ISO freshness, upstream tracking, and 1-click rebuilds.</p>
     </div>
     <div class="wm-page-actions">
+      {% if data.summary.build_stale > 0 %}
+      <button type="button"
+              class="wm-btn-primary wm-btn-sm"
+              title="Run just pkg::build-stale"
+              hx-post="/api/workspace/just/run"
+              hx-vals='{{ {"recipe": "pkg::build-stale"} | tojson }}'
+              hx-target="#workspace-job-detail"
+              hx-swap="outerHTML">
+        {{ ui.icon("play", 13) }} Rebuild stale ({{ data.summary.build_stale }})
+      </button>
+      {% endif %}
       <button type="button"
               class="wm-btn-ghost wm-btn-sm"
               hx-get="/api/packages/updates?partial=1"
@@ -37,6 +48,7 @@
   <div class="wm-stat-inline" aria-label="Package summary">
     <span>Total <strong>{{ s.total }}</strong></span>
     <span>Built <strong class="wm-tone-ok">{{ s.built }}</strong></span>
+    <span>Stale <strong class="{% if s.build_stale %}wm-tone-warn{% endif %}">{{ s.build_stale }}</strong></span>
     <span>Build outdated <strong class="{% if s.build_outdated %}wm-tone-warn{% endif %}">{{ s.build_outdated }}</strong></span>
     <span>Not built <strong>{{ s.not_built }}</strong></span>
     <span>Updates available <strong class="{% if s.update_available %}wm-tone-warn{% else %}wm-tone-ok{% endif %}">{{ s.update_available }}</strong></span>
@@ -47,6 +59,37 @@
     <span>Active CVEs <strong class="{% if data.cve_summary.total_active %}wm-tone-err{% else %}wm-tone-ok{% endif %}">{{ data.cve_summary.total_active }}</strong></span>
     <span>Watch interval <strong>{{ data.config.interval_hours | int if data.config.interval_hours == (data.config.interval_hours | int) else data.config.interval_hours }}h</strong></span>
   </div>
+
+  {% if data.build_artifacts %}
+  <div class="wm-stat-inline" aria-label="Artifact freshness" style="margin-top: 0.5rem;">
+    {% for label, artifact, recipe, btn_label in [
+      ("Sandbox", data.build_artifacts.sandbox, "sandbox::build", "Build sandbox"),
+      ("Live ISO", data.build_artifacts.live, "live::build", "Build live ISO"),
+    ] %}
+    {% if artifact %}
+    <span style="display: inline-flex; align-items: center; gap: 0.45rem;">
+      <span>{{ label }}</span>
+      <span class="wm-status wm-tone-{{ artifact.state | tone }}" title="{{ (artifact.reasons or []) | join('; ') }}">
+        <span class="wm-dot"></span>
+        <span>{{ artifact.state }}</span>
+      </span>
+      {% if artifact.reasons %}
+      <span class="wm-faint wm-small">{{ artifact.reasons[0] | compact(42) }}</span>
+      {% endif %}
+      <button type="button"
+              class="wm-btn-ghost wm-btn-sm"
+              title="Run just {{ recipe }}"
+              hx-post="/api/workspace/just/run"
+              hx-vals='{{ {"recipe": recipe} | tojson }}'
+              hx-target="#workspace-job-detail"
+              hx-swap="outerHTML">
+        {{ ui.icon("play", 11) }} {{ btn_label }}
+      </button>
+    </span>
+    {% endif %}
+    {% endfor %}
+  </div>
+  {% endif %}
 
   <search>
     <form class="wm-toolbar"
@@ -81,6 +124,7 @@
       <select id="pkg-watch-build" name="build_status" class="wm-select-chip">
         <option value="">All builds</option>
         <option value="built" {% if filters.build_status == "built" %}selected{% endif %}>Built</option>
+        <option value="stale" {% if filters.build_status == "stale" %}selected{% endif %}>Stale</option>
         <option value="outdated" {% if filters.build_status == "outdated" %}selected{% endif %}>Build outdated</option>
         <option value="not_built" {% if filters.build_status == "not_built" %}selected{% endif %}>Not built</option>
       </select>

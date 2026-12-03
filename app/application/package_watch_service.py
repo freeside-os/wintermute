@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
+import os
+import shutil
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from app.adapters.outbound._subprocess import run_subprocess
 from app.adapters.outbound.sqlite_storage import SQLiteStorageAdapter
 from app.adapters.outbound.trivy_cve_scanner import TrivyCveScannerAdapter
 from app.adapters.outbound.upstream_checker import UpstreamCheckerAdapter
@@ -39,6 +43,8 @@ from app.domain.package_watch import (
 )
 
 logger = logging.getLogger(__name__)
+
+BuildStatusProvider = Callable[[Path], Awaitable[dict[str, Any] | None]]
 
 _SYSTEM_EVENT_CHANNEL = "system"
 _STARTUP_GRACE_SECONDS = 5.0
@@ -110,6 +116,40 @@ def _scan_manifests_sync(workspace_root: Path) -> list[PackageManifestInfo]:
     return manifests
 
 
+async def _default_build_status_provider(workspace_root: Path) -> dict[str, Any] | None:
+    """Query `fstools status --json` for deterministic package, sandbox, and live ISO freshness."""
+    packages_dir = _resolve_packages_src_dir(workspace_root)
+    output_dir = _resolve_packages_output_dir(workspace_root)
+    build_dir = output_dir.parent
+
+    fstools_bin = workspace_root / "build" / "fstools"
+    fstools_dir = workspace_root / "fstools"
+    if fstools_bin.is_file() and os.access(fstools_bin, os.X_OK):
+        cmd = [str(fstools_bin), "status", "--json"]
+    elif shutil.which("uv") and fstools_dir.is_dir():
+        cmd = ["uv", "run", "--directory", str(fstools_dir), "fstools", "status", "--json"]
+    elif shutil.which("fstools"):
+        cmd = ["fstools", "status", "--json"]
+    else:
+        return None
+
+    env = dict(os.environ)
+    env["FSTOOLS_PACKAGES_DIR"] = str(packages_dir)
+    env["FSTOOLS_BUILD_DIR"] = str(build_dir)
+    env["FSTOOLS_OUTPUT_DIR"] = str(output_dir)
+
+    rc, out, err = await run_subprocess(cmd, cwd=workspace_root, env=env, timeout=15.0)
+    if rc != 0:
+        logger.debug("fstools status --json exited %s: %s", rc, err.strip())
+        return None
+    try:
+        parsed = json.loads(out)
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError as exc:
+        logger.debug("Failed to parse fstools status --json output: %s", exc)
+        return None
+
+
 @dataclass(slots=True)
 class PackageWatchService:
     """Coordinates deterministic upstream package checks, persistence, and upgrade sessions."""
@@ -120,6 +160,7 @@ class PackageWatchService:
     scheduler: SessionScheduler
     event_bus: EventBus
     cve_scanner: TrivyCveScannerAdapter | None = None
+    build_status_provider: BuildStatusProvider | None = None
     _run_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     _cve_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     _active_run_id: str | None = field(default=None, init=False, repr=False)
@@ -560,6 +601,21 @@ class PackageWatchService:
             return manifests_local, built_local, modified_local
 
         manifests, built_map, modified_map = await asyncio.to_thread(_scan_local)
+        provider = self.build_status_provider or _default_build_status_provider
+        try:
+            fstools_status = await provider(ws_root)
+        except Exception as exc:
+            logger.debug("build_status_provider failed: %s", exc)
+            fstools_status = None
+
+        stale_map: dict[str, str] = {}
+        if isinstance(fstools_status, dict):
+            pkgs_sec = fstools_status.get("packages")
+            if isinstance(pkgs_sec, dict):
+                for item in pkgs_sec.get("stale", []) or []:
+                    if isinstance(item, (list, tuple)) and len(item) >= 2:
+                        stale_map[str(item[0])] = str(item[1])
+
         stored_list = await self.storage.list_package_updates()
         stored_map = {r.package_name: r for r in stored_list}
         recent_runs = await self.storage.list_package_watch_runs(limit=10)
@@ -591,6 +647,7 @@ class PackageWatchService:
             "error": 0,
             "unknown": 0,
             "built": 0,
+            "build_stale": 0,
             "build_outdated": 0,
             "not_built": 0,
         }
@@ -602,15 +659,23 @@ class PackageWatchService:
             is_built = built_info is not None
             built_version = built_info["version"] if built_info else None
             up_to_date = bool(is_built and m.version and built_version == m.version)
+            stale_reason = ""
             if not is_built:
                 pkg_build_status = "not_built"
                 counts["not_built"] += 1
-            elif up_to_date:
-                pkg_build_status = "built"
-                counts["built"] += 1
-            else:
+            elif not up_to_date:
                 pkg_build_status = "outdated"
                 counts["build_outdated"] += 1
+                if built_version and m.version:
+                    stale_reason = f"built {built_version} != manifest {m.version}"
+            elif m.name in stale_map:
+                pkg_build_status = "stale"
+                counts["build_stale"] += 1
+                up_to_date = False
+                stale_reason = stale_map[m.name]
+            else:
+                pkg_build_status = "built"
+                counts["built"] += 1
 
             build_fields = {
                 "modified_at": modified_map.get(m.name, ""),
@@ -622,6 +687,7 @@ class PackageWatchService:
                 "built_at": built_info["built_at"] if built_info else "",
                 "up_to_date": up_to_date,
                 "build_status": pkg_build_status,
+                "stale_reason": stale_reason,
             }
 
             rec = stored_map.get(m.name)
@@ -734,6 +800,7 @@ class PackageWatchService:
                 if q_low in r["package_name"].lower()
                 or q_low in r["description"].lower()
                 or q_low in (r["latest_version"] or "").lower()
+                or q_low in (r.get("stale_reason") or "").lower()
             ]
 
         # Sort actionable updates to the top, then alphabetically
@@ -747,10 +814,18 @@ class PackageWatchService:
         }
         filtered.sort(key=lambda r: (priority.get(r["status"], 9), r["package_name"]))
 
+        build_artifacts: dict[str, Any] | None = None
+        if isinstance(fstools_status, dict):
+            build_artifacts = {
+                "sandbox": fstools_status.get("sandbox"),
+                "live": fstools_status.get("live"),
+            }
+
         return {
             "packages": filtered,
             "groups": sorted(groups_set),
             "summary": counts,
+            "build_artifacts": build_artifacts,
             "latest_run": latest_run.to_dict() if latest_run else None,
             "recent_runs": [r.to_dict() for r in recent_runs],
             "is_running": self.is_running,

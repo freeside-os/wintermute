@@ -24,7 +24,7 @@ from app.adapters.outbound.worktree_manager import WorktreeManagerAdapter
 from app.application.cost_service import CostController
 from app.application.event_bus import EventBus
 from app.application.knowledge_service import KnowledgeService
-from app.application.package_watch_service import PackageWatchService
+from app.application.package_watch_service import BuildStatusProvider, PackageWatchService
 from app.application.pipeline import WorkUnitPipelineEngine
 from app.application.pr_watch_service import PRWatchService
 from app.application.scheduler import SessionScheduler
@@ -92,6 +92,7 @@ def build_container(
     upstream_http_getter: HttpGetter | None = None,
     sbom_generator: SbomGenerator | None = None,
     trivy_runner: TrivyRunner | None = None,
+    build_status_provider: BuildStatusProvider | None = None,
 ) -> AppContainer:
     """Build and wire an AppContainer from config and optional test doubles."""
     resolved_config = config or load_config(
@@ -189,6 +190,7 @@ def build_container(
         scheduler=scheduler,
         event_bus=event_bus,
         cve_scanner=cve_scanner,
+        build_status_provider=build_status_provider,
     )
     pr_watch = PRWatchService(
         config=resolved_config,

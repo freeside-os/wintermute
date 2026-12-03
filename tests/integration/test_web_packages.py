@@ -111,12 +111,16 @@ async def test_web_packages_page_check_ignore_and_upgrade(tmp_path: Path) -> Non
             "",
         )
 
+    async def fake_build_status(_ws: Path) -> None:
+        return None
+
     container = build_container(
         workspace_root=tmp_path,
         config_path=tmp_path / "wintermute.toml",
         upstream_http_getter=fake_http,
         sbom_generator=fake_sbom,
         trivy_runner=fake_trivy,
+        build_status_provider=fake_build_status,
     )
     app = create_app(
         container=container,
@@ -249,5 +253,73 @@ async def test_web_packages_page_check_ignore_and_upgrade(tmp_path: Path) -> Non
         grp_up = await client.post("/api/packages/groups/core/upgrade", headers=headers)
         assert grp_up.status == 201
         assert (await grp_up.json())["task_id"].startswith("session_")
+    finally:
+        await app.stop()
+
+
+@pytest.mark.asyncio
+async def test_web_packages_stale_detection_and_artifacts(tmp_path: Path) -> None:
+    _seed_packages_workspace(tmp_path)
+
+    out_dir = tmp_path / "build" / "packages"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "zlib-1.3.1-1.tar.gz").write_bytes(b"zlib-tar")
+    (out_dir / "curl-8.23.0-1.tar.gz").write_bytes(b"curl-tar")
+
+    async def fake_build_status(_ws: Path) -> dict[str, Any]:
+        return {
+            "packages": {
+                "fresh": ["curl"],
+                "stale": [["zlib", "recipe modified"]],
+                "missing": ["base-files"],
+            },
+            "sandbox": {
+                "state": "STALE",
+                "reasons": ["1 input package(s) stale"],
+            },
+            "live": {
+                "state": "MISSING",
+                "reasons": ["artifact does not exist"],
+            },
+        }
+
+    container = build_container(
+        workspace_root=tmp_path,
+        config_path=tmp_path / "wintermute.toml",
+        build_status_provider=fake_build_status,
+    )
+    app = create_app(
+        container=container,
+        sync_pricing=False,
+        enable_telemetry_middleware=False,
+        start_scheduler=False,
+        start_package_watch=False,
+    )
+    await app.start()
+    try:
+        client = TestClient(app)
+
+        resp = await client.get("/packages")
+        assert resp.status == 200
+        html = await resp.text()
+        assert "pkg::build-stale" in html
+        assert "Rebuild stale (1)" in html
+        assert "recipe modified" in html
+        assert "Rebuild" in html
+        assert "sandbox::build" in html
+        assert "live::build" in html
+        assert "STALE" in html
+
+        stale_resp = await client.get("/api/packages/updates?build_status=stale")
+        assert stale_resp.status == 200
+        stale_json = await stale_resp.json()
+        assert [p["package_name"] for p in stale_json["packages"]] == ["zlib"]
+        assert stale_json["packages"][0]["build_status"] == "stale"
+        assert stale_json["packages"][0]["stale_reason"] == "recipe modified"
+        assert stale_json["summary"]["build_stale"] == 1
+        assert stale_json["summary"]["built"] == 1
+        assert stale_json["summary"]["not_built"] == 1
+        assert stale_json["build_artifacts"]["sandbox"]["state"] == "STALE"
+        assert stale_json["build_artifacts"]["live"]["state"] == "MISSING"
     finally:
         await app.stop()

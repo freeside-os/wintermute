@@ -22,7 +22,7 @@ STATIC_DIR = WEB_DIR / "static"
 
 def _status_badge_class(status: str) -> str:
     s = (status or "").upper()
-    if s in {"COMPLETED", "PASSED", "BUILT", "CLEAN", "UP_TO_DATE", "RESOLVED"}:
+    if s in {"COMPLETED", "PASSED", "BUILT", "CLEAN", "UP_TO_DATE", "UP-TO-DATE", "RESOLVED"}:
         return "wm-badge-ok"
     if s in {"RUNNING", "QUEUED", "PENDING", "SESSION_LAUNCHED"}:
         return "wm-badge-run"
@@ -33,6 +33,7 @@ def _status_badge_class(status: str) -> str:
         "READY_FOR_REVIEW",
         "ESCALATED",
         "OUTDATED",
+        "STALE",
         "DIRTY",
         "UPDATE_AVAILABLE",
         "HIGH",

@@ -32,11 +32,21 @@
           <td class="wm-mono">{{ p.current_version or "—" }}</td>
           <td class="wm-mono wm-small">
             {% if p.built %}
-            <span class="wm-status wm-tone-{{ p.build_status | tone }}" title="{{ p.build_status | replace('_', ' ') }} · {{ p.built_filename }}">
-              <span class="wm-dot"></span>
-              <span>{{ p.built_version }}{% if p.built_release %}-{{ p.built_release }}{% endif %}</span>
-            </span>
-            <span class="wm-faint">({{ p.built_size_bytes | bytes_fmt }})</span>
+            <div class="wm-title-cell">
+              <div>
+                <span class="wm-status wm-tone-{{ p.build_status | tone }}" title="{{ p.build_status | replace('_', ' ') }} · {{ p.built_filename }}">
+                  <span class="wm-dot"></span>
+                  <span>{{ p.built_version }}{% if p.built_release %}-{{ p.built_release }}{% endif %}</span>
+                </span>
+                <span class="wm-faint">({{ p.built_size_bytes | bytes_fmt }})</span>
+                {% if p.build_status == "stale" %}
+                <span class="wm-chip wm-tone-warn" style="margin-left: 0.25rem;">stale</span>
+                {% endif %}
+              </div>
+              {% if p.stale_reason %}
+              <span class="wm-sub wm-tone-warn" title="{{ p.stale_reason }}">{{ p.stale_reason | compact(48) }}</span>
+              {% endif %}
+            </div>
             {% else %}
             <span class="wm-status wm-tone-muted" title="not built">
               <span class="wm-dot"></span>
@@ -99,7 +109,7 @@
                     hx-vals='{{ {"recipe": "pkg::build", "param_pkg_name": p.package_name} | tojson }}'
                     hx-target="#workspace-job-detail"
                     hx-swap="outerHTML">
-              {{ ui.icon("play", 12) }} Build
+              {{ ui.icon("play", 12) }} {% if p.build_status in ("stale", "outdated") %}Rebuild{% else %}Build{% endif %}
             </button>
             <button type="button"
                     class="wm-btn-ghost wm-btn-sm"
