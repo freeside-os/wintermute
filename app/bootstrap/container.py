@@ -72,12 +72,15 @@ class AppContainer:
         self._initialized = True
 
     def shutdown(self) -> None:
-        """Flush and shut down OpenTelemetry exporters and runtime hooks."""
+        """Flush and shut down OpenTelemetry exporters, MCP client, and runtime hooks."""
         try:
             self.workspace_service.shutdown()
         finally:
-            if self.telemetry is not None:
-                self.telemetry.shutdown()
+            try:
+                self.just_tools.shutdown()
+            finally:
+                if self.telemetry is not None:
+                    self.telemetry.shutdown()
 
 
 def build_container(

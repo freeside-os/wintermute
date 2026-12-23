@@ -153,3 +153,127 @@ async def test_fsdev_synthesizer_mcp_mode_injects_worktree_hook(tmp_path: Path):
             },
         )
     ]
+
+
+@pytest.mark.asyncio
+async def test_fsdev_synthesizer_direct_mcp_args_preserves_flags_and_values(tmp_path: Path):
+    default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
+    cfg = load_config(workspace_root=tmp_path, default_toml_path=default_toml)
+
+    class _FakeWorktree:
+        async def ensure_materialized(self, task_id: str, sub_repos: Any) -> WorktreeInfo:
+            return WorktreeInfo(
+                task_id=task_id,
+                root_path=str(tmp_path / "wt"),
+                build_root=str(tmp_path / "wt_build"),
+                branch_name="wintermute/t1",
+                materialized_sub_repos=list(sub_repos),
+                symlinked_sub_repos=[],
+            )
+
+        async def ensure_worktree(self, task_id: str) -> WorktreeInfo:
+            return await self.ensure_materialized(task_id, [])
+
+    mcp_tools = [
+        {
+            "name": "fsdev_pkg_verify",
+            "description": "Verify package",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pkg_name": {"type": "string"},
+                    "verify_all": {"type": "boolean"},
+                },
+                "required": [],
+            },
+            "annotations": {"readOnlyHint": True, "destructiveHint": False},
+            "_meta": {
+                "id": "pkg verify",
+                "cli_args": ["pkg", "verify"],
+                "affected_repos": ["packages"],
+                "lock_scope": None,
+                "agent_allowed": True,
+                "parameters": [
+                    {"name": "pkg_name", "kind": "argument", "type": "string", "required": False, "default": None},
+                    {"name": "verify_all", "kind": "option", "opts": ["--all"], "type": "boolean", "required": False, "default": False},
+                ],
+            },
+        }
+    ]
+    recorded: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakeMcpClient:
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> tuple[bool, str]:
+            recorded.append((name, arguments))
+            return True, "ok"
+
+        def terminate_sync(self) -> None:
+            pass
+
+    synth = FsdevToolSynthesizer(
+        config=cfg,
+        worktree=_FakeWorktree(),  # type: ignore[arg-type]
+        schema_provider=lambda _: {"commands": []},
+        mcp_client=_FakeMcpClient(),  # type: ignore[arg-type]
+    )
+    synth._recipes = parse_mcp_tools_list(mcp_tools)
+    fn = synth._make_tool_callable(synth._recipes["pkg verify"], task_id="t1")
+    out = await fn(pkg_name="--literal-dash", verify_all=True)
+    assert "ok" in out
+    assert recorded == [
+        (
+            "fsdev_pkg_verify",
+            {
+                "pkg_name": "--literal-dash",
+                "verify_all": True,
+                "_workspace": str(tmp_path / "wt"),
+                "_build_root": str(tmp_path / "wt_build"),
+            },
+        )
+    ]
+
+    # Omitting a False-default boolean flag must NOT pass verify_all="False"
+    recorded.clear()
+    await fn(pkg_name="zlib")
+    assert recorded == [
+        (
+            "fsdev_pkg_verify",
+            {
+                "pkg_name": "zlib",
+                "_workspace": str(tmp_path / "wt"),
+                "_build_root": str(tmp_path / "wt_build"),
+            },
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_stdio_mcp_client_drains_heavy_stderr_and_terminates_sync(tmp_path: Path):
+    server_script = tmp_path / "noisy_mcp.py"
+    server_script.write_text(
+        """
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        sys.stderr.write("X" * 200_000 + "\\n")
+        sys.stderr.flush()
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}}}), flush=True)
+    elif m == "tools/list":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"tools": []}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    client = StdioMcpClient(command=[sys.executable, str(server_script)], cwd=tmp_path)
+    try:
+        tools = await asyncio.wait_for(client.list_tools(), timeout=5.0)
+        assert tools == []
+        assert client._proc is not None and client._proc.returncode is None
+        proc = client._proc
+        client.terminate_sync()
+        await asyncio.wait_for(proc.wait(), timeout=5.0)
+        assert proc.returncode is not None
+    finally:
+        await client.close()

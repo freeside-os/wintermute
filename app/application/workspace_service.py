@@ -598,7 +598,7 @@ class WorkspaceService:
             raise KeyError(f"Unknown just recipe: {recipe_name}")
 
         resolved_args = resolve_recipe_args(spec, params=params, args=args)
-        cmd_display = " ".join(["just", spec.name, *(shlex.quote(a) for a in resolved_args)])
+        cmd_display = " ".join(["fsdev", spec.name, *(shlex.quote(a) for a in resolved_args)])
         job_id = new_id("job")
         job = WorkspaceJob(
             id=job_id,

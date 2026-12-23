@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -13,8 +12,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace import StatusCode
 
 from app.adapters.outbound.antigravity_harness import _build_otel_hooks
-from app.adapters.outbound.fsdev_synthesizer import JustToolSynthesizer
-from app.bootstrap.config import load_config
+from app.adapters.outbound.orchestration_tools import _build_create_pr_tool
 
 
 @pytest.mark.asyncio
@@ -77,22 +75,16 @@ async def test_build_otel_hooks_ends_leaked_tool_span_without_warning_and_sets_e
 
 
 @pytest.mark.asyncio
-async def test_create_pull_request_records_exception_and_error_status_on_failure(
-    tmp_path: Path,
-) -> None:
+async def test_create_pull_request_records_exception_and_error_status_on_failure() -> None:
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     tracer = provider.get_tracer("test.create_pr")
 
-    default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
-    cfg = load_config(workspace_root=tmp_path, default_toml_path=default_toml)
-    synth = JustToolSynthesizer(cfg)
-
     async def _failing_pr(**_kwargs: Any) -> str:
         raise RuntimeError("GitHub API 502 Bad Gateway")
 
-    tool = synth._build_create_pr_tool(create_pr_callback=_failing_pr)
+    tool = _build_create_pr_tool(_failing_pr)
 
     with tracer.start_as_current_span("execute_tool create_pull_request") as span:
         with pytest.raises(RuntimeError, match="502 Bad Gateway"):

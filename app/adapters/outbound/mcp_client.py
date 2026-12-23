@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import logging
 import subprocess
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 def list_tools_sync(
@@ -24,7 +28,7 @@ def list_tools_sync(
     )
     try:
         proc = subprocess.run(
-            [fsdev_bin, "--workspace", str(workspace_root), "mcp", "--include-all"],
+            [fsdev_bin, "--workspace", str(workspace_root), "mcp"],
             cwd=str(workspace_root),
             input=payload,
             capture_output=True,
@@ -50,13 +54,14 @@ def list_tools_sync(
 
 
 class StdioMcpClient:
-    """Persistent multiplexed stdio MCP client with cancellation support."""
+    """Persistent multiplexed stdio MCP client with stderr draining and cancellation support."""
 
     def __init__(self, command: list[str], cwd: Path) -> None:
         self.command = command
         self.cwd = cwd
         self._proc: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
+        self._stderr_task: asyncio.Task[None] | None = None
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._next_id = 1
         self._write_lock = asyncio.Lock()
@@ -76,9 +81,25 @@ class StdioMcpClient:
                 stderr=asyncio.subprocess.PIPE,
             )
             self._reader_task = asyncio.create_task(self._read_loop())
+            self._stderr_task = asyncio.create_task(self._drain_stderr())
             await self._request("initialize", {})
             await self._notify("notifications/initialized", {})
             self._initialized = True
+
+    async def _drain_stderr(self) -> None:
+        assert self._proc is not None and self._proc.stderr is not None
+        try:
+            while True:
+                raw = await self._proc.stderr.readline()
+                if not raw:
+                    break
+                line = raw.decode("utf-8", errors="replace").rstrip()
+                if line:
+                    logger.debug("fsdev mcp stderr: %s", line)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
 
     async def _read_loop(self) -> None:
         assert self._proc is not None and self._proc.stdout is not None
@@ -129,10 +150,8 @@ class StdioMcpClient:
             msg = await fut
         except asyncio.CancelledError:
             self._pending.pop(req_id, None)
-            try:
+            with contextlib.suppress(Exception):
                 await self._notify("notifications/cancelled", {"requestId": req_id})
-            except Exception:
-                pass
             raise
         if "error" in msg:
             err = msg["error"]
@@ -156,21 +175,37 @@ class StdioMcpClient:
         ]
         return (not is_error), "\n".join(p for p in parts if p)
 
-    async def close(self) -> None:
+    def terminate_sync(self) -> None:
+        """Best-effort synchronous process termination for shutdown hooks."""
         self._initialized = False
-        if self._reader_task is not None:
-            self._reader_task.cancel()
-            try:
-                await self._reader_task
-            except (asyncio.CancelledError, Exception):
-                pass
-            self._reader_task = None
+        for task in (self._reader_task, self._stderr_task):
+            if task is not None and not task.done():
+                task.cancel()
+        self._reader_task = None
+        self._stderr_task = None
         if self._proc is not None:
             if self._proc.returncode is None:
-                self._proc.terminate()
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    self._proc.terminate()
+            self._proc = None
+
+    async def close(self) -> None:
+        self._initialized = False
+        for task in (self._reader_task, self._stderr_task):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+        self._reader_task = None
+        self._stderr_task = None
+        if self._proc is not None:
+            if self._proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    self._proc.terminate()
                 try:
                     await asyncio.wait_for(self._proc.wait(), timeout=2.0)
                 except TimeoutError:
-                    self._proc.kill()
+                    with contextlib.suppress(ProcessLookupError):
+                        self._proc.kill()
                     await self._proc.wait()
             self._proc = None

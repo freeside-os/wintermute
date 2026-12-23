@@ -408,9 +408,11 @@ class SessionPullRequest:
 @dataclass(frozen=True, slots=True)
 class JustParamSpec:
     name: str
-    default: str | None = None
+    default: str | bool | int | None = None
     has_default: bool = False
     kind: str = "singular"
+    flag: str = ""
+    param_type: str = "string"
 
 
 @dataclass(frozen=True, slots=True)
