@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from app.adapters.outbound._subprocess import run_subprocess
+from app.adapters.outbound.mcp_client import StdioMcpClient, list_tools_sync
 from app.application.ports import EventCallback, WorkspaceToolProviderPort, WorktreePort
 from app.bootstrap.config import AgentRoleConfig, WintermuteConfig
 from app.bootstrap.telemetry import (
@@ -129,6 +130,51 @@ def _parse_legacy_just_dump(payload: dict[str, Any]) -> dict[str, WorkspaceToolS
                 if isinstance(r_data, dict):
                     short = str(r_data.get("name") or r_key)
                     _add_recipe(f"{mod_name}::{short}", mod_name, short, r_data)
+    return specs
+
+
+def parse_mcp_tools_list(tools: list[dict[str, Any]]) -> dict[str, WorkspaceToolSpec]:
+    """Parse MCP `tools/list` entries into WorkspaceToolSpec records."""
+    specs: dict[str, WorkspaceToolSpec] = {}
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        meta = tool.get("_meta") or {}
+        cmd_id = str(meta.get("id") or tool.get("name") or "").strip()
+        if not cmd_id:
+            continue
+        cli_args = tuple(str(a) for a in meta.get("cli_args", cmd_id.split()))
+        module = cli_args[0] if cli_args else ""
+        target = cli_args[-1] if cli_args else cmd_id
+
+        params: list[WorkspaceToolParamSpec] = []
+        for p in meta.get("parameters", []):
+            if not isinstance(p, dict):
+                continue
+            raw_default = p.get("default")
+            has_default = not bool(p.get("required", False)) or raw_default is not None
+            params.append(
+                WorkspaceToolParamSpec(
+                    name=str(p["name"]),
+                    default=str(raw_default) if raw_default is not None else None,
+                    has_default=has_default,
+                    kind=str(p.get("kind", "argument")),
+                )
+            )
+        annotations = tool.get("annotations") or {}
+        read_only = bool(annotations.get("readOnlyHint", False))
+        specs[cmd_id] = WorkspaceToolSpec(
+            name=cmd_id,
+            module=module,
+            target=target,
+            doc=str(tool.get("description") or f"Execute `fsdev {cmd_id}`"),
+            parameters=tuple(params),
+            affected_repos=tuple(str(r) for r in meta.get("affected_repos", [])),
+            read_only=read_only,
+            lock_scope=meta.get("lock_scope"),
+            agent_allowed=bool(meta.get("agent_allowed", True)),
+            cli_args=cli_args,
+        )
     return specs
 
 
@@ -249,6 +295,7 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
     schema_provider: SchemaProvider | None = None
     dump_provider: SchemaProvider | None = None
     command_runner: CommandRunner | None = None
+    mcp_client: Any = None
     dispatch_callback: Callable[..., Awaitable[str]] | None = None
     network_client: Any = None
     _recipes: dict[str, WorkspaceToolSpec] = field(default_factory=dict)
@@ -322,6 +369,13 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
     def discover_recipes(self, reload: bool = False) -> dict[str, WorkspaceToolSpec]:
         if self._recipes and not reload:
             return dict(self._recipes)
+        provider = self.schema_provider or self.dump_provider
+        if provider is None:
+            ws_root = self.config.workspace.workspace_root
+            mcp_tools = list_tools_sync(self._fsdev_executable(ws_root), ws_root)
+            if mcp_tools is not None:
+                self._recipes = parse_mcp_tools_list(mcp_tools)
+                return dict(self._recipes)
         payload = self._load_schema_payload()
         if payload is not None:
             self._recipes = parse_fsdev_schema_json(payload)
@@ -410,6 +464,49 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
             return spec.lock_scope
         return None
 
+    def _get_mcp_client(self) -> Any:
+        if self.mcp_client is None:
+            ws_root = self.config.workspace.workspace_root
+            fsdev_bin = self._fsdev_executable(ws_root)
+            self.mcp_client = StdioMcpClient(
+                command=[fsdev_bin, "--workspace", str(ws_root), "mcp", "--include-all"],
+                cwd=ws_root,
+            )
+        return self.mcp_client
+
+    def _build_mcp_arguments(
+        self,
+        spec: WorkspaceToolSpec,
+        args: list[str],
+        *,
+        worktree_root: Path | None,
+        build_root: str | None,
+    ) -> dict[str, Any]:
+        mcp_args: dict[str, Any] = {}
+        pos_params = [p for p in spec.parameters if p.kind != "option"]
+        pos_idx = 0
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok.startswith("--"):
+                pname = tok[2:].replace("-", "_")
+                if i + 1 < len(args) and not args[i + 1].startswith("--"):
+                    mcp_args[pname] = args[i + 1]
+                    i += 2
+                else:
+                    mcp_args[pname] = True
+                    i += 1
+            else:
+                if pos_idx < len(pos_params):
+                    mcp_args[pos_params[pos_idx].name] = tok
+                    pos_idx += 1
+                i += 1
+        if worktree_root is not None:
+            mcp_args["_workspace"] = str(worktree_root)
+        if build_root:
+            mcp_args["_build_root"] = build_root
+        return mcp_args
+
     async def _execute_spec(
         self,
         spec: WorkspaceToolSpec,
@@ -426,6 +523,8 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
         if work_unit_id:
             env["WINTERMUTE_WORK_UNIT_ID"] = work_unit_id
 
+        wt_root: Path | None = None
+        wt_build_root: str | None = None
         if task_id and self.worktree is not None:
             if spec.affected_repos:
                 wt_info = await self.worktree.ensure_materialized(
@@ -433,13 +532,16 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
                 )
             else:
                 wt_info = await self.worktree.ensure_worktree(task_id)
-            cwd = Path(wt_info.root_path)
+            wt_root = Path(wt_info.root_path)
+            wt_build_root = wt_info.build_root
+            cwd = wt_root
             env["STRAYLIGHT_PACKAGES_ROOT"] = str(cwd / "packages")
-            env["STRAYLIGHT_BUILDER_ROOT"] = wt_info.build_root
+            env["STRAYLIGHT_BUILDER_ROOT"] = wt_build_root
             env["STRAYLIGHT_BUILDER_OUTPUT_ROOT"] = str(
-                Path(wt_info.build_root) / "packages"
+                Path(wt_build_root) / "packages"
             )
 
+        use_mcp = self.command_runner is None
         fsdev_bin = self._fsdev_executable(cwd)
         cmd = [
             fsdev_bin,
@@ -487,7 +589,16 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
                         stats["holders"].append(holder_entry)
                     try:
                         exec_t0 = time.perf_counter()
-                        rc, out, err = await runner(cmd, cwd, env)
+                        if use_mcp:
+                            mcp_args = self._build_mcp_arguments(
+                                spec, args, worktree_root=wt_root, build_root=wt_build_root
+                            )
+                            ok_mcp, out = await self._get_mcp_client().call_tool(
+                                self._tool_fn_name(spec.name), mcp_args
+                            )
+                            rc, err = (0 if ok_mcp else 1), ""
+                        else:
+                            rc, out, err = await runner(cmd, cwd, env)
                     finally:
                         if stats is not None:
                             stats["in_use"] = max(0, stats["in_use"] - 1)
@@ -496,7 +607,16 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
                         sem.release()
                 else:
                     exec_t0 = time.perf_counter()
-                    rc, out, err = await runner(cmd, cwd, env)
+                    if use_mcp:
+                        mcp_args = self._build_mcp_arguments(
+                            spec, args, worktree_root=wt_root, build_root=wt_build_root
+                        )
+                        ok_mcp, out = await self._get_mcp_client().call_tool(
+                            self._tool_fn_name(spec.name), mcp_args
+                        )
+                        rc, err = (0 if ok_mcp else 1), ""
+                    else:
+                        rc, out, err = await runner(cmd, cwd, env)
 
                 exec_ms = (time.perf_counter() - exec_t0) * 1000.0
                 success = rc == 0
