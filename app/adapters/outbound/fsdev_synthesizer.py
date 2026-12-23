@@ -7,6 +7,7 @@ import fnmatch
 import inspect
 import json
 import os
+import shutil
 import subprocess
 import time
 from collections.abc import Awaitable, Callable
@@ -289,10 +290,10 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
         return rows
 
     def _fsdev_executable(self, root: Path) -> str:
-        shim = root / "fsdev"
-        if shim.is_file():
-            return str(shim)
-        return "fsdev"
+        venv_bin = root / "fsdev" / ".venv" / "bin" / "fsdev"
+        if venv_bin.is_file():
+            return str(venv_bin)
+        return shutil.which("fsdev") or "fsdev"
 
     def _load_schema_payload(self) -> dict[str, Any] | None:
         ws_root = self.config.workspace.workspace_root

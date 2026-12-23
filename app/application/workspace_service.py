@@ -624,7 +624,8 @@ class WorkspaceService:
     async def _run_job(self, job: WorkspaceJob, spec: JustRecipeSpec) -> None:
         t0 = time.perf_counter()
         env = self._build_env()
-        fsdev_bin = str(self.workspace_root / "fsdev") if (self.workspace_root / "fsdev").is_file() else (shutil.which("fsdev") or "fsdev")
+        venv_bin = self.workspace_root / "fsdev" / ".venv" / "bin" / "fsdev"
+        fsdev_bin = str(venv_bin) if venv_bin.is_file() else (shutil.which("fsdev") or "fsdev")
         cli_args = list(spec.cli_args) if spec.cli_args else spec.name.split()
         cmd = [fsdev_bin, "--non-interactive", "--workspace", str(self.workspace_root), *cli_args, *job.args]
 
