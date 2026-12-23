@@ -60,7 +60,7 @@ except ImportError:
     ReviewVerdict = None  # type: ignore[assignment,misc]
 
 _HALT_STOP_REASONS = HALT_STOP_REASONS
-_PKG_LOGS_VALIDATOR = "pkg logs"
+_PKG_LOGS_VALIDATOR = "utils pkg logs"
 _MISSING_RECIPE_MARKER = "not found in fsdev schema"
 _WRITE_TESTS_STAGE_NAME = "write_tests"
 

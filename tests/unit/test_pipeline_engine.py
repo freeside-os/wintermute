@@ -305,7 +305,7 @@ async def test_hybrid_skill_binding_and_stage_prompt_injection(tmp_path: Path):
     assert wu.pipeline_template == "package_lifecycle"
     assert prompts_seen
     assert "### Skill: packages-upgrade" in prompts_seen[0]
-    assert "fsdev_pkg_checksum" in prompts_seen[0]
+    assert "fsdev_utils_pkg_checksum" in prompts_seen[0]
 
     reloaded = await storage.get_work_unit("wu_upg")
     assert reloaded is not None

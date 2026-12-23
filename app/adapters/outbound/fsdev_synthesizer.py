@@ -620,11 +620,12 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
             return True
         if not domain:
             return True
+        sub_mod = spec.cli_args[1] if (spec.module == "utils" and len(spec.cli_args) >= 2) else spec.module
         if domain == "packages":
-            return spec.module in {"pkg", "build"}
+            return sub_mod in {"pkg", "build"}
         if domain == "installer":
-            return spec.module in {"installer", "disk", "live", "build"}
-        return spec.module in {domain, "build"}
+            return sub_mod in {"installer", "disk", "live", "build"}
+        return sub_mod in {domain, "build"}
 
     def _allow_recipe_for_role(
         self,
@@ -746,7 +747,14 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
         spec_id, extra_args = _normalize_legacy_validator(validator)
         if spec_id == "pkg build" and "build" in specs:
             spec_id = "build"
+        elif spec_id.startswith("pkg ") and f"utils {spec_id}" in specs:
+            spec_id = f"utils {spec_id}"
         spec = specs.get(spec_id)
+        if spec is None and spec_id.startswith("utils "):
+            stripped = spec_id[len("utils ") :]
+            spec = specs.get(stripped) or specs.get(stripped.replace(" ", "::"))
+            if spec is not None:
+                extra_args = []
         if spec is None and spec_id == "build" and "pkg::build" in specs and domain == "packages":
             spec = specs["pkg::build"]
             extra_args = []
@@ -762,7 +770,7 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
             spec = specs.get(validator)
             if spec is not None:
                 extra_args = []
-        if spec is None and validator in {"pkg::verify", "pkg verify"} and "pkg::verify-all" in specs:
+        if spec is None and validator in {"pkg::verify", "pkg verify", "utils pkg verify"} and "pkg::verify-all" in specs:
             spec = specs["pkg::verify-all"]
             extra_args = []
         if spec is None and validator == "lint docs" and "git::status" in specs:
@@ -780,7 +788,7 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
             if idx < len(pos_params):
                 mcp_args[pos_params[idx].name] = extra_val
 
-        if spec_id == "pkg verify" and not target:
+        if spec_id in {"pkg verify", "utils pkg verify"} and not target:
             args.append("--all")
             mcp_args["verify_all"] = True
         elif spec.name == "build" and domain == "packages" and target and not extra_args:
@@ -794,11 +802,8 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
                 "target",
                 "group_name",
             }:
-                normalized_target = (
-                    normalize_package_target(target)
-                    if (domain == "packages" or spec.module == "pkg")
-                    else target
-                )
+                is_pkg_cmd = domain == "packages" or spec.module == "pkg" or (spec.module == "utils" and "pkg" in spec.cli_args)
+                normalized_target = normalize_package_target(target) if is_pkg_cmd else target
                 args.append(normalized_target)
                 mcp_args[first_param.name] = normalized_target
 

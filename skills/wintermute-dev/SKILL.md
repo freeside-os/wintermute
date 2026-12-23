@@ -18,7 +18,7 @@ Use this skill when modifying Wintermute (`wintermute/`), adding new skills, tun
   - `read_only`: Boolean disabling file edits, shell commands, and mutating `fsdev_*` tools when `true`.
   - `skills`: List of skill names exposed to this role.
   - `allowed_subagents`: List of delegatable roles (for orchestrators such as `tech_lead`).
-  - `allowed_tools`: Exact names, glob patterns (`"fsdev_pkg_*"`), and selectors (`"@domain"`, `"@read_only"`).
+  - `allowed_tools`: Exact names, glob patterns (`"fsdev_utils_pkg_*"`), and selectors (`"@domain"`, `"@read_only"`).
   - `denied_tools`: Explicit names or glob patterns blocked from this agent (deny outranks allow).
 - Keep runtime model selection and resource budgets (`model`, `max_model_calls`, `max_tool_calls`, `max_total_tokens`, optional `agent_file`) under `[agents.<role>]` in `wintermute/wintermute.toml`.
 - Register new roles in `AgentRole` (`wintermute/app/domain/models.py`), `[agents.<role>]` in `wintermute/wintermute.toml`, and `tech_lead.md`'s `allowed_subagents` when delegatable.
