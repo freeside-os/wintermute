@@ -1415,7 +1415,7 @@ def exec_cmd(
 @click.option("--domain", default=None, help="Optional domain scope.")
 @click.pass_context
 def tools_cmd(ctx: click.Context, role: str, domain: str | None) -> None:
-    """List synthesized `just_*` and orchestration tools available to an agent role."""
+    """List synthesized `fsdev_*` and orchestration tools available to an agent role."""
 
     async def _run() -> None:
         container = await _ensure_container(ctx)
