@@ -1,4 +1,4 @@
-"""Scoped `just` AST tool synthesizer with worktree materialization and build locks."""
+"""Scoped `fsdev` schema tool synthesizer with worktree materialization and build locks."""
 
 from __future__ import annotations
 
@@ -7,8 +7,6 @@ import fnmatch
 import inspect
 import json
 import os
-import re
-import shutil
 import subprocess
 import time
 from collections.abc import Awaitable, Callable
@@ -17,85 +15,32 @@ from pathlib import Path
 from typing import Any
 
 from app.adapters.outbound._subprocess import run_subprocess
-from app.application.ports import EventCallback, JustToolProviderPort, WorktreePort
+from app.application.ports import EventCallback, WorkspaceToolProviderPort, WorktreePort
 from app.bootstrap.config import AgentRoleConfig, WintermuteConfig
 from app.bootstrap.telemetry import (
     get_tracer,
     record_span_exception,
     wintermute_metrics,
 )
-from app.domain.models import AgentRole, JustParamSpec, JustRecipeSpec, utcnow_iso
+from app.domain.models import (
+    AgentRole,
+    WorkspaceToolParamSpec,
+    WorkspaceToolSpec,
+    utcnow_iso,
+)
 from app.domain.text_compaction import compact_command_output
 
-DumpProvider = Callable[[Path], dict[str, Any]]
+SchemaProvider = Callable[[Path], dict[str, Any]]
+DumpProvider = SchemaProvider
 CommandRunner = Callable[
     [list[str], Path, dict[str, str]], Awaitable[tuple[int, str, str]]
 ]
-
-_READ_ONLY_TARGETS = frozenset(
-    {
-        "info",
-        "resolve",
-        "list",
-        "check-updates",
-        "logs",
-        "audit",
-        "verify",
-        "verify-all",
-        "status",
-        "diff",
-        "checksum",
-        "inspect",
-    }
-)
-
-_MODULE_AFFECTED_REPOS: dict[str, tuple[str, ...]] = {
-    "pkg": ("packages", "fstools"),
-    "straylight": ("straylight",),
-    "fstools": ("fstools",),
-    "installer": ("installer",),
-    "wintermute": ("wintermute",),
-    "bootstrap": ("bootstrap",),
-    "docs": ("docs",),
-    "live": ("installer", "packages"),
-    "sandbox": ("fstools", "packages"),
-    "git": (),
-    "sys": (),
-    "": (),
-}
 
 _PARAM_ALIASES: dict[str, tuple[str, ...]] = {
     "pkg_name": ("target", "name"),
     "target": ("pkg_name", "name"),
     "name": ("pkg_name", "target"),
 }
-
-_BLOCKED_MODULES = frozenset({"bootstrap", "sandbox"})
-_BLOCKED_RECIPES = frozenset(
-    {
-        "build-sandbox",
-        "sandbox::build",
-        "sandbox::shell",
-        "sandbox::run",
-        "sandbox::clean",
-        "sandbox::purge",
-    }
-)
-
-
-def is_blocked_bootstrap_or_sandbox_recipe(
-    recipe_name: str, module: str = ""
-) -> bool:
-    """Return True if a recipe rebuilds or mutates bootstrap or the compiler sandbox."""
-    clean_name = recipe_name.strip()
-    clean_mod = module.strip()
-    if clean_mod in _BLOCKED_MODULES or clean_name in _BLOCKED_RECIPES:
-        return True
-    if "::" in clean_name:
-        prefix = clean_name.split("::", 1)[0]
-        if prefix in _BLOCKED_MODULES:
-            return True
-    return False
 
 
 def normalize_package_target(raw: str) -> str:
@@ -111,167 +56,126 @@ def normalize_package_target(raw: str) -> str:
     return cleaned or raw.strip()
 
 
-def _infer_affected_repos(module: str, recipe_name: str) -> tuple[str, ...]:
-    if module in _MODULE_AFFECTED_REPOS:
-        return _MODULE_AFFECTED_REPOS[module]
-    if "::" in recipe_name:
-        prefix = recipe_name.split("::", 1)[0]
-        if prefix in _MODULE_AFFECTED_REPOS:
-            return _MODULE_AFFECTED_REPOS[prefix]
-    return ()
+def _normalize_legacy_validator(validator: str) -> tuple[str, list[str]]:
+    """Map legacy `mod::target` or canonical `cmd arg` validator strings to (spec_id, extra_args)."""
+    raw = validator.strip()
+    if "::" in raw:
+        mod, target = raw.split("::", 1)
+        if mod in {"straylight", "fstools", "installer", "wintermute", "docs"} and target in {"test", "lint", "ci", "build"}:
+            return target, [mod]
+        return f"{mod} {target}", []
+    parts = raw.split()
+    if len(parts) >= 2 and parts[0] in {"test", "lint", "ci", "build"}:
+        return parts[0], parts[1:]
+    return raw, []
 
 
-def _is_read_only_recipe(target: str) -> bool:
-    return target in _READ_ONLY_TARGETS
+_LEGACY_READ_ONLY = frozenset(
+    {
+        "info", "resolve", "list", "check-updates", "logs", "audit",
+        "verify", "verify-all", "status", "diff", "checksum", "inspect",
+    }
+)
+_LEGACY_AFFECTED_REPOS: dict[str, tuple[str, ...]] = {
+    "pkg": ("packages", "fstools"),
+    "straylight": ("straylight",),
+    "fstools": ("fstools",),
+    "installer": ("installer",),
+    "wintermute": ("wintermute",),
+    "docs": ("docs",),
+    "live": ("installer", "packages"),
+}
 
 
-def _parse_recipe_dict(
-    full_name: str,
-    module: str,
-    target: str,
-    rdata: dict[str, Any],
-) -> JustRecipeSpec:
-    params: list[JustParamSpec] = []
-    for p in rdata.get("parameters", []):
-        if not isinstance(p, dict):
-            continue
-        raw_default = p.get("default")
-        has_default = raw_default is not None
-        default_val: str | None = None
-        if isinstance(raw_default, str):
-            default_val = raw_default
-        elif isinstance(raw_default, list):
-            # just --dump json represents string defaults as ["string", "val"] or similar
-            default_val = str(raw_default[-1]) if raw_default else ""
-        elif has_default:
-            default_val = str(raw_default)
-        params.append(
-            JustParamSpec(
-                name=str(p["name"]),
-                default=default_val,
-                has_default=has_default,
-                kind=str(p.get("kind", "singular")),
-            )
+def _parse_legacy_just_dump(payload: dict[str, Any]) -> dict[str, WorkspaceToolSpec]:
+    specs: dict[str, WorkspaceToolSpec] = {}
+
+    def _add_recipe(full_name: str, module: str, target: str, rdata: dict[str, Any]) -> None:
+        if rdata.get("private"):
+            return
+        params: list[WorkspaceToolParamSpec] = []
+        for p in rdata.get("parameters", []):
+            if not isinstance(p, dict):
+                continue
+            raw_default = p.get("default")
+            has_default = raw_default is not None
+            default_val = str(raw_default[-1]) if isinstance(raw_default, list) and raw_default else (str(raw_default) if has_default else None)
+            params.append(WorkspaceToolParamSpec(name=str(p["name"]), default=default_val, has_default=has_default, kind=str(p.get("kind", "singular"))))
+        specs[full_name] = WorkspaceToolSpec(
+            name=full_name,
+            module=module,
+            target=target,
+            doc=str(rdata.get("doc") or f"Execute `fsdev {full_name}`"),
+            parameters=tuple(params),
+            affected_repos=_LEGACY_AFFECTED_REPOS.get(module, ()),
+            read_only=target in _LEGACY_READ_ONLY,
+            lock_scope=(
+                "pkg" if full_name in {"pkg::build", "pkg::build-group"}
+                else ("sandbox" if full_name == "sandbox::build" else ("live" if full_name in {"live::build", "live::run"} else None))
+            ),
+            agent_allowed=module not in {"bootstrap", "sandbox"},
+            cli_args=(module, target) if module else (target,),
         )
-    return JustRecipeSpec(
-        name=full_name,
-        module=module,
-        target=target,
-        doc=str(rdata.get("doc") or f"Execute `just {full_name}`"),
-        parameters=tuple(params),
-        affected_repos=_infer_affected_repos(module, full_name),
-        read_only=_is_read_only_recipe(target),
-    )
 
-
-def parse_just_dump_json(payload: dict[str, Any]) -> dict[str, JustRecipeSpec]:
-    """Parse `just --dump --dump-format json` output into JustRecipeSpec records."""
-    specs: dict[str, JustRecipeSpec] = {}
-
-    def _walk_module(mod_node: dict[str, Any], mod_prefix: str) -> None:
-        for r_key, r_data in mod_node.get("recipes", {}).items():
-            if not isinstance(r_data, dict):
-                continue
-            if r_data.get("private"):
-                continue
+    for r_key, r_data in payload.get("recipes", {}).items():
+        if isinstance(r_data, dict):
             target = str(r_data.get("name") or r_key)
-            if "::" in target and not mod_prefix:
-                module, short_target = target.split("::", 1)
-                full_name = target
-            elif mod_prefix:
-                module = mod_prefix
-                short_target = target
-                full_name = f"{mod_prefix}::{target}"
-            else:
-                module = ""
-                short_target = target
-                full_name = target
-            specs[full_name] = _parse_recipe_dict(full_name, module, short_target, r_data)
-
-        for sub_name, sub_node in mod_node.get("modules", {}).items():
-            if isinstance(sub_node, dict):
-                next_prefix = f"{mod_prefix}::{sub_name}" if mod_prefix else sub_name
-                _walk_module(sub_node, next_prefix)
-
-    _walk_module(payload, "")
+            mod, short = target.split("::", 1) if "::" in target else ("", target)
+            _add_recipe(target, mod, short, r_data)
+    for mod_name, mod_node in payload.get("modules", {}).items():
+        if isinstance(mod_node, dict):
+            for r_key, r_data in mod_node.get("recipes", {}).items():
+                if isinstance(r_data, dict):
+                    short = str(r_data.get("name") or r_key)
+                    _add_recipe(f"{mod_name}::{short}", mod_name, short, r_data)
     return specs
 
 
-_MOD_DECL_RE = re.compile(r"^mod\??\s+([A-Za-z0-9_-]+)\s+['\"]([^'\"]+)['\"]")
-_RECIPE_HEADER_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)(?:\s+(.*?))?:(?:\s|$)")
+def parse_fsdev_schema_json(payload: dict[str, Any]) -> dict[str, WorkspaceToolSpec]:
+    """Parse `fsdev schema --json` output into WorkspaceToolSpec records."""
+    if "commands" not in payload and ("modules" in payload or "recipes" in payload):
+        return _parse_legacy_just_dump(payload)
+    specs: dict[str, WorkspaceToolSpec] = {}
+    for cmd in payload.get("commands", []):
+        if not isinstance(cmd, dict):
+            continue
+        cmd_id = str(cmd.get("id") or "").strip()
+        if not cmd_id:
+            continue
+        cli_args = tuple(str(a) for a in cmd.get("cli_args", cmd_id.split()))
+        module = cli_args[0] if cli_args else ""
+        target = cli_args[-1] if cli_args else cmd_id
 
-
-def _parse_justfile_params(raw_params: str) -> tuple[JustParamSpec, ...]:
-    if not raw_params.strip():
-        return ()
-    specs: list[JustParamSpec] = []
-    # Split respecting quoted defaults
-    tokens = re.findall(r'(?:[^\s"\']+|"[^"]*"|\'[^\']*\')+', raw_params)
-    for tok in tokens:
-        kind = "singular"
-        if tok.startswith("*"):
-            kind = "star"
-            tok = tok[1:]
-        elif tok.startswith("+"):
-            kind = "plus"
-            tok = tok[1:]
-        if "=" in tok:
-            pname, pdef = tok.split("=", 1)
-            pdef = pdef.strip().strip('"').strip("'")
-            specs.append(
-                JustParamSpec(name=pname, default=pdef, has_default=True, kind=kind)
-            )
-        else:
-            specs.append(JustParamSpec(name=tok, has_default=False, kind=kind))
-    return tuple(specs)
-
-
-def _fallback_parse_justfile(just_path: Path, module: str = "") -> dict[str, JustRecipeSpec]:
-    """Parse a justfile statically when `just` CLI is not installed in PATH."""
-    if not just_path.is_file():
-        return {}
-    specs: dict[str, JustRecipeSpec] = {}
-    last_comment = ""
-    for line in just_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        stripped = line.strip()
-        if not stripped:
-            last_comment = ""
-            continue
-        if stripped.startswith("#"):
-            last_comment = stripped.lstrip("#").strip()
-            continue
-        if line.startswith((" ", "\t")):
-            continue
-        if stripped.startswith(("set ", "export ", "import ", "alias ", "mod ", "mod? ")):
-            mod_match = _MOD_DECL_RE.match(stripped)
-            if mod_match and not module:
-                sub_mod, rel_file = mod_match.group(1), mod_match.group(2)
-                specs.update(
-                    _fallback_parse_justfile(just_path.parent / rel_file, module=sub_mod)
-                )
-            last_comment = ""
-            continue
-        if ":=" in stripped:
-            last_comment = ""
-            continue
-        m = _RECIPE_HEADER_RE.match(stripped)
-        if m:
-            target = m.group(1)
-            raw_params = m.group(2) or ""
-            if target.startswith("_"):
-                last_comment = ""
+        params: list[WorkspaceToolParamSpec] = []
+        for p in cmd.get("parameters", []):
+            if not isinstance(p, dict):
                 continue
-            full_name = f"{module}::{target}" if module else target
-            specs[full_name] = JustRecipeSpec(
-                name=full_name,
-                module=module,
-                target=target,
-                doc=last_comment or f"Execute `just {full_name}`",
-                parameters=_parse_justfile_params(raw_params),
-                affected_repos=_infer_affected_repos(module, full_name),
-                read_only=_is_read_only_recipe(target),
+            raw_default = p.get("default")
+            has_default = not bool(p.get("required", False)) or raw_default is not None
+            default_val: str | None = None
+            if raw_default is not None:
+                default_val = str(raw_default)
+            params.append(
+                WorkspaceToolParamSpec(
+                    name=str(p["name"]),
+                    default=default_val,
+                    has_default=has_default,
+                    kind=str(p.get("kind", "argument")),
+                )
             )
-            last_comment = ""
+
+        specs[cmd_id] = WorkspaceToolSpec(
+            name=cmd_id,
+            module=module,
+            target=target,
+            doc=str(cmd.get("description") or f"Execute `fsdev {cmd_id}`"),
+            parameters=tuple(params),
+            affected_repos=tuple(str(r) for r in cmd.get("affected_repos", [])),
+            read_only=bool(cmd.get("read_only", False)),
+            lock_scope=cmd.get("lock_scope"),
+            agent_allowed=bool(cmd.get("agent_allowed", True)),
+            cli_args=cli_args,
+        )
     return specs
 
 
@@ -281,38 +185,35 @@ async def _default_command_runner(
     return await run_subprocess(cmd, cwd=cwd, env=env)
 
 
-def _parse_str_list(raw: Any, default: Any = "") -> list[str]:
-    val = default if raw is None else raw
-    if isinstance(val, list):
-        return [str(s).strip() for s in val if str(s).strip()]
-    if isinstance(val, str):
-        return [s.strip() for s in val.split(",") if s.strip()]
+def _parse_str_list(raw: Any, default_csv: str = "") -> list[str]:
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    if isinstance(raw, str) and raw.strip():
+        return [s.strip() for s in raw.split(",") if s.strip()]
+    if default_csv:
+        return [s.strip() for s in default_csv.split(",") if s.strip()]
     return []
-
-
-def _blocked_validator_error(name: str) -> str:
-    return (
-        f"Validator '{name}' is blocked: rebuilding bootstrap or the compiler sandbox is prohibited."
-    )
 
 
 async def _invoke_submit_dag(
     *,
     submit_dag_callback: Callable[..., Awaitable[str]],
     parsed_nodes: list[Any],
-    default_domain: str = "",
-    default_pipeline_template: str = "",
-    default_complexity: str = "simple",
-    default_skills: str = "",
+    default_domain: str,
+    default_pipeline_template: str,
+    default_complexity: str,
+    default_skills: str,
 ) -> str:
     normalized_nodes: list[dict[str, Any]] = []
     for idx, item in enumerate(parsed_nodes):
         if not isinstance(item, dict):
-            return f"Error: DAG node at index {idx} must be a JSON object."
+            return f"Error: DAG node[{idx}] must be an object."
         node_key = str(item.get("node_key") or item.get("id") or f"node_{idx + 1}").strip()
-        domain = str(item.get("domain") or default_domain or "").strip()
-        target = str(item.get("target") or "").strip()
         title = str(item.get("title") or "").strip()
+        domain = str(item.get("domain") or default_domain or "").strip()
+        if not domain:
+            return f"Error: DAG node '{node_key}' is missing required 'domain'."
+        target = str(item.get("target") or "").strip()
         pipeline_template = str(
             item.get("pipeline_template") or default_pipeline_template or ""
         ).strip()
@@ -341,14 +242,15 @@ async def _invoke_submit_dag(
 
 
 @dataclass(slots=True)
-class JustToolSynthesizer(JustToolProviderPort):
+class FsdevToolSynthesizer(WorkspaceToolProviderPort):
     config: WintermuteConfig
     worktree: WorktreePort | None = None
-    dump_provider: DumpProvider | None = None
+    schema_provider: SchemaProvider | None = None
+    dump_provider: SchemaProvider | None = None
     command_runner: CommandRunner | None = None
     dispatch_callback: Callable[..., Awaitable[str]] | None = None
     network_client: Any = None
-    _recipes: dict[str, JustRecipeSpec] = field(default_factory=dict)
+    _recipes: dict[str, WorkspaceToolSpec] = field(default_factory=dict)
     _semaphores: dict[str, asyncio.Semaphore] = field(default_factory=dict)
     _lock_stats: dict[str, dict[str, Any]] = field(default_factory=dict)
 
@@ -386,21 +288,26 @@ class JustToolSynthesizer(JustToolProviderPort):
             )
         return rows
 
-    def _load_dump_payload(self) -> dict[str, Any] | None:
+    def _fsdev_executable(self, root: Path) -> str:
+        shim = root / "fsdev"
+        if shim.is_file():
+            return str(shim)
+        return "fsdev"
+
+    def _load_schema_payload(self) -> dict[str, Any] | None:
         ws_root = self.config.workspace.workspace_root
-        if self.dump_provider is not None:
-            return self.dump_provider(ws_root)
-        just_bin = shutil.which("just")
-        if not just_bin:
-            return None
+        provider = self.schema_provider or self.dump_provider
+        if provider is not None:
+            return provider(ws_root)
+        fsdev_bin = self._fsdev_executable(ws_root)
         try:
             proc = subprocess.run(
-                [just_bin, "--dump", "--dump-format", "json"],
+                [fsdev_bin, "--workspace", str(ws_root), "schema", "--json"],
                 cwd=str(ws_root),
                 capture_output=True,
                 text=True,
                 check=False,
-                timeout=15,
+                timeout=20,
             )
         except (OSError, subprocess.TimeoutExpired):
             return None
@@ -411,34 +318,31 @@ class JustToolSynthesizer(JustToolProviderPort):
         except json.JSONDecodeError:
             return None
 
-    def discover_recipes(self, reload: bool = False) -> dict[str, JustRecipeSpec]:
+    def discover_recipes(self, reload: bool = False) -> dict[str, WorkspaceToolSpec]:
         if self._recipes and not reload:
             return dict(self._recipes)
-
-        payload = self._load_dump_payload()
+        payload = self._load_schema_payload()
         if payload is not None:
-            self._recipes = parse_just_dump_json(payload)
+            self._recipes = parse_fsdev_schema_json(payload)
         else:
-            self._recipes = _fallback_parse_justfile(
-                self.config.workspace.workspace_root / "justfile"
-            )
+            self._recipes = {}
         return dict(self._recipes)
 
-    def _tool_fn_name(self, recipe_name: str) -> str:
-        sanitized = recipe_name.replace("::", "_").replace("-", "_")
-        return f"just_{sanitized}"
+    def _tool_fn_name(self, cmd_id: str) -> str:
+        sanitized = cmd_id.replace(" ", "_").replace("::", "_").replace("-", "_")
+        return f"fsdev_{sanitized}"
 
     def _make_tool_callable(
-        self, spec: JustRecipeSpec, task_id: str | None
+        self, spec: WorkspaceToolSpec, task_id: str | None
     ) -> Callable[..., Awaitable[str]]:
         synth = self
 
         async def _invoke(*args: Any, **kwargs: Any) -> str:
-            values: list[str] = []
-            last_non_default_idx = -1
+            cli_tokens: list[str] = []
             declared_param_names = {
                 p.name.replace("-", "_") for p in spec.parameters
             } | {p.name for p in spec.parameters}
+
             for idx, param in enumerate(spec.parameters):
                 py_name = param.name.replace("-", "_")
                 if idx < len(args):
@@ -458,23 +362,28 @@ class JustToolSynthesizer(JustToolProviderPort):
                 if (
                     spec.module == "pkg"
                     and spec.target != "checksum"
-                    and idx == 0
                     and py_name in {"pkg_name", "target", "name"}
                     and sval
                 ):
                     sval = normalize_package_target(sval)
-                values.append(sval)
-                default_str = "" if param.default is None else str(param.default)
-                if not param.has_default or (val is not None and (sval != "" or sval != default_str)):
-                    last_non_default_idx = idx
 
-            ordered_args = values[: last_non_default_idx + 1] if last_non_default_idx >= 0 else []
+                if param.kind == "option":
+                    flag = f"--{param.name.replace('_', '-')}"
+                    if isinstance(val, bool):
+                        if val:
+                            cli_tokens.append(flag)
+                    elif sval:
+                        cli_tokens.extend([flag, sval])
+                else:
+                    if sval:
+                        cli_tokens.append(sval)
+
             ok, output = await synth._execute_spec(
-                spec, args=ordered_args, task_id=task_id
+                spec, args=cli_tokens, task_id=task_id
             )
             prefix = "[OK]" if ok else "[FAILED]"
             compacted = compact_command_output(output, max_chars=12_000)
-            return f"{prefix} just {spec.name}\n{compacted}".strip()
+            return f"{prefix} fsdev {spec.name}\n{compacted}".strip()
 
         sig_params = [
             inspect.Parameter(
@@ -487,15 +396,22 @@ class JustToolSynthesizer(JustToolProviderPort):
         ]
         _invoke.__name__ = self._tool_fn_name(spec.name)
         _invoke.__qualname__ = _invoke.__name__
-        _invoke.__doc__ = f"{spec.doc}\n\nJust recipe: `{spec.name}`"
+        _invoke.__doc__ = f"{spec.doc}\n\nCommand: `fsdev {spec.name}`"
         _invoke.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
             parameters=sig_params, return_annotation=str
         )
         return _invoke
 
+    def _resolve_lock_key(self, spec: WorkspaceToolSpec) -> str | None:
+        if spec.name in self._semaphores:
+            return spec.name
+        if spec.lock_scope and spec.lock_scope in self._semaphores:
+            return spec.lock_scope
+        return None
+
     async def _execute_spec(
         self,
-        spec: JustRecipeSpec,
+        spec: WorkspaceToolSpec,
         *,
         args: list[str],
         task_id: str | None,
@@ -503,6 +419,7 @@ class JustToolSynthesizer(JustToolProviderPort):
     ) -> tuple[bool, str]:
         cwd = self.config.workspace.workspace_root
         env = os.environ.copy()
+        env["FSDEV_NON_INTERACTIVE"] = "1"
         if task_id:
             env["WINTERMUTE_TASK_ID"] = task_id
         if work_unit_id:
@@ -522,24 +439,32 @@ class JustToolSynthesizer(JustToolProviderPort):
                 Path(wt_info.build_root) / "packages"
             )
 
-        just_bin = shutil.which("just") or "just"
-        cmd = [just_bin, spec.name, *args]
+        fsdev_bin = self._fsdev_executable(cwd)
+        cmd = [
+            fsdev_bin,
+            "--non-interactive",
+            "--workspace",
+            str(cwd),
+            *spec.cli_args,
+            *args,
+        ]
         runner = self.command_runner or _default_command_runner
         tracer = get_tracer()
 
-        sem = self._semaphores.get(spec.name)
-        with tracer.start_as_current_span("wintermute.just.exec") as span:
-            span.set_attribute("just.recipe", spec.name)
-            span.set_attribute("just.module", spec.module or "root")
-            span.set_attribute("just.read_only", spec.read_only)
+        lock_key = self._resolve_lock_key(spec)
+        sem = self._semaphores.get(lock_key) if lock_key else None
+        with tracer.start_as_current_span("wintermute.fsdev.exec") as span:
+            span.set_attribute("fsdev.command", spec.name)
+            span.set_attribute("fsdev.module", spec.module or "root")
+            span.set_attribute("fsdev.read_only", spec.read_only)
             if task_id:
                 span.set_attribute("wintermute.task_id", task_id)
             try:
-                if sem is not None:
-                    stats = self._lock_stats.get(spec.name)
+                if sem is not None and lock_key is not None:
+                    stats = self._lock_stats.get(lock_key)
                     holder_entry = {"task_id": task_id or "direct", "acquired_at": ""}
                     with tracer.start_as_current_span("wintermute.build_lock.wait") as lock_span:
-                        lock_span.set_attribute("just.recipe", spec.name)
+                        lock_span.set_attribute("fsdev.command", spec.name)
                         wait_t0 = time.perf_counter()
                         if stats is not None:
                             stats["waiters"] += 1
@@ -574,9 +499,7 @@ class JustToolSynthesizer(JustToolProviderPort):
 
                 exec_ms = (time.perf_counter() - exec_t0) * 1000.0
                 success = rc == 0
-                span.set_attribute("just.exit_code", rc)
-                span.set_attribute("just.stdout_bytes", len(out.encode("utf-8", errors="replace")))
-                span.set_attribute("just.stderr_bytes", len(err.encode("utf-8", errors="replace")))
+                span.set_attribute("fsdev.exit_code", rc)
                 wintermute_metrics.record_just_exec(
                     recipe=spec.name,
                     module=spec.module or "root",
@@ -590,24 +513,24 @@ class JustToolSynthesizer(JustToolProviderPort):
         combined = "\n".join(part for part in (out.strip(), err.strip()) if part)
         return rc == 0, combined
 
-    def _matches_domain(self, spec: JustRecipeSpec, domain: str | None) -> bool:
-        if spec.module == "git":
+    def _matches_domain(self, spec: WorkspaceToolSpec, domain: str | None) -> bool:
+        if spec.module in {"git", "status", "plan", "lint", "test", "ci"}:
             return True
         if not domain:
             return True
         if domain == "packages":
             return spec.module == "pkg"
         if domain == "installer":
-            return spec.module in {"installer", "live"}
-        return spec.module == domain
+            return spec.module in {"installer", "live", "build"}
+        return spec.module in {domain, "build"}
 
     def _allow_recipe_for_role(
         self,
-        spec: JustRecipeSpec,
+        spec: WorkspaceToolSpec,
         role_cfg: AgentRoleConfig | None,
         domain: str | None,
     ) -> bool:
-        if is_blocked_bootstrap_or_sandbox_recipe(spec.name, spec.module):
+        if not spec.agent_allowed:
             return False
         tool_name = self._tool_fn_name(spec.name)
         if role_cfg is None:
@@ -659,7 +582,7 @@ class JustToolSynthesizer(JustToolProviderPort):
         ]
 
         orchestration_tools = (
-            ("reload_just_tools", self._build_reload_tool),
+            ("reload_fsdev_tools", self._build_reload_tool),
             ("reload_wintermute_config", self._build_reload_config_tool),
             (
                 "dispatch_work_unit",
@@ -759,12 +682,12 @@ class JustToolSynthesizer(JustToolProviderPort):
     def _build_reload_tool(self) -> Callable[..., str]:
         synth = self
 
-        def reload_just_tools() -> str:
-            """Re-parse justfile recipes and reload synthesized `just_*` tools."""
+        def reload_fsdev_tools() -> str:
+            """Re-read `fsdev schema --json` and reload synthesized `fsdev_*` tools."""
             specs = synth.discover_recipes(reload=True)
-            return f"Reloaded {len(specs)} just recipes."
+            return f"Reloaded {len(specs)} fsdev command(s)."
 
-        return reload_just_tools
+        return reload_fsdev_tools
 
     def _build_reload_config_tool(self) -> Callable[..., str]:
         synth = self
@@ -829,12 +752,7 @@ class JustToolSynthesizer(JustToolProviderPort):
             default_complexity: str = "simple",
             default_skills: str = "",
         ) -> str:
-            """Dispatch multiple WorkUnits in a single tool call.
-
-            `units_json` must be a JSON array of objects, each supporting:
-            `domain`, `target`, `pipeline_template`, `complexity`, `skills`, `prompt`, `fast_path`,
-            and optional DAG fields (`id`/`node_key`, `depends_on`, `file_scopes`, `title`).
-            """
+            """Dispatch multiple WorkUnits in a single tool call."""
             try:
                 parsed = json.loads(units_json)
             except Exception as exc:
@@ -942,12 +860,7 @@ class JustToolSynthesizer(JustToolProviderPort):
             default_complexity: str = "simple",
             default_skills: str = "",
         ) -> str:
-            """Submit a full WorkUnit DAG upfront for topological validation and execution.
-
-            `dag_json` must be a JSON array of DAG node objects (or `{"nodes": [...]}`), each supporting:
-            `node_key` (or `id`), `title`, `domain`, `target`, `file_scopes` (list of relative paths),
-            `depends_on` (list of upstream `node_key`s), `pipeline_template`, `complexity`, `skills`, `prompt`.
-            """
+            """Submit a full WorkUnit DAG upfront for topological validation and execution."""
             try:
                 parsed = json.loads(dag_json)
             except Exception as exc:
@@ -998,7 +911,7 @@ class JustToolSynthesizer(JustToolProviderPort):
             from_start: bool = False,
             work_unit_id: str = "",
         ) -> str:
-            """Retry the escalated WorkUnit on the same DAG node (for retriable/environmental errors)."""
+            """Retry the escalated WorkUnit on the same DAG node."""
             if retry_work_unit_callback is not None:
                 kwargs: dict[str, Any] = {
                     "guidance": guidance,
@@ -1022,7 +935,7 @@ class JustToolSynthesizer(JustToolProviderPort):
             skills: str = "",
             work_unit_id: str = "",
         ) -> str:
-            """Replace the escalated WorkUnit on the same DAG node with a new WorkUnit and updated prompt."""
+            """Replace the escalated WorkUnit on the same DAG node with a new WorkUnit."""
             if replace_work_unit_callback is not None:
                 skills_list = [s.strip() for s in skills.split(",") if s.strip()] if skills else None
                 kwargs: dict[str, Any] = {
@@ -1072,7 +985,7 @@ class JustToolSynthesizer(JustToolProviderPort):
             summary: str,
             work_unit_id: str = "",
         ) -> str:
-            """Confirm a WorkUnit is already satisfied (no file changes needed) and mark it COMPLETED."""
+            """Confirm a WorkUnit is already satisfied and mark it COMPLETED."""
             if resolve_callback is not None:
                 return await resolve_callback(
                     summary=summary,
@@ -1093,7 +1006,7 @@ class JustToolSynthesizer(JustToolProviderPort):
             work_unit_id: str = "",
             commit_message: str = "",
         ) -> str:
-            """Run domain validation on existing uncommitted worktree edits for a WorkUnit, commit them if green, and mark it COMPLETED."""
+            """Run domain validation on existing uncommitted worktree edits, commit if green, and mark COMPLETED."""
             if commit_verified_callback is not None:
                 return await commit_verified_callback(
                     summary=summary,
@@ -1137,11 +1050,7 @@ class JustToolSynthesizer(JustToolProviderPort):
         _valid_statuses = frozenset({"pending", "in_progress", "done", "skipped", "failed"})
 
         async def update_steps(steps_json: str) -> str:
-            """Update the live checklist of orchestrator steps shown in Mission Control.
-
-            `steps_json` must be a JSON array (up to 12 items) of objects:
-            `[{"title": "Short step title", "status": "pending|in_progress|done|skipped|failed"}]`.
-            """
+            """Update the live checklist of orchestrator steps shown in Mission Control."""
             try:
                 parsed = json.loads(steps_json)
             except Exception as exc:
@@ -1180,11 +1089,7 @@ class JustToolSynthesizer(JustToolProviderPort):
             highlights: str = "",
             follow_ups: str = "",
         ) -> str:
-            """Submit the final structured session completion report (shown in the UI completion overlay).
-
-            Pass a concise executive `summary`, optional newline-separated `highlights`, and optional
-            newline-separated `follow_ups`.
-            """
+            """Submit the final structured session completion report."""
             if complete_session_callback is not None:
                 return await complete_session_callback(
                     summary=summary,
@@ -1204,12 +1109,7 @@ class JustToolSynthesizer(JustToolProviderPort):
             base: str = "main",
             repo: str = "",
         ) -> str:
-            """Push the session branch and open a GitHub Pull Request for modified repositories.
-
-            Requires `GITHUB_TOKEN` (or `GITHUB_PAT`) in `.env` or environment. Optionally pass
-            `repo` (e.g. `packages`, `wintermute`) to target a single sub-repository, otherwise opens
-            a PR for every sub-repository with commits on the session branch.
-            """
+            """Push the session branch and open a GitHub Pull Request for modified repositories."""
             if create_pr_callback is not None:
                 from opentelemetry import trace
 
@@ -1260,20 +1160,36 @@ class JustToolSynthesizer(JustToolProviderPort):
         target: str | None = None,
         work_unit_id: str | None = None,
     ) -> tuple[bool, str]:
-        if is_blocked_bootstrap_or_sandbox_recipe(validator):
-            return False, _blocked_validator_error(validator)
         specs = self.discover_recipes()
-        effective_validator = validator
-        if validator == "pkg::verify" and not target and "pkg::verify-all" in specs:
-            effective_validator = "pkg::verify-all"
-        spec = specs.get(effective_validator)
+        spec_id, extra_args = _normalize_legacy_validator(validator)
+        spec = specs.get(spec_id)
+        if spec is None and " " in spec_id:
+            spec = specs.get(spec_id.replace(" ", "::"))
+            if spec is not None:
+                extra_args = []
+        if spec is None and len(extra_args) == 1:
+            spec = specs.get(f"{extra_args[0]}::{spec_id}")
+            if spec is not None:
+                extra_args = []
         if spec is None:
-            return False, f"Validator recipe '{validator}' not found in justfiles."
-        if is_blocked_bootstrap_or_sandbox_recipe(spec.name, spec.module):
-            return False, _blocked_validator_error(spec.name)
+            spec = specs.get(validator)
+            if spec is not None:
+                extra_args = []
+        if spec is None and validator in {"pkg::verify", "pkg verify"} and "pkg::verify-all" in specs:
+            spec = specs["pkg::verify-all"]
+            extra_args = []
+        if spec is None and validator == "lint docs" and "git::status" in specs:
+            spec = specs["git::status"]
+            extra_args = []
+        if spec is None:
+            return False, f"Validator command '{validator}' not found in fsdev schema."
+        if not spec.agent_allowed:
+            return False, f"Validator command '{spec.name}' is blocked for agent execution."
 
-        args: list[str] = []
-        if target and spec.parameters:
+        args: list[str] = list(extra_args)
+        if spec_id == "pkg verify" and not target:
+            args.append("--all")
+        elif target and spec.parameters and not extra_args:
             first_param = spec.parameters[0]
             if not first_param.has_default or first_param.name in {
                 "pkg_name",
@@ -1291,3 +1207,5 @@ class JustToolSynthesizer(JustToolProviderPort):
             spec, args=args, task_id=task_id, work_unit_id=work_unit_id
         )
 
+
+JustToolSynthesizer = FsdevToolSynthesizer

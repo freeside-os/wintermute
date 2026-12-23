@@ -231,7 +231,7 @@ async def test_pipeline_kb_just_and_system_metrics_emit_otel_telemetry(
         "wintermute.work_unit",
         "wintermute.stage",
         "wintermute.harness.turn",
-        "wintermute.just.exec",
+        "wintermute.fsdev.exec",
         "wintermute.build_lock.wait",
         "wintermute.kb.record",
         "wintermute.kb.prime",

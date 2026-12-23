@@ -715,7 +715,7 @@ async def test_batch_dispatch_work_units_tool_and_check_updates_read_only(tmp_pa
             AgentRole.ORCHESTRATOR, domain="packages", dispatch_callback=fake_dispatch
         )
     }
-    assert "just_pkg_check_updates" in tools
+    assert "fsdev_pkg_check_updates" in tools
     assert "dispatch_work_units" in tools
 
     batch_tool = tools["dispatch_work_units"]

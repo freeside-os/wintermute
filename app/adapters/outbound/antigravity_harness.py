@@ -1040,7 +1040,7 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                 policy.deny(
                     "run_command",
                     when=_raw_cmd_denied,
-                    reason="Raw cargo/pytest/straylight/fstools shell commands are blocked; use synthesized just_* tools.",
+                    reason="Raw cargo/pytest/straylight/fstools shell commands are blocked; use synthesized fsdev_* tools.",
                     name="block_raw_build_commands",
                 )
             )

@@ -13,7 +13,7 @@ from google.antigravity import types
 from app.adapters.inbound.web.rendering import build_jinja_env
 from app.adapters.inbound.web.routes_sessions import _load_session_detail_context
 from app.adapters.outbound.antigravity_harness import stream_chat_response
-from app.adapters.outbound.just_synthesizer import JustToolSynthesizer
+from app.adapters.outbound.fsdev_synthesizer import JustToolSynthesizer
 from app.bootstrap.config import load_config
 from app.bootstrap.container import build_container
 from app.domain.cost import TokenUsage

@@ -44,7 +44,7 @@ def test_compact_diff_output_keeps_headers_and_respects_budget():
 async def test_just_synthesizer_compacts_output_and_scopes_escalate_tool(tmp_path: Path):
     import dataclasses
 
-    from app.adapters.outbound.just_synthesizer import JustToolSynthesizer
+    from app.adapters.outbound.fsdev_synthesizer import JustToolSynthesizer
 
     repo_root = Path(__file__).resolve().parents[3]
     cfg = load_config(
@@ -78,9 +78,9 @@ async def test_just_synthesizer_compacts_output_and_scopes_escalate_tool(tmp_pat
     assert "dispatch_work_unit" in orch_names
     assert "dispatch_work_units" in orch_names
 
-    verify_fn = next(fn for fn in orch_tools if fn.__name__ == "just_pkg_verify")
+    verify_fn = next(fn for fn in orch_tools if fn.__name__ == "fsdev_pkg_verify")
     output = await verify_fn()
-    assert output.startswith("[FAILED] just pkg::verify")
+    assert output.startswith("[FAILED] fsdev pkg::verify")
     assert "error: bad checksum" in output
     assert len(output) <= 12_100
 
@@ -154,7 +154,7 @@ async def test_pipeline_isolates_stage_conversation_and_scales_prime_limit(tmp_p
     import dataclasses
 
     from app.adapters.outbound.antigravity_harness import AntigravityHarnessAdapter
-    from app.adapters.outbound.just_synthesizer import JustToolSynthesizer
+    from app.adapters.outbound.fsdev_synthesizer import JustToolSynthesizer
     from app.adapters.outbound.pricing_catalog import PricingCatalogAdapter
     from app.adapters.outbound.sqlite_storage import SQLiteStorageAdapter
     from app.application.cost_service import CostController

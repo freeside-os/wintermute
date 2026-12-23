@@ -6,10 +6,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.adapters.outbound.antigravity_harness import AntigravityHarnessAdapter, TurnRunner
-from app.adapters.outbound.just_synthesizer import (
+from app.adapters.outbound.fsdev_synthesizer import (
     CommandRunner,
-    DumpProvider,
-    JustToolSynthesizer,
+    FsdevToolSynthesizer,
+    SchemaProvider,
 )
 from app.adapters.outbound.network_client import NetworkEgressClient
 from app.adapters.outbound.pricing_catalog import FeedFetcher, PricingCatalogAdapter
@@ -45,7 +45,7 @@ class AppContainer:
     cost_controller: CostController
     knowledge_service: KnowledgeService
     worktree_manager: WorktreeManagerAdapter
-    just_tools: JustToolSynthesizer
+    just_tools: FsdevToolSynthesizer
     harness: AntigravityHarnessAdapter
     pipeline_engine: WorkUnitPipelineEngine
     session_runner: SessionRunnerService
@@ -87,7 +87,7 @@ def build_container(
     config_path: Path | None = None,
     turn_runner: TurnRunner | None = None,
     command_runner: CommandRunner | None = None,
-    dump_provider: DumpProvider | None = None,
+    dump_provider: SchemaProvider | None = None,
     feed_fetcher: FeedFetcher | None = None,
     upstream_http_getter: HttpGetter | None = None,
     sbom_generator: SbomGenerator | None = None,
@@ -130,10 +130,10 @@ def build_container(
         config=resolved_config,
         storage=storage,
     )
-    just_tools = JustToolSynthesizer(
+    just_tools = FsdevToolSynthesizer(
         config=resolved_config,
         worktree=worktree_manager,
-        dump_provider=dump_provider,
+        schema_provider=dump_provider,
         command_runner=command_runner,
         network_client=network_client,
     )

@@ -20,11 +20,10 @@ max_concurrent_tasks = 2
 max_concurrent_subagents_per_task = 3
 
 [concurrency.build_locks]
-"pkg::build" = 1
-"pkg::build-group" = 1
-"sandbox::build" = 1
-"live::build" = 1
-"live::run" = 1
+"pkg" = 1
+"sandbox" = 1
+"live" = 1
+"host" = 1
 
 [cost]
 max_task_usd = 20.00
@@ -117,12 +116,12 @@ wintermute = "tdd_coding"
 docs = "standard_change"
 
 [pipeline.domain_test_targets]
-packages = ["pkg::verify"]
-straylight = ["straylight::test"]
-installer = ["installer::test"]
-fstools = ["fstools::test"]
-wintermute = ["wintermute::test"]
-docs = ["git::status"]
+packages = ["pkg verify"]
+straylight = ["test straylight"]
+installer = ["test installer"]
+fstools = ["test fstools"]
+wintermute = ["test wintermute"]
+docs = ["lint docs"]
 
 # 1. TDD Coding Pipeline (Rust / Python features & bugfixes)
 [pipeline.templates.tdd_coding]
@@ -148,17 +147,17 @@ max_retries_per_gate = 3
 stages = [
     { name = "scaffold_or_edit", kind = "agent", role = "coder", require_file_edits = true, instruction_hint = "Author or update package.manifest, package.justfile, and patches using Freeside packaging conventions." },
     { name = "static_verify", kind = "gate", validators = [
-        "pkg::verify",
-        "pkg::resolve",
+        "pkg verify",
+        "pkg resolve",
     ], on_fail_goto = "scaffold_or_edit" },
     { name = "sandbox_build", kind = "gate", validators = [
-        "pkg::build",
+        "pkg build",
     ], on_fail_goto = "troubleshoot_build" },
     { name = "troubleshoot_build", kind = "agent", role = "troubleshooter", run_only_on_failure = true, attach_build_logs = true, on_complete_goto = "static_verify", instruction_hint = "Diagnose the sandbox build failure using attached logs and memory, apply the fix, and record the lesson." },
     { name = "compliance_review", kind = "agent", role = "reviewer", pass_git_diff = true, skip_next_gate_if_unmodified = true, instruction_hint = "Audit package diff for dynamic variables, DESTDIR usage, and [build.environment] conventions. Reply LGTM if clean." },
     { name = "reverify_after_review", kind = "gate", validators = [
-        "pkg::verify",
-        "pkg::build",
+        "pkg verify",
+        "pkg build",
     ], on_fail_goto = "troubleshoot_build" },
     { name = "commit", kind = "commit", capture_knowledge = true },
 ]

@@ -91,7 +91,7 @@ def _make_web_container(tmp_path: Path) -> tuple[AppContainer, dict[str, Any]]:
         return StageTurnResult(response_text="Completed turn.", usage=usage)
 
     async def cmd_runner(cmd: list[str], cwd: Path, env: dict[str, str]) -> tuple[int, str, str]:
-        if len(cmd) > 1 and cmd[1] == "pkg::logs":
+        if "pkg" in cmd and "logs" in cmd:
             return 0, "build log line 1\nbuild log line 2", ""
         return 0, "ok", ""
 

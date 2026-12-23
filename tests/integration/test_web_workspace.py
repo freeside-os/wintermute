@@ -117,7 +117,7 @@ async def test_workspace_view_repos_packages_and_direct_just(
         cmd: list[str], _cwd: Path, _env: dict[str, str]
     ) -> tuple[int, str, str]:
         recorded_cmds.append(list(cmd))
-        if len(cmd) >= 3 and cmd[1] == "pkg::build" and cmd[2] == "curl":
+        if "pkg" in cmd and "build" in cmd and "curl" in cmd:
             await release_slow.wait()
         return 0, f"ran {' '.join(cmd[1:])}\n", ""
 
@@ -201,8 +201,8 @@ async def test_workspace_view_repos_packages_and_direct_just(
         finished = (await job_r.json())["job"]
         assert finished["status"] == "completed"
         assert finished["exit_code"] == 0
-        assert "ran pkg::build-group linux" in finished["output"]
-        assert any(cmd[1:] == ["pkg::build-group", "linux"] for cmd in recorded_cmds)
+        assert "pkg build-group linux" in finished["output"]
+        assert any(cmd[-3:] == ["pkg", "build-group", "linux"] for cmd in recorded_cmds)
 
         # Validation errors
         bad_r = await client.post(
@@ -229,7 +229,7 @@ async def test_workspace_view_repos_packages_and_direct_just(
         assert slow_r.status == 200
         assert slow_r.headers.get_first(b"hx-trigger") == b"wm:workspace-jobs-refresh"
         slow_html = await slow_r.text()
-        assert "just pkg::build curl" in slow_html
+        assert "pkg::build curl" in slow_html
 
         jobs_partial = await client.get("/api/workspace/just/jobs?partial=1", headers=htmx_headers)
         assert jobs_partial.status == 200
@@ -238,7 +238,7 @@ async def test_workspace_view_repos_packages_and_direct_just(
         shell_r = await client.get("/ui/shell")
         assert shell_r.status == 200
         shell_html = await shell_r.text()
-        assert "just pkg::build curl" in shell_html
+        assert "pkg::build curl" in shell_html
         assert "just runner" in shell_html
 
         jobs_list = (await (await client.get("/api/workspace/just/jobs")).json())["jobs"]

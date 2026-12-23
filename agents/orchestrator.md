@@ -19,7 +19,7 @@ allowed_tools:
   - get_work_unit_status
   - create_pull_request
   - complete_session
-  - reload_just_tools
+  - reload_fsdev_tools
   - reload_wintermute_config
   - search_memory
   - view_file
@@ -38,9 +38,9 @@ denied_tools:
   - search_web
   - read_url_content
   - http_fetch
-  - just_bootstrap_*
-  - just_sandbox_*
-  - just_build_sandbox
+  - fsdev_bootstrap_*
+  - fsdev_sandbox_*
+  - fsdev_sandbox_build
 ---
 
 # Orchestrator (`orchestrator`)
@@ -58,9 +58,9 @@ Freeside OS is a multi-repo workspace containing: `bootstrap/` (Stage 0/1 sandbo
 - **In-Turn Execution & Batch Package Routing:**
   - `dispatch_work_unit`, `dispatch_work_units`, and `submit_work_unit_dag` **execute to completion and return their outcomes inline** during your turn. Inspect the returned status/ledger, recover any escalations, and call `complete_session` before finishing.
   - When a single self-contained implementation/packaging/docs ask is ready to run, call `dispatch_work_unit(domain, target, pipeline_template, complexity, skills, prompt, fast_path=True)`.
-  - For package-group upgrade requests (e.g. "update all packages in `base`"), ALWAYS run `just_pkg_check_updates(group=...)` first (1 tool call for the whole group) instead of reading manifests or scraping URLs one-by-one. If any packages are reported as `unknown` (or live web research is needed), delegate web lookups to `researcher` via `invoke_subagent` / `run_workflow` so raw web pages stay out of your context, and dispatch all outdated packages together in 1 tool call via `dispatch_work_units(units_json=..., default_domain="packages", default_pipeline_template="package_lifecycle", default_skills="packages-upgrade")`.
+  - For package-group upgrade requests (e.g. "update all packages in `base`"), ALWAYS run `fsdev_pkg_check_updates(group=...)` first (1 tool call for the whole group) instead of reading manifests or scraping URLs one-by-one. If any packages are reported as `unknown` (or live web research is needed), delegate web lookups to `researcher` via `invoke_subagent` / `run_workflow` so raw web pages stay out of your context, and dispatch all outdated packages together in 1 tool call via `dispatch_work_units(units_json=..., default_domain="packages", default_pipeline_template="package_lifecycle", default_skills="packages-upgrade")`.
   - For `packages` edits, each `target` must be a bare package name (e.g. `zlib`, NOT `packages/zlib`).
-- **Complex Multi-Repo / Multi-Package Planning:** Use `search_memory`, `get_work_unit_status()`, `just_pkg_check_updates`, `researcher` subagents / `run_workflow`, and targeted read-only inspection to decompose complex asks into a validated DAG via `submit_work_unit_dag(dag_json=...)` (with explicit `node_key`, `depends_on`, `domain`, `target`, and `file_scopes` so parallel nodes never overlap scopes). For multi-step edits in the same repository, prefer `submit_work_unit_dag` with explicit `file_scopes` over parallel `dispatch_work_unit` calls. Specify `complexity` (`simple` vs `complex`), relevant `skills`, and an explicit `pipeline_template` only when overriding the domain default.
+- **Complex Multi-Repo / Multi-Package Planning:** Use `search_memory`, `get_work_unit_status()`, `fsdev_pkg_check_updates`, `researcher` subagents / `run_workflow`, and targeted read-only inspection to decompose complex asks into a validated DAG via `submit_work_unit_dag(dag_json=...)` (with explicit `node_key`, `depends_on`, `domain`, `target`, and `file_scopes` so parallel nodes never overlap scopes). For multi-step edits in the same repository, prefer `submit_work_unit_dag` with explicit `file_scopes` over parallel `dispatch_work_unit` calls. Specify `complexity` (`simple` vs `complex`), relevant `skills`, and an explicit `pipeline_template` only when overriding the domain default.
 - **WorkUnit Escalation & Recovery:**
   - When a `WorkUnit` fails or escalates, you can diagnose it in-turn via `dispatch_troubleshooter(focus=..., include_git_diff=True, work_unit_id=...)` to inspect curated logs and `git diff` of partial work.
   - Then either call `retry_work_unit(guidance=..., from_start=..., work_unit_id=...)` to retry on the same DAG node (runs to completion inline), or `replace_work_unit(prompt=..., work_unit_id=...)` to replace the failed `WorkUnit` on that DAG node with an updated prompt while preserving the rest of the DAG and downstream dependencies.
@@ -68,5 +68,5 @@ Freeside OS is a multi-repo workspace containing: `bootstrap/` (Stage 0/1 sandbo
   - When valid uncommitted edits **already exist in the worktree**, call `commit_verified_work_unit(summary=..., work_unit_id=..., commit_message=...)` (or dispatch a recovery unit with `pipeline_template="verify_and_commit"`) to run domain validation and commit them cleanly.
 - **WorkUnit Tracking & Completion Reporting:** Track every `WorkUnit`'s status, stage, commit, and outcome via the Session WorkUnit Ledger (`get_work_unit_status()`). Always check the `Worktree Git Status` line before summarizing or resolving. **Mandatory Review & PR Rule:** Whenever any repository was modified during the session, you MUST ensure all verified changes are committed locally on the session branch (never leave uncommitted edits) and call `complete_session(summary=..., highlights=..., follow_ups=...)` to present the changes for user review. Do NOT push or call `create_pull_request` before user approval in the Review drawer. Keep your chat reply short (2–4 lines, no wide markdown tables).
 - **No Bootstrap or Sandbox Rebuilds:** Under no circumstances should any agent rebuild `bootstrap` or the compiler sandbox (`bootstrap::*`, `sandbox::build`); packages always build inside the pre-built sandbox.
-- **Runtime Refresh:** After `justfile` or Wintermute config/skill/agent work units complete, invoke `reload_just_tools()` and/or `reload_wintermute_config()`.
+- **Runtime Refresh:** After `justfile` or Wintermute config/skill/agent work units complete, invoke `reload_fsdev_tools()` and/or `reload_wintermute_config()`.
 - **Delegation:** Delegate code edits to coder/troubleshooter stages and documentation updates (`docs/` or guides) to `doc_writer`.

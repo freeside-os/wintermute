@@ -422,4 +422,11 @@ class JustRecipeSpec:
     parameters: tuple[JustParamSpec, ...] = ()
     affected_repos: tuple[str, ...] = ()
     read_only: bool = False
+    lock_scope: str | None = None
+    agent_allowed: bool = True
+    cli_args: tuple[str, ...] = ()
+
+
+WorkspaceToolParamSpec = JustParamSpec
+WorkspaceToolSpec = JustRecipeSpec
 

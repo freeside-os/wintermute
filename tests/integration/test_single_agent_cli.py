@@ -267,7 +267,7 @@ def test_cli_inspection_commands(tmp_path: Path) -> None:
         cli, ["tools", "--role", "senior_coder", "--domain", "packages"], obj=container
     )
     assert res_tools.exit_code == 0, res_tools.output
-    assert "just_pkg_verify" in res_tools.output
+    assert "fsdev_pkg_verify" in res_tools.output
 
     res_add = runner.invoke(
         cli,

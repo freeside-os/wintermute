@@ -13,7 +13,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace import StatusCode
 
 from app.adapters.outbound.antigravity_harness import _build_otel_hooks
-from app.adapters.outbound.just_synthesizer import JustToolSynthesizer
+from app.adapters.outbound.fsdev_synthesizer import JustToolSynthesizer
 from app.bootstrap.config import load_config
 
 

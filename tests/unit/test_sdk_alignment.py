@@ -17,7 +17,7 @@ from app.adapters.outbound.antigravity_harness import (
     build_question_hook_result,
     validate_run_workflow_args,
 )
-from app.adapters.outbound.just_synthesizer import JustToolSynthesizer
+from app.adapters.outbound.fsdev_synthesizer import JustToolSynthesizer
 from app.adapters.outbound.pricing_catalog import PricingCatalogAdapter
 from app.adapters.outbound.sqlite_storage import SQLiteStorageAdapter
 from app.adapters.outbound.worktree_manager import WorktreeManagerAdapter

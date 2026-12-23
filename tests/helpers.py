@@ -17,7 +17,15 @@ def fake_just_dump(_ws: Path | None = None) -> dict[str, Any]:
     return {
         "recipes": {},
         "modules": {
-            "docs": {"recipes": {}},
+            "docs": {
+                "recipes": {
+                    "lint": {
+                        "name": "lint",
+                        "doc": "lint",
+                        "parameters": [],
+                    }
+                }
+            },
             "git": {
                 "recipes": {
                     "status": {

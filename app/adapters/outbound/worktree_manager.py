@@ -355,10 +355,11 @@ class WorktreeManagerAdapter(WorktreePort):
                         dest = wt_root / entry.name
                         if dest.exists() or dest.is_symlink():
                             continue
-                        if entry.name in {".gitignore", "justfile"} and entry.is_file():
-                            # Git opens .gitignore with O_NOFOLLOW; `just` canonicalizes symlinks on
-                            # `justfile` when computing `justfile_directory()` / `working-directory`,
-                            # which would otherwise escape back to the host workspace.
+                        if entry.name in {".gitignore", "freeside.toml", "freeside.local.toml"} and entry.is_file():
+                            # Git opens .gitignore with O_NOFOLLOW; copy workspace config so worktrees
+                            # stay self-contained without mutating the parent workspace.
+                            shutil.copy2(entry, dest)
+                        elif entry.name in {"justfile"} and entry.is_file():
                             shutil.copy2(entry, dest)
                         elif entry.name == "just" and entry.is_dir():
                             shutil.copytree(entry, dest, symlinks=True)

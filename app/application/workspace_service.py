@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from app.adapters.outbound.just_synthesizer import CommandRunner, JustToolSynthesizer
+from app.adapters.outbound.fsdev_synthesizer import CommandRunner, FsdevToolSynthesizer
 from app.bootstrap.config import WintermuteConfig
 from app.domain.models import JustRecipeSpec, new_id, utcnow_iso
 
@@ -380,7 +380,7 @@ class WorkspaceService:
         self,
         *,
         config: WintermuteConfig,
-        just_tools: JustToolSynthesizer,
+        just_tools: FsdevToolSynthesizer,
         command_runner: CommandRunner | None = None,
     ) -> None:
         self.config = config
@@ -624,8 +624,9 @@ class WorkspaceService:
     async def _run_job(self, job: WorkspaceJob, spec: JustRecipeSpec) -> None:
         t0 = time.perf_counter()
         env = self._build_env()
-        just_bin = shutil.which("just") or "just"
-        cmd = [just_bin, spec.name, *job.args]
+        fsdev_bin = str(self.workspace_root / "fsdev") if (self.workspace_root / "fsdev").is_file() else (shutil.which("fsdev") or "fsdev")
+        cli_args = list(spec.cli_args) if spec.cli_args else spec.name.split()
+        cmd = [fsdev_bin, "--non-interactive", "--workspace", str(self.workspace_root), *cli_args, *job.args]
 
         try:
             if self.command_runner is not None:

@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from app.adapters.outbound.antigravity_harness import AntigravityHarnessAdapter
-from app.adapters.outbound.just_synthesizer import JustToolSynthesizer
+from app.adapters.outbound.fsdev_synthesizer import JustToolSynthesizer
 from app.adapters.outbound.pricing_catalog import PricingCatalogAdapter
 from app.adapters.outbound.sqlite_storage import SQLiteStorageAdapter
 from app.adapters.outbound.worktree_manager import WorktreeManagerAdapter
@@ -102,7 +102,7 @@ async def test_tdd_coding_pipeline_skips_revalidation_when_reviewer_lgtm(tmp_pat
         )
 
     async def cmd_runner(cmd: list[str], cwd: Path, env: dict) -> tuple[int, str, str]:
-        executed_validators.append(cmd[1])
+        executed_validators.append(" ".join(cmd))
         return 0, "ok", ""
 
     _, storage, _, _, engine = await _setup_engine(tmp_path, turn_runner, cmd_runner)
@@ -122,7 +122,8 @@ async def test_tdd_coding_pipeline_skips_revalidation_when_reviewer_lgtm(tmp_pat
     assert result.completed is True
     assert result.escalated_to_tech_lead is False
     # validate_refactor was skipped because reviewer made 0 edits
-    assert executed_validators == ["straylight::test"]
+    assert len(executed_validators) == 1
+    assert "straylight" in executed_validators[0] and "test" in executed_validators[0]
     assert roles_seen == [
         AgentRole.SENIOR_CODER,
         AgentRole.SENIOR_CODER,
@@ -165,12 +166,11 @@ async def test_package_lifecycle_troubleshoot_loop_and_knowledge_capture(tmp_pat
 
     async def cmd_runner(cmd: list[str], cwd: Path, env: dict) -> tuple[int, str, str]:
         nonlocal build_calls
-        recipe = cmd[1]
-        if recipe == "pkg::build":
+        if "pkg" in cmd and "build" in cmd:
             build_calls += 1
             if build_calls == 1:
                 return 1, "", "ld: undefined reference to foo"
-        if recipe == "pkg::logs":
+        if "pkg" in cmd and "logs" in cmd:
             return 0, "error: musl missing header <sys/cdefs.h>", ""
         return 0, "ok", ""
 
@@ -305,7 +305,7 @@ async def test_hybrid_skill_binding_and_stage_prompt_injection(tmp_path: Path):
     assert wu.pipeline_template == "package_lifecycle"
     assert prompts_seen
     assert "### Skill: packages-upgrade" in prompts_seen[0]
-    assert "just_pkg_checksum" in prompts_seen[0]
+    assert "fsdev_pkg_checksum" in prompts_seen[0]
 
     reloaded = await storage.get_work_unit("wu_upg")
     assert reloaded is not None
@@ -474,7 +474,7 @@ async def test_failed_gate_recovery_captures_real_error_and_fix_summary(tmp_path
 
     async def cmd_runner(cmd: list[str], _cwd: Path, _env: dict) -> tuple[int, str, str]:
         nonlocal build_calls
-        if cmd[1] == "pkg::build":
+        if "pkg" in cmd and "build" in cmd:
             build_calls += 1
             if build_calls == 1:
                 return 1, "", "error: missing argp.h on musl"

@@ -8,10 +8,10 @@ description: Read-only verification, dependency graph inspection, and OSV CVE au
 Use this skill for read-only compliance checks, dependency inspection, and CVE auditing.
 
 ## Available Tools
-- `just_pkg_verify` and `just_pkg_verify_all`: Validate `package.manifest` and `package.justfile` compliance.
-- `just_pkg_resolve`: Compute topological build order for a package or group.
-- `just_pkg_info` and `just_pkg_list`: Inspect package metadata and groups.
-- `just_pkg_audit`: Query OSV feeds for known CVEs and detect missing SHA256 checksums.
+- `fsdev_pkg_verify` and `fsdev_pkg_verify`: Validate `package.manifest` and `package.justfile` compliance.
+- `fsdev_pkg_resolve`: Compute topological build order for a package or group.
+- `fsdev_pkg_info` and `fsdev_pkg_list`: Inspect package metadata and groups.
+- `fsdev_pkg_audit`: Query OSV feeds for known CVEs and detect missing SHA256 checksums.
 
 ## Reporting Format
 - Categorize CVE findings by package, advisory ID, severity/fixed version, and missing SHA256 checksums.

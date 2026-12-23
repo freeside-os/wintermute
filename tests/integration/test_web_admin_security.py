@@ -156,7 +156,7 @@ async def test_web_admin_budget_pricing_ops_platform_and_memory(tmp_path: Path) 
         assert ops_partial.status == 200
         assert 'id="operations-body"' in await ops_partial.text()
         ops_j = await (await client.get("/api/admin/operations")).json()
-        assert any(lk["recipe"] == "pkg::build" for lk in ops_j["build_locks"])
+        assert any(lk["recipe"] == "pkg" for lk in ops_j["build_locks"])
         assert len(ops_j["worktrees"]) >= 2
         assert "disk_usage" in ops_j
         assert ops_j["disk_usage"]["total_bytes"] >= 0
@@ -179,7 +179,7 @@ async def test_web_admin_budget_pricing_ops_platform_and_memory(tmp_path: Path) 
         assert any(m["alias"] == "neon" for m in plat_j["models"])
         assert any(a["role"] == "orchestrator" for a in plat_j["agents"])
         assert any(p["name"] == "package_lifecycle" for p in plat_j["pipelines"])
-        assert any(t["name"] == "just_pkg_verify" for t in plat_j["tools"])
+        assert any(t["name"] == "fsdev_pkg_verify" for t in plat_j["tools"])
         assert any(s["name"] == "packages-authoring" for s in plat_j["skills"])
 
         # 4. Hybrid Knowledge Memory Admin

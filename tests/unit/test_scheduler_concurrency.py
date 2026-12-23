@@ -245,7 +245,7 @@ async def test_shared_build_locks_and_status_telemetry(tmp_path: Path) -> None:
         active += 1
         max_active = max(max_active, active)
         locks = {r["recipe"]: r for r in container.just_tools.get_build_lock_status()}
-        observed_in_use = max(observed_in_use, locks["pkg::build"]["in_use"])
+        observed_in_use = max(observed_in_use, locks["pkg"]["in_use"])
         await asyncio.sleep(0.02)
         active -= 1
         return 0, "built", ""
@@ -265,8 +265,8 @@ async def test_shared_build_locks_and_status_telemetry(tmp_path: Path) -> None:
     assert max_active == 1
     assert observed_in_use == 1
     locks_after = {r["recipe"]: r for r in container.just_tools.get_build_lock_status()}
-    assert locks_after["pkg::build"]["in_use"] == 0
-    assert "sandbox::build" in locks_after
+    assert locks_after["pkg"]["in_use"] == 0
+    assert "sandbox" in locks_after
 
 
 @pytest.mark.asyncio

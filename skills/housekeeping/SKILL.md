@@ -19,7 +19,7 @@ Use this skill for periodic or targeted cleanups across Freeside OS repositories
    - Confirm root `justfile` / `just/*.just` recipes stay aligned with underlying CLI subcommands.
 
 3. **Dependency & Library Freshness**
-   - Audit `Cargo.toml`, `pyproject.toml`, `.mise.toml`, and `packages/` manifests for pinned outdated crates/packages, duplicate dependencies, or known advisories (use `just_pkg_audit` for OS packages).
+   - Audit `Cargo.toml`, `pyproject.toml`, `.mise.toml`, and `packages/` manifests for pinned outdated crates/packages, duplicate dependencies, or known advisories (use `fsdev_pkg_audit` for OS packages).
    - Upgrade dependencies conservatively in scoped commits and re-verify lockfiles and unit tests after each update.
 
 4. **Living Documentation Alignment**
@@ -27,5 +27,5 @@ Use this skill for periodic or targeted cleanups across Freeside OS repositories
    - Fix broken or outdated references and enforce relative markdown links only (no `file://` URLs or absolute local paths).
 
 5. **Verification Before Commit**
-   - Run the domain test suites (`just_straylight_test`, `just_fstools_test`, `just_installer_test`, `just_wintermute_test`, `just_pkg_verify`) for every repository touched by the sweep.
+   - Run the domain test suites (`fsdev_test`, `fsdev_test`, `fsdev_test`, `fsdev_test`, `fsdev_pkg_verify`) for every repository touched by the sweep.
 

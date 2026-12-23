@@ -21,7 +21,7 @@ allowed_tools:
 denied_tools:
   - run_command
   - dispatch_work_unit
-  - reload_just_tools
+  - reload_fsdev_tools
   - reload_wintermute_config
 ---
 

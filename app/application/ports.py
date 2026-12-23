@@ -374,3 +374,6 @@ class JustToolProviderPort(Protocol):
         work_unit_id: str | None = None,
     ) -> tuple[bool, str]: ...
 
+
+WorkspaceToolProviderPort = JustToolProviderPort
+

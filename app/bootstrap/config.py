@@ -217,7 +217,7 @@ class AgentRoleConfig:
             return True
         if (
             include_macro_match
-            and tool_name.startswith("just_")
+            and tool_name.startswith(("fsdev_", "just_"))
             and any(pat in {"@domain", "@read_only"} for pat in self.allowed_tools)
         ):
             return True
@@ -649,7 +649,9 @@ def _detect_workspace_root(workspace_root: str | Path | None = None) -> Path:
     if env_root:
         return Path(env_root).resolve()
     cwd = Path.cwd().resolve()
-    if cwd.name == "wintermute" and (cwd.parent / "justfile").exists():
+    if cwd.name == "wintermute" and (
+        (cwd.parent / "freeside.toml").exists() or (cwd.parent / "justfile").exists()
+    ):
         return cwd.parent
     return cwd
 
