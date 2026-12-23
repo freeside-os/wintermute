@@ -5,10 +5,8 @@ from __future__ import annotations
 import asyncio
 import fnmatch
 import inspect
-import json
 import os
 import shutil
-import subprocess
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -339,24 +337,7 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
         provider = self.schema_provider or self.dump_provider
         if provider is not None:
             return provider(ws_root)
-        fsdev_bin = self._fsdev_executable(ws_root)
-        try:
-            proc = subprocess.run(
-                [fsdev_bin, "--workspace", str(ws_root), "schema", "--json"],
-                cwd=str(ws_root),
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=20,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-        if proc.returncode != 0 or not proc.stdout.strip():
-            return None
-        try:
-            return json.loads(proc.stdout)
-        except json.JSONDecodeError:
-            return None
+        return None
 
     def discover_recipes(self, reload: bool = False) -> dict[str, WorkspaceToolSpec]:
         if self._recipes and not reload:
@@ -640,9 +621,9 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
         if not domain:
             return True
         if domain == "packages":
-            return spec.module == "pkg"
+            return spec.module in {"pkg", "build"}
         if domain == "installer":
-            return spec.module in {"installer", "live", "build"}
+            return spec.module in {"installer", "disk", "live", "build"}
         return spec.module in {domain, "build"}
 
     def _allow_recipe_for_role(
@@ -763,7 +744,12 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
     ) -> tuple[bool, str]:
         specs = self.discover_recipes()
         spec_id, extra_args = _normalize_legacy_validator(validator)
+        if spec_id == "pkg build" and "build" in specs:
+            spec_id = "build"
         spec = specs.get(spec_id)
+        if spec is None and spec_id == "build" and "pkg::build" in specs and domain == "packages":
+            spec = specs["pkg::build"]
+            extra_args = []
         if spec is None and " " in spec_id:
             spec = specs.get(spec_id.replace(" ", "::"))
             if spec is not None:
@@ -797,6 +783,10 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
         if spec_id == "pkg verify" and not target:
             args.append("--all")
             mcp_args["verify_all"] = True
+        elif spec.name == "build" and domain == "packages" and target and not extra_args:
+            normalized_target = normalize_package_target(target)
+            args.extend(["--pkg", normalized_target])
+            mcp_args["pkg_name"] = normalized_target
         elif target and spec.parameters and not extra_args:
             first_param = spec.parameters[0]
             if not first_param.has_default or first_param.name in {

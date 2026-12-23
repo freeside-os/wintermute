@@ -151,13 +151,13 @@ stages = [
         "pkg resolve",
     ], on_fail_goto = "scaffold_or_edit" },
     { name = "sandbox_build", kind = "gate", validators = [
-        "pkg build",
+        "build",
     ], on_fail_goto = "troubleshoot_build" },
     { name = "troubleshoot_build", kind = "agent", role = "troubleshooter", run_only_on_failure = true, attach_build_logs = true, on_complete_goto = "static_verify", instruction_hint = "Diagnose the sandbox build failure using attached logs and memory, apply the fix, and record the lesson." },
     { name = "compliance_review", kind = "agent", role = "reviewer", pass_git_diff = true, skip_next_gate_if_unmodified = true, instruction_hint = "Audit package diff for dynamic variables, DESTDIR usage, and [build.environment] conventions. Reply LGTM if clean." },
     { name = "reverify_after_review", kind = "gate", validators = [
         "pkg verify",
-        "pkg build",
+        "build",
     ], on_fail_goto = "troubleshoot_build" },
     { name = "commit", kind = "commit", capture_knowledge = true },
 ]

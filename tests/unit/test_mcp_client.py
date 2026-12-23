@@ -37,7 +37,10 @@ async def test_stdio_mcp_client_against_fsdev_mcp(tmp_path: Path):
         tools = await client.list_tools()
         names = {t["name"] for t in tools}
         assert "fsdev_lint" in names
-        assert "fsdev_sandbox_build" not in names
+        assert "fsdev_build" in names
+        assert "fsdev_run" not in names
+        assert "fsdev_shell" not in names
+        assert "fsdev_schema" not in names
 
         ok, out = await client.call_tool("fsdev_lint", {"repo": "docs"})
         assert ok is True

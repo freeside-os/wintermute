@@ -10,5 +10,5 @@ Use this skill when working on `installer/` or live ISO orchestration.
 ## Workflow
 - Write or update `pytest` unit tests in `installer/` before modifying installer logic.
 - Run `fsdev_test` and `fsdev_build` to verify tests and PEX packaging.
-- For live ISO assembly or QEMU verification, use `fsdev_live_build` and `fsdev_live_run` (protected by global build locks).
+- For live ISO assembly or QEMU verification, use `fsdev_build` and `fsdev_run` (protected by global build locks).
 

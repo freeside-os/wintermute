@@ -33,7 +33,7 @@ denied_tools:
   - reload_wintermute_config
   - fsdev_bootstrap_*
   - fsdev_sandbox_*
-  - fsdev_sandbox_build
+  - fsdev_shell
 ---
 
 # Senior Coder (`senior_coder`)

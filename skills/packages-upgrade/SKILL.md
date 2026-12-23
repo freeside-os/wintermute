@@ -20,6 +20,6 @@ Use this skill when bumping a package under `packages/<pkg_name>/` to a newer up
 5. **Rebase or Prune Patches**
    - Drop patches that were merged upstream and cleanly rebase remaining musl-libc or cross-compilation patches.
 6. **Verify & Record Lessons**
-   - Run `fsdev_pkg_verify(pkg_name=...)`, `fsdev_pkg_resolve(pkg_name=...)`, and `fsdev_pkg_build(pkg_name=...)`.
+   - Run `fsdev_pkg_verify(pkg_name=...)`, `fsdev_pkg_resolve(pkg_name=...)`, and `fsdev_build(pkg_name=...)`.
    - Record non-obvious ABI, musl, or build-flag adjustments via `save_memory_note`.
 

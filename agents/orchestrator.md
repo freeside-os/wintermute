@@ -40,7 +40,7 @@ denied_tools:
   - http_fetch
   - fsdev_bootstrap_*
   - fsdev_sandbox_*
-  - fsdev_sandbox_build
+  - fsdev_shell
 ---
 
 # Orchestrator (`orchestrator`)
