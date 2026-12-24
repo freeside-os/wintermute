@@ -9,11 +9,11 @@ from typing import Any
 
 import pytest
 
+from app.adapters.outbound.mcp_client import StdioMcpClient
 from app.adapters.outbound.rig_synthesizer import (
     RigToolSynthesizer,
     parse_mcp_tools_list,
 )
-from app.adapters.outbound.mcp_client import StdioMcpClient
 from app.bootstrap.config import load_config
 from app.domain.models import WorktreeInfo
 

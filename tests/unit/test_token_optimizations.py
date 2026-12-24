@@ -154,8 +154,8 @@ async def test_pipeline_isolates_stage_conversation_and_scales_prime_limit(tmp_p
     import dataclasses
 
     from app.adapters.outbound.antigravity_harness import AntigravityHarnessAdapter
-    from app.adapters.outbound.rig_synthesizer import JustToolSynthesizer
     from app.adapters.outbound.pricing_catalog import PricingCatalogAdapter
+    from app.adapters.outbound.rig_synthesizer import JustToolSynthesizer
     from app.adapters.outbound.sqlite_storage import SQLiteStorageAdapter
     from app.application.cost_service import CostController
     from app.application.knowledge_service import KnowledgeService

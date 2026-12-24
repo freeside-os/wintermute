@@ -6,13 +6,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.adapters.outbound.antigravity_harness import AntigravityHarnessAdapter, TurnRunner
+from app.adapters.outbound.network_client import NetworkEgressClient
+from app.adapters.outbound.pricing_catalog import FeedFetcher, PricingCatalogAdapter
 from app.adapters.outbound.rig_synthesizer import (
     CommandRunner,
     RigToolSynthesizer,
     SchemaProvider,
 )
-from app.adapters.outbound.network_client import NetworkEgressClient
-from app.adapters.outbound.pricing_catalog import FeedFetcher, PricingCatalogAdapter
 from app.adapters.outbound.sqlite_storage import SQLiteStorageAdapter
 from app.adapters.outbound.trivy_cve_scanner import (
     SbomGenerator,
