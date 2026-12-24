@@ -217,7 +217,7 @@ class AgentRoleConfig:
             return True
         if (
             include_macro_match
-            and tool_name.startswith(("fsdev_", "just_"))
+            and tool_name.startswith(("rig_", "just_"))
             and any(pat in {"@domain", "@read_only"} for pat in self.allowed_tools)
         ):
             return True

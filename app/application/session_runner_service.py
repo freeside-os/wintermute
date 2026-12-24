@@ -3996,7 +3996,7 @@ class SessionRunnerService:
                 plan_block = (
                     "\n\nPLAN MODE IS ACTIVE:\n"
                     "1. First inspect the relevant codebase/packages read-only (`@read_only` tools, "
-                    "`fsdev_utils_pkg_check_updates`, `search_memory`, or `researcher` via `invoke_subagent`).\n"
+                    "`rig_utils_pkg_check_updates`, `search_memory`, or `researcher` via `invoke_subagent`).\n"
                     "2. Elaborate a concrete, actionable implementation plan (scope, target repos/packages, "
                     "proposed `WorkUnit`s, pipeline templates, and risks).\n"
                     "3. Call `ask_question` to present the plan and ask for explicit approval "
@@ -4014,7 +4014,7 @@ class SessionRunnerService:
                 f"- If this is a question, status check, or discussion, inspect concisely (or invoke `researcher` "
                 f"for broad reads) and reply directly without dispatching.\n"
                 f"- If it is a clear single-unit ask ready to execute (and not in Plan Mode), call `dispatch_work_unit(..., fast_path=True)`.\n"
-                f"- For package-group upgrade requests, ALWAYS run `fsdev_utils_pkg_check_updates(group=...)` first to discover "
+                f"- For package-group upgrade requests, ALWAYS run `rig_utils_pkg_check_updates(group=...)` first to discover "
                 f"all outdated packages in 1 call (never read manifests or scrape URLs one-by-one), then dispatch all "
                 f"outdated packages in 1 call via `dispatch_work_units(units_json=..., default_domain=\"packages\", "
                 f"default_pipeline_template=\"package_lifecycle\", default_skills=\"packages-upgrade\")`.\n"
@@ -4924,7 +4924,7 @@ class SessionRunnerService:
             if (
                 ok
                 and cleaned
-                and "not found in fsdev schema" not in cleaned
+                and "not found in rig schema" not in cleaned
                 and "not found in justfiles" not in cleaned
                 and "No build logs found" not in cleaned
             ):

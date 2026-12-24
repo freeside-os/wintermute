@@ -6,9 +6,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.adapters.outbound.antigravity_harness import AntigravityHarnessAdapter, TurnRunner
-from app.adapters.outbound.fsdev_synthesizer import (
+from app.adapters.outbound.rig_synthesizer import (
     CommandRunner,
-    FsdevToolSynthesizer,
+    RigToolSynthesizer,
     SchemaProvider,
 )
 from app.adapters.outbound.network_client import NetworkEgressClient
@@ -45,7 +45,7 @@ class AppContainer:
     cost_controller: CostController
     knowledge_service: KnowledgeService
     worktree_manager: WorktreeManagerAdapter
-    just_tools: FsdevToolSynthesizer
+    just_tools: RigToolSynthesizer
     harness: AntigravityHarnessAdapter
     pipeline_engine: WorkUnitPipelineEngine
     session_runner: SessionRunnerService
@@ -133,7 +133,7 @@ def build_container(
         config=resolved_config,
         storage=storage,
     )
-    just_tools = FsdevToolSynthesizer(
+    just_tools = RigToolSynthesizer(
         config=resolved_config,
         worktree=worktree_manager,
         schema_provider=dump_provider,

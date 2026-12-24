@@ -1,4 +1,4 @@
-"""Multiplexed async JSON-RPC 2.0 stdio MCP client for fsdev."""
+"""Multiplexed async JSON-RPC 2.0 stdio MCP client for rig."""
 
 from __future__ import annotations
 
@@ -14,12 +14,12 @@ logger = logging.getLogger(__name__)
 
 
 def list_tools_sync(
-    fsdev_bin: str,
+    rig_bin: str,
     workspace_root: Path,
     *,
     timeout: float = 15.0,
 ) -> list[dict[str, Any]] | None:
-    """Perform a synchronous initialize + tools/list handshake against `fsdev mcp`."""
+    """Perform a synchronous initialize + tools/list handshake against `rig mcp`."""
     payload = (
         json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         + "\n"
@@ -28,7 +28,7 @@ def list_tools_sync(
     )
     try:
         proc = subprocess.run(
-            [fsdev_bin, "--workspace", str(workspace_root), "mcp"],
+            [rig_bin, "--workspace", str(workspace_root), "mcp"],
             cwd=str(workspace_root),
             input=payload,
             capture_output=True,
@@ -95,7 +95,7 @@ class StdioMcpClient:
                     break
                 line = raw.decode("utf-8", errors="replace").rstrip()
                 if line:
-                    logger.debug("fsdev mcp stderr: %s", line)
+                    logger.debug("rig mcp stderr: %s", line)
         except asyncio.CancelledError:
             raise
         except Exception:

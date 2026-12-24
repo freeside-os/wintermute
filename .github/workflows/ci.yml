@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: freeside-os/.github/actions/fsdev@main
+      - uses: freeside-os/.github/actions/rig@main
         with:
           command: ci
           python-version: "3.15"

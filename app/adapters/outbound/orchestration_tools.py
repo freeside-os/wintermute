@@ -1,4 +1,4 @@
-"""Wintermute orchestration tool builders (separated from fsdev/MCP synthesis)."""
+"""Wintermute orchestration tool builders (separated from rig/MCP synthesis)."""
 
 from __future__ import annotations
 
@@ -511,7 +511,7 @@ def collect_orchestration_tools(
         return []
 
     builders: tuple[tuple[str, Callable[[], Callable[..., Any]]], ...] = (
-        ("reload_fsdev_tools", lambda: reload_tools_fn),
+        ("reload_rig_tools", lambda: reload_tools_fn),
         ("reload_wintermute_config", lambda: reload_config_fn),
         ("dispatch_work_unit", lambda: _build_dispatch_tool(dispatch_callback)),
         (

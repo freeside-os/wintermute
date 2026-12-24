@@ -9,8 +9,8 @@ from typing import Any
 
 import pytest
 
-from app.adapters.outbound.fsdev_synthesizer import (
-    FsdevToolSynthesizer,
+from app.adapters.outbound.rig_synthesizer import (
+    RigToolSynthesizer,
     parse_mcp_tools_list,
 )
 from app.adapters.outbound.mcp_client import StdioMcpClient
@@ -19,30 +19,30 @@ from app.domain.models import WorktreeInfo
 
 
 @pytest.mark.asyncio
-async def test_stdio_mcp_client_against_fsdev_mcp(tmp_path: Path):
+async def test_stdio_mcp_client_against_rig_mcp(tmp_path: Path):
     repo_root = Path(__file__).resolve().parents[3]
-    fsdev_bin = repo_root / "fsdev" / ".venv" / "bin" / "fsdev"
-    if not fsdev_bin.is_file():
-        pytest.skip("fsdev/.venv/bin/fsdev not installed")
+    rig_bin = repo_root / "rig" / ".venv" / "bin" / "rig"
+    if not rig_bin.is_file():
+        pytest.skip("rig/.venv/bin/rig not installed")
 
     (tmp_path / "freeside.toml").write_text("[repos.docs]\nkind = 'docs'\n", encoding="utf-8")
     (tmp_path / "docs").mkdir()
     (tmp_path / "docs" / "README.md").write_text("# Docs\n", encoding="utf-8")
 
     client = StdioMcpClient(
-        command=[str(fsdev_bin), "--workspace", str(tmp_path), "mcp"],
+        command=[str(rig_bin), "--workspace", str(tmp_path), "mcp"],
         cwd=tmp_path,
     )
     try:
         tools = await client.list_tools()
         names = {t["name"] for t in tools}
-        assert "fsdev_lint" in names
-        assert "fsdev_build" in names
-        assert "fsdev_run" not in names
-        assert "fsdev_shell" not in names
-        assert "fsdev_schema" not in names
+        assert "rig_lint" in names
+        assert "rig_build" in names
+        assert "rig_run" not in names
+        assert "rig_shell" not in names
+        assert "rig_schema" not in names
 
-        ok, out = await client.call_tool("fsdev_lint", {"repo": "docs"})
+        ok, out = await client.call_tool("rig_lint", {"repo": "docs"})
         assert ok is True
         assert "No test suite" in out or out == "" or "docs" in out or ok
     finally:
@@ -83,7 +83,7 @@ for line in sys.stdin:
 
 
 @pytest.mark.asyncio
-async def test_fsdev_synthesizer_mcp_mode_injects_worktree_hook(tmp_path: Path):
+async def test_rig_synthesizer_mcp_mode_injects_worktree_hook(tmp_path: Path):
     default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
     cfg = load_config(workspace_root=tmp_path, default_toml_path=default_toml)
 
@@ -103,7 +103,7 @@ async def test_fsdev_synthesizer_mcp_mode_injects_worktree_hook(tmp_path: Path):
 
     mcp_tools = [
         {
-            "name": "fsdev_pkg_verify",
+            "name": "rig_pkg_verify",
             "description": "Verify package",
             "inputSchema": {
                 "type": "object",
@@ -135,7 +135,7 @@ async def test_fsdev_synthesizer_mcp_mode_injects_worktree_hook(tmp_path: Path):
             recorded_calls.append((name, arguments))
             return True, "verified"
 
-    synth = FsdevToolSynthesizer(
+    synth = RigToolSynthesizer(
         config=cfg,
         worktree=_FakeWorktree(),  # type: ignore[arg-type]
         schema_provider=lambda _: {"commands": [], "tools": mcp_tools},
@@ -148,7 +148,7 @@ async def test_fsdev_synthesizer_mcp_mode_injects_worktree_hook(tmp_path: Path):
     assert out == "verified"
     assert recorded_calls == [
         (
-            "fsdev_pkg_verify",
+            "rig_pkg_verify",
             {
                 "pkg_name": "zlib",
                 "_workspace": str(tmp_path / "wt"),
@@ -159,7 +159,7 @@ async def test_fsdev_synthesizer_mcp_mode_injects_worktree_hook(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_fsdev_synthesizer_direct_mcp_args_preserves_flags_and_values(tmp_path: Path):
+async def test_rig_synthesizer_direct_mcp_args_preserves_flags_and_values(tmp_path: Path):
     default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
     cfg = load_config(workspace_root=tmp_path, default_toml_path=default_toml)
 
@@ -179,7 +179,7 @@ async def test_fsdev_synthesizer_direct_mcp_args_preserves_flags_and_values(tmp_
 
     mcp_tools = [
         {
-            "name": "fsdev_pkg_verify",
+            "name": "rig_pkg_verify",
             "description": "Verify package",
             "inputSchema": {
                 "type": "object",
@@ -213,7 +213,7 @@ async def test_fsdev_synthesizer_direct_mcp_args_preserves_flags_and_values(tmp_
         def terminate_sync(self) -> None:
             pass
 
-    synth = FsdevToolSynthesizer(
+    synth = RigToolSynthesizer(
         config=cfg,
         worktree=_FakeWorktree(),  # type: ignore[arg-type]
         schema_provider=lambda _: {"commands": []},
@@ -225,7 +225,7 @@ async def test_fsdev_synthesizer_direct_mcp_args_preserves_flags_and_values(tmp_
     assert "ok" in out
     assert recorded == [
         (
-            "fsdev_pkg_verify",
+            "rig_pkg_verify",
             {
                 "pkg_name": "--literal-dash",
                 "verify_all": True,
@@ -240,7 +240,7 @@ async def test_fsdev_synthesizer_direct_mcp_args_preserves_flags_and_values(tmp_
     await fn(pkg_name="zlib")
     assert recorded == [
         (
-            "fsdev_pkg_verify",
+            "rig_pkg_verify",
             {
                 "pkg_name": "zlib",
                 "_workspace": str(tmp_path / "wt"),

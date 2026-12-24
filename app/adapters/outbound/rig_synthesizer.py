@@ -1,4 +1,4 @@
-"""Scoped `fsdev` MCP/schema tool synthesizer with worktree hooks and build locks."""
+"""Scoped `rig` MCP/schema tool synthesizer with worktree hooks and build locks."""
 
 from __future__ import annotations
 
@@ -116,7 +116,7 @@ def _parse_legacy_just_dump(payload: dict[str, Any]) -> dict[str, WorkspaceToolS
             name=full_name,
             module=module,
             target=target,
-            doc=str(rdata.get("doc") or f"Execute `fsdev {full_name}`"),
+            doc=str(rdata.get("doc") or f"Execute `rig {full_name}`"),
             parameters=tuple(params),
             affected_repos=_LEGACY_AFFECTED_REPOS.get(module, ()),
             read_only=target in _LEGACY_READ_ONLY,
@@ -202,7 +202,7 @@ def _build_tool_spec(
         name=cmd_id,
         module=module,
         target=target,
-        doc=doc or f"Execute `fsdev {cmd_id}`",
+        doc=doc or f"Execute `rig {cmd_id}`",
         parameters=_parse_param_specs(raw_params),
         affected_repos=tuple(str(r) for r in affected_repos or []),
         read_only=read_only,
@@ -237,8 +237,8 @@ def parse_mcp_tools_list(tools: list[dict[str, Any]]) -> dict[str, WorkspaceTool
     return specs
 
 
-def parse_fsdev_schema_json(payload: dict[str, Any]) -> dict[str, WorkspaceToolSpec]:
-    """Parse `fsdev schema --json` output into WorkspaceToolSpec records."""
+def parse_rig_schema_json(payload: dict[str, Any]) -> dict[str, WorkspaceToolSpec]:
+    """Parse `rig schema --json` output into WorkspaceToolSpec records."""
     if "commands" not in payload and ("modules" in payload or "recipes" in payload):
         return _parse_legacy_just_dump(payload)
     specs: dict[str, WorkspaceToolSpec] = {}
@@ -269,7 +269,7 @@ async def _default_command_runner(
 
 
 @dataclass(slots=True)
-class FsdevToolSynthesizer(WorkspaceToolProviderPort):
+class RigToolSynthesizer(WorkspaceToolProviderPort):
     config: WintermuteConfig
     worktree: WorktreePort | None = None
     schema_provider: SchemaProvider | None = None
@@ -326,11 +326,11 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
         if self.mcp_client is not None and hasattr(self.mcp_client, "close"):
             await self.mcp_client.close()
 
-    def _fsdev_executable(self, root: Path) -> str:
-        venv_bin = root / "fsdev" / ".venv" / "bin" / "fsdev"
+    def _rig_executable(self, root: Path) -> str:
+        venv_bin = root / "rig" / ".venv" / "bin" / "rig"
         if venv_bin.is_file():
             return str(venv_bin)
-        return shutil.which("fsdev") or "fsdev"
+        return shutil.which("rig") or "rig"
 
     def _load_schema_payload(self) -> dict[str, Any] | None:
         ws_root = self.config.workspace.workspace_root
@@ -345,20 +345,20 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
         provider = self.schema_provider or self.dump_provider
         if provider is None:
             ws_root = self.config.workspace.workspace_root
-            mcp_tools = list_tools_sync(self._fsdev_executable(ws_root), ws_root)
+            mcp_tools = list_tools_sync(self._rig_executable(ws_root), ws_root)
             if mcp_tools is not None:
                 self._recipes = parse_mcp_tools_list(mcp_tools)
                 return dict(self._recipes)
         payload = self._load_schema_payload()
         if payload is not None:
-            self._recipes = parse_fsdev_schema_json(payload)
+            self._recipes = parse_rig_schema_json(payload)
         else:
             self._recipes = {}
         return dict(self._recipes)
 
     def _tool_fn_name(self, cmd_id: str) -> str:
         sanitized = cmd_id.replace(" ", "_").replace("::", "_").replace("-", "_")
-        return f"fsdev_{sanitized}"
+        return f"rig_{sanitized}"
 
     def _make_tool_callable(
         self, spec: WorkspaceToolSpec, task_id: str | None
@@ -419,7 +419,7 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
             )
             prefix = "[OK]" if ok else "[FAILED]"
             compacted = compact_command_output(output, max_chars=12_000)
-            return f"{prefix} fsdev {spec.name}\n{compacted}".strip()
+            return f"{prefix} rig {spec.name}\n{compacted}".strip()
 
         sig_params = [
             inspect.Parameter(
@@ -432,7 +432,7 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
         ]
         _invoke.__name__ = self._tool_fn_name(spec.name)
         _invoke.__qualname__ = _invoke.__name__
-        _invoke.__doc__ = f"{spec.doc}\n\nCommand: `fsdev {spec.name}`"
+        _invoke.__doc__ = f"{spec.doc}\n\nCommand: `rig {spec.name}`"
         _invoke.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
             parameters=sig_params, return_annotation=str
         )
@@ -448,9 +448,9 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
     def _get_mcp_client(self) -> Any:
         if self.mcp_client is None:
             ws_root = self.config.workspace.workspace_root
-            fsdev_bin = self._fsdev_executable(ws_root)
+            rig_bin = self._rig_executable(ws_root)
             cmd = [
-                fsdev_bin,
+                rig_bin,
                 "--workspace",
                 str(ws_root),
                 "mcp",
@@ -496,7 +496,7 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
     ) -> tuple[bool, str]:
         cwd = self.config.workspace.workspace_root
         env = os.environ.copy()
-        env["FSDEV_NON_INTERACTIVE"] = "1"
+        env["RIG_NON_INTERACTIVE"] = "1"
         if task_id:
             env["WINTERMUTE_TASK_ID"] = task_id
         if work_unit_id:
@@ -521,9 +521,9 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
             )
 
         use_mcp = self.command_runner is None
-        fsdev_bin = self._fsdev_executable(cwd)
+        rig_bin = self._rig_executable(cwd)
         cmd = [
-            fsdev_bin,
+            rig_bin,
             "--non-interactive",
             "--workspace",
             str(cwd),
@@ -536,10 +536,10 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
 
         lock_key = self._resolve_lock_key(spec)
         sem = self._semaphores.get(lock_key) if lock_key else None
-        with tracer.start_as_current_span("wintermute.fsdev.exec") as span:
-            span.set_attribute("fsdev.command", spec.name)
-            span.set_attribute("fsdev.module", spec.module or "root")
-            span.set_attribute("fsdev.read_only", spec.read_only)
+        with tracer.start_as_current_span("wintermute.rig.exec") as span:
+            span.set_attribute("rig.command", spec.name)
+            span.set_attribute("rig.module", spec.module or "root")
+            span.set_attribute("rig.read_only", spec.read_only)
             if task_id:
                 span.set_attribute("wintermute.task_id", task_id)
             try:
@@ -547,7 +547,7 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
                     stats = self._lock_stats.get(lock_key)
                     holder_entry = {"task_id": task_id or "direct", "acquired_at": ""}
                     with tracer.start_as_current_span("wintermute.build_lock.wait") as lock_span:
-                        lock_span.set_attribute("fsdev.command", spec.name)
+                        lock_span.set_attribute("rig.command", spec.name)
                         wait_t0 = time.perf_counter()
                         if stats is not None:
                             stats["waiters"] += 1
@@ -601,7 +601,7 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
                     )
 
                 exec_ms = (time.perf_counter() - exec_t0) * 1000.0
-                span.set_attribute("fsdev.exit_code", rc)
+                span.set_attribute("rig.exit_code", rc)
                 wintermute_metrics.record_just_exec(
                     recipe=spec.name,
                     module=spec.module or "root",
@@ -655,10 +655,10 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
                 return True
         return False
 
-    def _reload_fsdev_tools(self) -> str:
-        """Re-read `fsdev mcp` / `fsdev schema --json` and reload synthesized `fsdev_*` tools."""
+    def _reload_rig_tools(self) -> str:
+        """Re-read `rig mcp` / `rig schema --json` and reload synthesized `rig_*` tools."""
         specs = self.discover_recipes(reload=True)
-        return f"Reloaded {len(specs)} fsdev command(s)."
+        return f"Reloaded {len(specs)} rig command(s)."
 
     def _reload_wintermute_config(self) -> str:
         """Reload wintermute.toml + .wintermute/config.toml and refresh runtime build locks."""
@@ -698,9 +698,9 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
             if self._allow_recipe_for_role(spec, role_cfg, domain)
         ]
 
-        def reload_fsdev_tools() -> str:
-            """Re-read `fsdev mcp` / `fsdev schema --json` and reload synthesized `fsdev_*` tools."""
-            return self._reload_fsdev_tools()
+        def reload_rig_tools() -> str:
+            """Re-read `rig mcp` / `rig schema --json` and reload synthesized `rig_*` tools."""
+            return self._reload_rig_tools()
 
         def reload_wintermute_config() -> str:
             """Reload wintermute.toml + .wintermute/config.toml and refresh runtime build locks."""
@@ -711,7 +711,7 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
                 role_cfg=role_cfg,
                 config=self.config,
                 network_client=self.network_client,
-                reload_tools_fn=reload_fsdev_tools,
+                reload_tools_fn=reload_rig_tools,
                 reload_config_fn=reload_wintermute_config,
                 task_id=task_id,
                 dispatch_callback=dispatch_callback or self.dispatch_callback,
@@ -777,7 +777,7 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
             spec = specs["git::status"]
             extra_args = []
         if spec is None:
-            return False, f"Validator command '{validator}' not found in fsdev schema."
+            return False, f"Validator command '{validator}' not found in rig schema."
         if not spec.agent_allowed:
             return False, f"Validator command '{spec.name}' is blocked for agent execution."
 
@@ -812,4 +812,4 @@ class FsdevToolSynthesizer(WorkspaceToolProviderPort):
         )
 
 
-JustToolSynthesizer = FsdevToolSynthesizer
+JustToolSynthesizer = RigToolSynthesizer

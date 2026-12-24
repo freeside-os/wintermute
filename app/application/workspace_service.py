@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from app.adapters.outbound.fsdev_synthesizer import CommandRunner, FsdevToolSynthesizer
+from app.adapters.outbound.rig_synthesizer import CommandRunner, RigToolSynthesizer
 from app.bootstrap.config import WintermuteConfig
 from app.domain.models import JustRecipeSpec, new_id, utcnow_iso
 
@@ -380,7 +380,7 @@ class WorkspaceService:
         self,
         *,
         config: WintermuteConfig,
-        just_tools: FsdevToolSynthesizer,
+        just_tools: RigToolSynthesizer,
         command_runner: CommandRunner | None = None,
     ) -> None:
         self.config = config
@@ -598,7 +598,7 @@ class WorkspaceService:
             raise KeyError(f"Unknown just recipe: {recipe_name}")
 
         resolved_args = resolve_recipe_args(spec, params=params, args=args)
-        cmd_display = " ".join(["fsdev", spec.name, *(shlex.quote(a) for a in resolved_args)])
+        cmd_display = " ".join(["rig", spec.name, *(shlex.quote(a) for a in resolved_args)])
         job_id = new_id("job")
         job = WorkspaceJob(
             id=job_id,
@@ -624,10 +624,10 @@ class WorkspaceService:
     async def _run_job(self, job: WorkspaceJob, spec: JustRecipeSpec) -> None:
         t0 = time.perf_counter()
         env = self._build_env()
-        venv_bin = self.workspace_root / "fsdev" / ".venv" / "bin" / "fsdev"
-        fsdev_bin = str(venv_bin) if venv_bin.is_file() else (shutil.which("fsdev") or "fsdev")
+        venv_bin = self.workspace_root / "rig" / ".venv" / "bin" / "rig"
+        rig_bin = str(venv_bin) if venv_bin.is_file() else (shutil.which("rig") or "rig")
         cli_args = list(spec.cli_args) if spec.cli_args else spec.name.split()
-        cmd = [fsdev_bin, "--non-interactive", "--workspace", str(self.workspace_root), *cli_args, *job.args]
+        cmd = [rig_bin, "--non-interactive", "--workspace", str(self.workspace_root), *cli_args, *job.args]
 
         try:
             if self.command_runner is not None:

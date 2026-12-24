@@ -179,7 +179,7 @@ async def test_web_admin_budget_pricing_ops_platform_and_memory(tmp_path: Path) 
         assert any(m["alias"] == "neon" for m in plat_j["models"])
         assert any(a["role"] == "orchestrator" for a in plat_j["agents"])
         assert any(p["name"] == "package_lifecycle" for p in plat_j["pipelines"])
-        assert any(t["name"] == "fsdev_pkg_verify" for t in plat_j["tools"])
+        assert any(t["name"] == "rig_pkg_verify" for t in plat_j["tools"])
         assert any(s["name"] == "packages-authoring" for s in plat_j["skills"])
 
         # 4. Hybrid Knowledge Memory Admin

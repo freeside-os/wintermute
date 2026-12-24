@@ -61,7 +61,7 @@ except ImportError:
 
 _HALT_STOP_REASONS = HALT_STOP_REASONS
 _PKG_LOGS_VALIDATOR = "utils pkg logs"
-_MISSING_RECIPE_MARKER = "not found in fsdev schema"
+_MISSING_RECIPE_MARKER = "not found in rig schema"
 _WRITE_TESTS_STAGE_NAME = "write_tests"
 
 
@@ -111,7 +111,7 @@ def _summarize_gate_failure(gate_report: str, max_chars: int = 200) -> str:
     lines = [
         " ".join(ln.split())
         for ln in gate_report.splitlines()
-        if ln.strip() and not ln.lstrip().startswith(("$ just ", "$ fsdev "))
+        if ln.strip() and not ln.lstrip().startswith(("$ just ", "$ rig "))
     ]
     if not lines:
         return ""
@@ -958,7 +958,7 @@ class WorkUnitPipelineEngine:
                         wintermute_metrics.record_gate(
                             stage=stage.name, validator=validator, passed=ok
                         )
-                        combined_outputs.append(f"$ fsdev {validator}\n{output}".strip())
+                        combined_outputs.append(f"$ rig {validator}\n{output}".strip())
                         if not ok:
                             all_passed = False
                             break
