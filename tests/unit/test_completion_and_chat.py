@@ -161,7 +161,7 @@ async def test_session_completion_gate_auto_pushes_and_blocks_dirty_worktree(tmp
         command_runner=cmd_runner,
         dump_provider=dump_with_pkg,
     )
-    await container.initialize()
+    await container.initialize(sync_pricing=False)
 
     # Run session: should commit locally, transition to READY_FOR_REVIEW without pushing, and populate completion_report
     res = await container.session_runner.execute_prompt(
@@ -234,7 +234,7 @@ async def test_web_report_partial_ledger_stripping_and_chat_fingerprint_204(tmp_
         command_runner=cmd_runner,
         dump_provider=dump_with_pkg,
     )
-    await container.initialize()
+    await container.initialize(sync_pricing=False)
 
     task = Task(
         id="session_ui01",
@@ -407,7 +407,7 @@ async def test_tdd_implement_advances_when_uncommitted_edits_already_exist_and_w
         command_runner=cmd_runner,
         dump_provider=lambda _: fake_dump,
     )
-    await container.initialize()
+    await container.initialize(sync_pricing=False)
 
     res = await container.session_runner.execute_prompt(
         "Refactor fstools musl install",
@@ -476,7 +476,7 @@ async def test_commit_verified_work_unit_and_worktree_justfile_copy_and_rebase_f
         command_runner=cmd_runner,
         dump_provider=lambda _: fake_dump,
     )
-    await container.initialize()
+    await container.initialize(sync_pricing=False)
 
     route = container.session_runner.classify_request("fix typo in fstools", domain="fstools")
     assert route.complexity == "simple"
@@ -614,7 +614,7 @@ async def test_halted_orchestrator_marks_session_blocked_not_completed(tmp_path:
         command_runner=cmd_runner,
         dump_provider=dump_with_pkg,
     )
-    await container.initialize()
+    await container.initialize(sync_pricing=False)
 
     res = await container.session_runner.execute_prompt(
         "update all the packages in the base group", domain="packages"
@@ -661,7 +661,7 @@ async def test_conversational_turn_without_work_units_is_idle_not_completed(tmp_
         command_runner=cmd_runner,
         dump_provider=dump_with_pkg,
     )
-    await container.initialize()
+    await container.initialize(sync_pricing=False)
 
     res = await container.session_runner.execute_prompt(
         "how many packages are in base?", domain="docs"
@@ -707,7 +707,7 @@ async def test_batch_dispatch_work_units_tool_and_check_updates_read_only(tmp_pa
         config=cfg,
         dump_provider=dump_with_check_updates,
     )
-    await container.initialize()
+    await container.initialize(sync_pricing=False)
 
     tools = {
         getattr(t, "__name__", ""): t
@@ -791,7 +791,7 @@ async def test_promote_built_packages_survives_worktree_cleanup_and_prunes_super
         command_runner=cmd_runner,
         dump_provider=dump_with_pkg,
     )
-    await container.initialize()
+    await container.initialize(sync_pricing=False)
 
     res = await container.session_runner.execute_prompt(
         "Update bash", domain="packages"
