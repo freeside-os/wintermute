@@ -65,7 +65,7 @@ async def test_cost_controller_tracks_usage_pauses_on_budget_and_grants(tmp_path
     updated = await controller.grant_budget(
         task.id, 3.0, scope=BudgetScope.FORWARD_LOOKING
     )
-    assert updated.status == TaskStatus.RUNNING
+    assert updated.status == TaskStatus.PAUSED
     assert updated.extra_usd_granted == 3.0
 
     post_grant_verdict = await controller.check_budget(updated)

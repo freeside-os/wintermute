@@ -619,7 +619,8 @@ async def test_halted_orchestrator_marks_session_blocked_not_completed(tmp_path:
     res = await container.session_runner.execute_prompt(
         "update all the packages in the base group", domain="packages"
     )
-    assert res.task.status == TaskStatus.BLOCKED
+    assert res.task.status == TaskStatus.WAITING_FOR_INPUT
+    assert res.task.pending_question
     assert res.completed is False
     assert res.task.error_message and "MAX_TOOL_CALLS_EXCEEDED" in res.task.error_message
     assert res.task.completion_report is not None

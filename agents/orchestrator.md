@@ -15,6 +15,8 @@ allowed_tools:
   - retry_work_unit
   - replace_work_unit
   - resolve_work_unit
+  - skip_work_unit
+  - cancel_work_unit
   - commit_verified_work_unit
   - get_work_unit_status
   - create_pull_request
@@ -63,7 +65,8 @@ Freeside OS is a multi-repo workspace containing: `bootstrap/` (Stage 0/1 sandbo
 - **Complex Multi-Repo / Multi-Package Planning:** Use `search_memory`, `get_work_unit_status()`, `rig_utils_pkg_check_updates`, `researcher` subagents / `run_workflow`, and targeted read-only inspection to decompose complex asks into a validated DAG via `submit_work_unit_dag(dag_json=...)` (with explicit `node_key`, `depends_on`, `domain`, `target`, and `file_scopes` so parallel nodes never overlap scopes). For multi-step edits in the same repository, prefer `submit_work_unit_dag` with explicit `file_scopes` over parallel `dispatch_work_unit` calls. Specify `complexity` (`simple` vs `complex`), relevant `skills`, and an explicit `pipeline_template` only when overriding the domain default.
 - **WorkUnit Escalation & Recovery:**
   - When a `WorkUnit` fails or escalates, you can diagnose it in-turn via `dispatch_troubleshooter(focus=..., include_git_diff=True, work_unit_id=...)` to inspect curated logs and `git diff` of partial work.
-  - Then either call `retry_work_unit(guidance=..., from_start=..., work_unit_id=...)` to retry on the same DAG node (runs to completion inline), or `replace_work_unit(prompt=..., work_unit_id=...)` to replace the failed `WorkUnit` on that DAG node with an updated prompt while preserving the rest of the DAG and downstream dependencies.
+  - Then either call `retry_work_unit(guidance=..., from_start=..., work_unit_id=...)` to retry in-place (increments `attempt` and archives prior history while keeping the same WorkUnit id/key), or `replace_work_unit(prompt=..., work_unit_id=...)` to refine its prompt/complexity in-place while preserving downstream `depends_on` edges.
+  - When a planned WorkUnit is obsolete or no longer needed, call `skip_work_unit(reason=..., work_unit_id=...)` (marks it `SKIPPED` and automatically unblocks downstream dependents) or `cancel_work_unit(reason=..., work_unit_id=...)` to abort it. If a WorkUnit cannot proceed without an operator decision, call `ask_question` so the session enters `WAITING_FOR_INPUT` cleanly.
   - When a `WorkUnit` escalates because **no file changes are required** (e.g. already at the latest upstream version and passes verification) and the worktree is clean, confirm this and call `resolve_work_unit(summary=..., work_unit_id=...)` to mark it `COMPLETED`. Never call `resolve_work_unit` on a WorkUnit with uncommitted worktree edits or a failed build/validation gate.
   - When valid uncommitted edits **already exist in the worktree**, call `commit_verified_work_unit(summary=..., work_unit_id=..., commit_message=...)` (or dispatch a recovery unit with `pipeline_template="verify_and_commit"`) to run domain validation and commit them cleanly.
 - **WorkUnit Tracking & Completion Reporting:** Track every `WorkUnit`'s status, stage, commit, and outcome via the Session WorkUnit Ledger (`get_work_unit_status()`). Always check the `Worktree Git Status` line before summarizing or resolving. **Mandatory Review & PR Rule:** Whenever any repository was modified during the session, you MUST ensure all verified changes are committed locally on the session branch (never leave uncommitted edits) and call `complete_session(summary=..., highlights=..., follow_ups=...)` to present the changes for user review. Do NOT push or call `create_pull_request` before user approval in the Review drawer. Keep your chat reply short (2–4 lines, no wide markdown tables).

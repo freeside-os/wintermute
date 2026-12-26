@@ -39,6 +39,7 @@ from app.application.attachments import (
     ValidatedUpload,
     validate_image_uploads,
 )
+from app.application.session_reconciler import SessionSnapshot, WorkUnitView, reconcile_session
 from app.application.session_runner_service import ApprovalError, OpenPullRequestsError
 from app.bootstrap.config import ModelProfile
 from app.bootstrap.container import AppContainer
@@ -314,6 +315,7 @@ def _resolve_agent_model_and_thinking(
 def _work_unit_to_dict(
     wu: Any,
     *,
+    view: WorkUnitView | None = None,
     usd_cost: float = 0.0,
     total_tokens: int = 0,
     stages: list[str] | None = None,
@@ -321,20 +323,29 @@ def _work_unit_to_dict(
     model: str = "",
     thinking_level: str = "",
 ) -> dict[str, Any]:
+    display_status = view.display_status if view is not None else wu.status
     return {
         "id": wu.id,
         "task_id": wu.task_id,
+        "key": getattr(wu, "key", "") or wu.id,
         "title": wu.title,
         "domain": wu.domain,
         "target": wu.target,
         "pipeline_template": wu.pipeline_template,
         "complexity": wu.complexity,
         "skills": list(wu.skills),
+        "depends_on": list(getattr(wu, "depends_on", ()) or ()),
+        "file_scopes": list(getattr(wu, "file_scopes", ()) or ()),
         "current_stage_idx": wu.current_stage_idx,
         "current_stage_name": wu.current_stage_name,
         "gate_attempts": dict(wu.gate_attempts),
         "commit_sha": wu.commit_sha,
-        "status": wu.status,
+        "status": display_status,
+        "raw_status": wu.status,
+        "pause_reason": getattr(wu, "pause_reason", ""),
+        "readiness": view.readiness.value if view is not None else "",
+        "unmet_deps": list(view.unmet_deps) if view is not None else [],
+        "blocking_deps": list(view.blocking_deps) if view is not None else [],
         "summary": wu.summary,
         "usd_cost": usd_cost,
         "total_tokens": total_tokens,
@@ -342,49 +353,20 @@ def _work_unit_to_dict(
         "agent": agent,
         "model": model,
         "thinking_level": thinking_level,
-        "dag_node_id": getattr(wu, "dag_node_id", None),
         "attempt": getattr(wu, "attempt", 1),
         "kind": getattr(wu, "kind", "execution"),
-        "replaces_work_unit_id": getattr(wu, "replaces_work_unit_id", None),
-    }
-
-
-def _dag_node_to_dict(node: Any) -> dict[str, Any]:
-    return {
-        "id": node.id,
-        "task_id": node.task_id,
-        "node_key": node.node_key,
-        "title": node.title,
-        "domain": node.domain,
-        "target": node.target,
-        "file_scopes": list(getattr(node, "file_scopes", ()) or ()),
-        "depends_on": list(getattr(node, "depends_on", ()) or ()),
-        "pipeline_template": node.pipeline_template,
-        "complexity": node.complexity,
-        "skills": list(getattr(node, "skills", ()) or ()),
-        "prompt": node.prompt,
-        "status": node.status,
-        "active_work_unit_id": node.active_work_unit_id,
-        "created_at": node.created_at,
-        "updated_at": node.updated_at,
     }
 
 
 def _build_subtask_views(
-    dag_nodes: Sequence[Any],
+    snapshot: SessionSnapshot,
     wu_items: Sequence[dict[str, Any]],
     subagent_runs: Sequence[Any],
     config: Any,
 ) -> list[dict[str, Any]]:
-    """Group WorkUnit execution attempts and troubleshooter runs under parent DagNodes."""
-    attempts_by_node: dict[str, list[dict[str, Any]]] = {}
-    orphan_wus: list[dict[str, Any]] = []
-    for w in wu_items:
-        nid = w.get("dag_node_id")
-        if nid:
-            attempts_by_node.setdefault(nid, []).append(w)
-        else:
-            orphan_wus.append(w)
+    """Project canonical SessionSnapshot WorkUnitViews and read-only attempt history for the UI."""
+    wu_dict_by_id = {w["id"]: w for w in wu_items}
+    view_by_key = {v.key: v for v in snapshot.work_units}
 
     ts_runs_by_wu: dict[str, list[dict[str, Any]]] = {}
     sub_runs_by_wu: dict[str, list[dict[str, Any]]] = {}
@@ -423,6 +405,7 @@ def _build_subtask_views(
                     "status": r.status,
                     "prompt": r.prompt,
                     "summary": r.summary,
+                    "attempt": getattr(r, "attempt", 1),
                     "usd_cost": r.usd_cost,
                     "total_tokens": r.total_tokens,
                     "started_at": r.started_at,
@@ -430,184 +413,110 @@ def _build_subtask_views(
                 }
             )
 
-    node_by_key = {n.node_key: n for n in dag_nodes}
     subtasks: list[dict[str, Any]] = []
-
-    def _assemble_subtask(
-        *,
-        sub_id: str,
-        node_key: str,
-        title: str,
-        domain: str,
-        target: str | None,
-        file_scopes: list[str],
-        depends_on: list[str],
-        pipeline_template: str,
-        node_status: str,
-        active_wu_id: str | None,
-        attempts: list[dict[str, Any]],
-    ) -> dict[str, Any]:
-        ordered_attempts = sorted(attempts, key=lambda a: (int(a.get("attempt") or 1), a["id"]))
-        active_wu = next(
-            (a for a in ordered_attempts if active_wu_id and a["id"] == active_wu_id),
-            ordered_attempts[-1] if ordered_attempts else None,
-        )
-        tpl = config.resolve_template_for_domain(domain, override=pipeline_template or None)
-        stages = (
-            list(active_wu["stages"])
-            if active_wu and active_wu.get("stages")
-            else [s.name for s in tpl.stages]
-        )
+    for view in snapshot.work_units:
+        wu = view.work_unit
+        wu_dict = wu_dict_by_id.get(wu.id)
+        if wu_dict is None:
+            continue
+        stages = list(wu_dict.get("stages") or ())
         total_stages = len(stages)
-        if active_wu:
-            eff_status = active_wu["status"]
-            progress_done = (
-                total_stages
-                if str(eff_status).upper() == "COMPLETED"
-                else min(int(active_wu.get("current_stage_idx") or 0), total_stages)
-            )
-            current_stage_name = active_wu.get("current_stage_name") or ""
-            gate_attempts = dict(active_wu.get("gate_attempts") or {})
-            commit_sha = active_wu.get("commit_sha")
-            summary = active_wu.get("summary") or ""
-            agent = active_wu.get("agent") or ""
-            model = active_wu.get("model") or ""
-            thinking_level = active_wu.get("thinking_level") or ""
-        else:
-            eff_status = node_status or "PENDING"
-            progress_done = total_stages if str(eff_status).upper() == "COMPLETED" else 0
-            current_stage_name = ""
-            gate_attempts = {}
-            commit_sha = None
-            summary = ""
-            agent = ""
-            first_agent_stage = next(
-                (s for s in getattr(tpl, "stages", ()) or () if s.kind == StageKind.AGENT),
-                None,
-            )
-            if first_agent_stage is not None:
-                agent = _resolve_stage_agent_role(
-                    first_agent_stage.role,
-                    domain,
-                    node.complexity,
-                    config,
-                )
-            model, thinking_level = _resolve_agent_model_and_thinking(agent, config)
+        eff_status = view.display_status
+        progress_done = (
+            total_stages
+            if view.status.value in {"COMPLETED", "SKIPPED"}
+            else min(int(wu.current_stage_idx or 0), total_stages)
+        )
 
-        # If any attempt completed, ensure the sub-task status reflects COMPLETED
-        if any(str(a.get("status") or "").upper() == "COMPLETED" for a in ordered_attempts):
-            eff_status = "COMPLETED"
-            progress_done = total_stages
-            comp_wu = next(
-                a for a in reversed(ordered_attempts)
-                if str(a.get("status") or "").upper() == "COMPLETED"
-            )
-            commit_sha = comp_wu.get("commit_sha") or commit_sha
-            summary = comp_wu.get("summary") or summary
+        # Combine read-only archived attempts + current live WorkUnit attempt for display.
+        attempts_list: list[dict[str, Any]] = [
+            {
+                "id": att.id,
+                "attempt": att.attempt,
+                "status": att.status,
+                "current_stage_idx": 0,
+                "current_stage_name": att.stage_name,
+                "commit_sha": att.commit_sha,
+                "summary": att.summary,
+                "usd_cost": 0.0,
+                "total_tokens": 0,
+                "kind": "attempt_history",
+                "archived": True,
+            }
+            for att in view.attempts
+        ]
+        attempts_list.append(wu_dict)
 
-        ts_runs: list[dict[str, Any]] = []
-        sub_runs: list[dict[str, Any]] = []
-        parent_label = target or title or node_key
-        for a in ordered_attempts:
-            ts_runs.extend(ts_runs_by_wu.get(a["id"], ()))
-            for sr in sub_runs_by_wu.get(a["id"], ()):
-                sub_runs.append(
-                    {
-                        **sr,
-                        "parent_id": sub_id,
-                        "parent_label": parent_label,
-                    }
-                )
+        parent_label = wu.target or wu.title or view.key
+        ts_runs = list(ts_runs_by_wu.get(wu.id, ()))
+        sub_runs = [
+            {
+                **sr,
+                "parent_id": wu.id,
+                "parent_label": parent_label,
+            }
+            for sr in sub_runs_by_wu.get(wu.id, ())
+        ]
         sub_runs.sort(key=lambda r: (r.get("started_at") or "", str(r["run_id"])))
 
         dep_nodes = []
-        for dep_key in depends_on:
-            dep = node_by_key.get(dep_key)
+        for dep_key in wu.depends_on:
+            dep_view = view_by_key.get(dep_key)
             dep_nodes.append(
                 {
-                    "id": dep.id if dep else dep_key,
+                    "id": dep_view.work_unit.id if dep_view else dep_key,
                     "node_key": dep_key,
-                    "status": dep.status if dep else "UNKNOWN",
-                    "title": dep.title if dep else dep_key,
+                    "status": dep_view.display_status if dep_view else "UNKNOWN",
+                    "title": dep_view.work_unit.title if dep_view else dep_key,
                 }
             )
 
-        retry_count = sum(1 for a in ordered_attempts if a.get("kind") == "retry")
-        replacement_count = sum(1 for a in ordered_attempts if a.get("kind") == "replacement")
-        total_usd = sum(float(a.get("usd_cost") or 0.0) for a in ordered_attempts) + sum(
+        total_usd = float(wu_dict.get("usd_cost") or 0.0) + sum(
             float(t.get("usd_cost") or 0.0) for t in ts_runs
         )
-        total_tokens = sum(int(a.get("total_tokens") or 0) for a in ordered_attempts) + sum(
+        total_tokens = int(wu_dict.get("total_tokens") or 0) + sum(
             int(t.get("total_tokens") or 0) for t in ts_runs
         )
 
-        return {
-            "id": sub_id,
-            "node_key": node_key,
-            "title": title,
-            "domain": domain,
-            "target": target,
-            "file_scopes": file_scopes,
-            "depends_on": depends_on,
-            "depends_on_nodes": dep_nodes,
-            "status": eff_status,
-            "node_status": node_status,
-            "stages": stages,
-            "progress_total": total_stages,
-            "progress_done": progress_done,
-            "current_stage_name": current_stage_name,
-            "gate_attempts": gate_attempts,
-            "commit_sha": commit_sha,
-            "summary": summary,
-            "agent": agent,
-            "model": model,
-            "thinking_level": thinking_level,
-            "usd_cost": total_usd,
-            "total_tokens": total_tokens,
-            "active_work_unit": active_wu,
-            "active_work_unit_id": active_wu["id"] if active_wu else None,
-            "attempts": ordered_attempts,
-            "attempt_count": len(ordered_attempts),
-            "retry_count": retry_count,
-            "replacement_count": replacement_count,
-            "troubleshooter_runs": ts_runs,
-            "troubleshooter_count": len(ts_runs),
-            "sub_runs": sub_runs,
-            "reviewer_count": sum(1 for sr in sub_runs if sr["role"] == AgentRole.REVIEWER.value),
-        }
-
-    for node in dag_nodes:
         subtasks.append(
-            _assemble_subtask(
-                sub_id=node.id,
-                node_key=node.node_key,
-                title=node.title,
-                domain=node.domain,
-                target=node.target,
-                file_scopes=list(getattr(node, "file_scopes", ()) or ()),
-                depends_on=list(getattr(node, "depends_on", ()) or ()),
-                pipeline_template=node.pipeline_template,
-                node_status=node.status,
-                active_wu_id=node.active_work_unit_id,
-                attempts=attempts_by_node.get(node.id, []),
-            )
-        )
-
-    for wu in orphan_wus:
-        subtasks.append(
-            _assemble_subtask(
-                sub_id=wu["id"],
-                node_key=wu["id"],
-                title=wu["title"],
-                domain=wu["domain"],
-                target=wu["target"],
-                file_scopes=[],
-                depends_on=[],
-                pipeline_template=wu["pipeline_template"],
-                node_status=wu["status"],
-                active_wu_id=wu["id"],
-                attempts=[wu],
-            )
+            {
+                "id": wu.id,
+                "node_key": view.key,
+                "title": wu.title,
+                "domain": wu.domain,
+                "target": wu.target,
+                "file_scopes": list(wu.file_scopes),
+                "depends_on": list(wu.depends_on),
+                "depends_on_nodes": dep_nodes,
+                "status": eff_status,
+                "node_status": eff_status,
+                "readiness": view.readiness.value,
+                "unmet_deps": list(view.unmet_deps),
+                "blocking_deps": list(view.blocking_deps),
+                "pause_reason": wu.pause_reason,
+                "stages": stages,
+                "progress_total": total_stages,
+                "progress_done": progress_done,
+                "current_stage_name": wu.current_stage_name,
+                "gate_attempts": dict(wu.gate_attempts),
+                "commit_sha": wu.commit_sha,
+                "summary": wu.summary,
+                "agent": wu_dict.get("agent") or "",
+                "model": wu_dict.get("model") or "",
+                "thinking_level": wu_dict.get("thinking_level") or "",
+                "usd_cost": total_usd,
+                "total_tokens": total_tokens,
+                "active_work_unit": wu_dict,
+                "active_work_unit_id": wu.id,
+                "attempts": attempts_list,
+                "attempt_count": len(attempts_list),
+                "retry_count": max(0, int(wu.attempt or 1) - 1),
+                "replacement_count": 0,
+                "troubleshooter_runs": ts_runs,
+                "troubleshooter_count": len(ts_runs),
+                "sub_runs": sub_runs,
+                "reviewer_count": sum(1 for sr in sub_runs if sr["role"] == AgentRole.REVIEWER.value),
+            }
         )
 
     return subtasks
@@ -744,8 +653,20 @@ async def _load_session_detail_context(
     diffs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     task = await container.session_runner.resolve_session(task_id)
-    work_units = await container.storage.list_work_units(task.id)
-    dag_nodes = await container.storage.list_dag_nodes(task.id)
+    sched_now = container.scheduler.get_status()
+    snapshot = await reconcile_session(
+        task.id,
+        storage=container.storage,
+        worktree=container.worktree_manager,
+        config=container.config,
+        active_task_ids=sched_now.get("running_task_ids") or (),
+        inspect_git=False,
+        persist=False,
+    )
+    if snapshot is None:
+        snapshot = SessionSnapshot(task=task)
+    work_units = [v.work_unit for v in snapshot.work_units]
+    view_by_wu_id = {v.work_unit.id: v for v in snapshot.work_units}
     messages = await container.storage.list_task_messages(task.id, limit=300)
     all_attachments = await container.storage.list_attachments(task.id)
     task.attachments = [a for a in all_attachments if a.message_id is None]
@@ -849,6 +770,7 @@ async def _load_session_detail_context(
         wu_items.append(
             _work_unit_to_dict(
                 wu,
+                view=view_by_wu_id.get(wu.id),
                 usd_cost=wu_usd,
                 total_tokens=wu_tokens,
                 stages=[s.name for s in tpl.stages],
@@ -862,6 +784,8 @@ async def _load_session_detail_context(
     questions: list[dict[str, Any]] = (
         list(pending_interaction.questions) if pending_interaction else []
     )
+    if not questions and isinstance(task.pending_interaction, dict):
+        questions = list(task.pending_interaction.get("questions") or [])
     if not questions and task.status == TaskStatus.WAITING_FOR_INPUT:
         for _, ev in reversed(events_with_seq):
             if ev.event_type == "TASK_WAITING_FOR_INPUT" and ev.metadata.get("questions"):
@@ -907,7 +831,7 @@ async def _load_session_detail_context(
     wu_sorted = sorted(
         wu_items, key=lambda w: _WU_ATTENTION_RANK.get(str(w["status"]).upper(), 5)
     )
-    subtasks = _build_subtask_views(dag_nodes, wu_items, subagent_runs, container.config)
+    subtasks = _build_subtask_views(snapshot, wu_items, subagent_runs, container.config)
     subtasks_sorted = sorted(
         subtasks, key=lambda s: _WU_ATTENTION_RANK.get(str(s["status"]).upper(), 5)
     )
@@ -972,7 +896,6 @@ async def _load_session_detail_context(
             is_queued
             or (is_running and not awaiting_plan_hitl)
             or task.status in {TaskStatus.QUEUED, TaskStatus.RUNNING}
-            or (task.status == TaskStatus.WAITING_FOR_INPUT and not awaiting_plan_hitl)
         )
         else task.completion_report
     )
@@ -1223,7 +1146,20 @@ async def _load_session_detail_context(
     return {
         "task": task,
         "orchestrator": orchestrator_view,
-        "dag_nodes": [_dag_node_to_dict(n) for n in dag_nodes],
+        "dag_nodes": [
+            {
+                "id": st["id"],
+                "node_key": st["node_key"],
+                "title": st["title"],
+                "domain": st["domain"],
+                "target": st["target"],
+                "file_scopes": st["file_scopes"],
+                "depends_on": st["depends_on"],
+                "status": st["status"],
+                "active_work_unit_id": st["active_work_unit_id"],
+            }
+            for st in subtasks
+        ],
         "subtasks": subtasks,
         "subtasks_sorted": subtasks_sorted,
         "work_units": wu_items,

@@ -14,6 +14,15 @@ from typing import Any
 from app.application.attachments import delete_task_attachments_dir
 from app.application.cost_service import CostController
 from app.application.pipeline import PipelineRunResult, WorkUnitPipelineEngine
+from app.application.plan_mode import (
+    PLAN_QA_INSTRUCTION_PREFIX as PLAN_QA_INSTRUCTION_PREFIX,
+)
+from app.application.plan_mode import (
+    PLAN_QA_PREFIX,
+    _is_explicit_plan_approval,
+    _is_plan_approval_questions,
+    build_plan_approval_prompt,
+)
 from app.application.ports import (
     AgentHarnessPort,
     BudgetScope,
@@ -23,6 +32,16 @@ from app.application.ports import (
     StoragePort,
     WorktreePort,
     is_transient_connection_error,
+)
+from app.application.session_reconciler import (
+    build_guidance_question,
+    clean_stale_git_locks,
+    format_snapshot_ledger,
+    reconcile_session,
+)
+from app.application.work_unit_executor import (
+    execute_work_unit_batch,
+    execute_work_unit_dag,
 )
 from app.bootstrap.config import WintermuteConfig
 from app.bootstrap.telemetry import (
@@ -34,19 +53,16 @@ from app.bootstrap.telemetry import (
 from app.domain.cost import TokenUsage
 from app.domain.dag import (
     DagValidationError,
-    compute_blocked_downstream,
-    compute_ready_nodes,
     normalize_file_scope,
     normalize_package_target,
     parse_dirty_paths_from_diff,
     validate_dag,
+    work_unit_key,
 )
 from app.domain.models import (
     HALT_STOP_REASONS,
     AgentRole,
     Attachment,
-    DagNode,
-    DagNodeStatus,
     SessionPullRequest,
     SessionSummary,
     SubagentRun,
@@ -62,6 +78,12 @@ from app.domain.models import (
     utcnow_iso,
 )
 from app.domain.text_compaction import compact_command_output
+from app.domain.work_unit_state_machine import (
+    SATISFIED_DEPENDENCY_STATUSES,
+    TERMINAL_WORK_UNIT_STATUSES,
+    WorkUnitOutcomeKind,
+    normalize_work_unit_status,
+)
 
 
 class OpenPullRequestsError(ValueError):
@@ -70,44 +92,6 @@ class OpenPullRequestsError(ValueError):
 
 class ApprovalError(RuntimeError):
     """Raised when approving, pushing, or creating PRs for session changes fails."""
-
-
-PLAN_QA_PREFIX = "[PLAN Q&A"
-PLAN_QA_INSTRUCTION_PREFIX = (
-    "[PLAN Q&A — The user is asking a follow-up question about the current plan in chat. "
-    "Answer concisely in chat. Do NOT modify the plan, do NOT dispatch WorkUnits, "
-    "and do NOT approve the plan. Keep the existing plan active for review.]\n\n"
-)
-
-
-_PLAN_OPTION_PREFIX_RE = re.compile(
-    r"^(?:\(\s*recommended\s*\)\s*|\[recommended\]\s*)+", re.IGNORECASE
-)
-
-
-def _is_explicit_plan_approval(text: str) -> bool:
-    norm = " ".join((text or "").strip().lower().split())
-    norm = _PLAN_OPTION_PREFIX_RE.sub("", norm).strip()
-    if not norm or "revise" in norm or norm.startswith(PLAN_QA_PREFIX.lower()):
-        return False
-    if norm.startswith("approve"):
-        return True
-    return norm in {"yes", "lgtm", "proceed", "go ahead", "looks good"}
-
-
-def _is_plan_approval_questions(questions: Sequence[dict[str, Any]]) -> bool:
-    for q in questions:
-        if not isinstance(q, dict):
-            continue
-        opts = q.get("options") or ()
-        opt_texts = [
-            str(o.get("text") or o.get("id") or "").strip().lower()
-            for o in opts
-            if isinstance(o, dict)
-        ]
-        if any("approve" in t for t in opt_texts) and any("revise" in t for t in opt_texts):
-            return True
-    return False
 
 
 _KNOWN_DOMAINS: tuple[str, ...] = (
@@ -347,74 +331,41 @@ def _dirty_files_for_work_unit(diff_text: str, work_unit: WorkUnit) -> list[str]
     return repo_paths
 
 
-def _superseded_work_unit_ids(work_units: Sequence[WorkUnit]) -> set[str]:
-    """Return IDs of non-COMPLETED WorkUnits superseded by a COMPLETED WorkUnit."""
-    completed_dag_node_ids = {
-        w.dag_node_id
-        for w in work_units
-        if w.dag_node_id and w.status == "COMPLETED"
-    }
-    replaced_by_completed_ids = {
-        w.replaces_work_unit_id
-        for w in work_units
-        if w.replaces_work_unit_id and w.status == "COMPLETED"
-    }
-    completed_keys = {
-        (w.domain, normalize_work_unit_target(w.domain, w.target))
-        for w in work_units
-        if w.status == "COMPLETED"
-    }
-    superseded: set[str] = set()
-    for wu in work_units:
-        if wu.status == "COMPLETED":
-            continue
-        if wu.id in replaced_by_completed_ids:
-            superseded.add(wu.id)
-            continue
-        if wu.dag_node_id and wu.dag_node_id in completed_dag_node_ids:
-            superseded.add(wu.id)
-            continue
-        key = (wu.domain, normalize_work_unit_target(wu.domain, wu.target))
-        if wu.status == "ESCALATED" and key in completed_keys:
-            superseded.add(wu.id)
-    return superseded
-
-
 def _unresolved_work_units(work_units: Sequence[WorkUnit]) -> list[WorkUnit]:
-    """Return non-COMPLETED WorkUnits not superseded by a COMPLETED unit for the same DAG node or (domain, target)."""
-    superseded = _superseded_work_unit_ids(work_units)
+    """Return WorkUnits that have not reached a terminal state (COMPLETED/SKIPPED/CANCELLED)."""
     return [
         wu
         for wu in work_units
-        if wu.status != "COMPLETED" and wu.id not in superseded
+        if normalize_work_unit_status(wu.status) not in TERMINAL_WORK_UNIT_STATUSES
     ]
 
 
 def _effective_work_unit_outcomes(work_units: Sequence[WorkUnit]) -> list[PipelineRunResult]:
-    """Build PipelineRunResult entries excluding non-COMPLETED units already superseded by COMPLETED work."""
-    superseded = _superseded_work_unit_ids(work_units)
-    return [
-        PipelineRunResult(
-            completed=(w.status == "COMPLETED"),
-            work_unit=w,
-            escalated_to_tech_lead=(w.status == "ESCALATED"),
+    """Build PipelineRunResult entries for all WorkUnits in the unified model."""
+    results: list[PipelineRunResult] = []
+    for w in work_units:
+        norm = normalize_work_unit_status(w.status)
+        results.append(
+            PipelineRunResult(
+                completed=(norm in SATISFIED_DEPENDENCY_STATUSES),
+                work_unit=w,
+                escalated_to_tech_lead=(norm == WorkUnitStatus.ESCALATED),
+                outcome=(
+                    WorkUnitOutcomeKind.COMPLETED
+                    if norm in SATISFIED_DEPENDENCY_STATUSES
+                    else (
+                        WorkUnitOutcomeKind.ESCALATED
+                        if norm == WorkUnitStatus.ESCALATED
+                        else (
+                            WorkUnitOutcomeKind.PAUSED
+                            if norm == WorkUnitStatus.PAUSED
+                            else WorkUnitOutcomeKind.FAILED
+                        )
+                    )
+                ),
+            )
         )
-        for w in work_units
-        if w.status == "COMPLETED" or w.id not in superseded
-    ]
-
-
-def _incomplete_dag_nodes(
-    dag_nodes: Sequence[DagNode],
-    work_units: Sequence[WorkUnit],
-) -> list[DagNode]:
-    """Return all DagNodes that do not yet have a COMPLETED WorkUnit."""
-    completed_node_ids = {
-        wu.dag_node_id
-        for wu in work_units
-        if wu.dag_node_id and wu.status == "COMPLETED"
-    }
-    return [node for node in dag_nodes if node.id not in completed_node_ids]
+    return results
 
 
 def _non_push_git_blockers(git_check: dict[str, Any]) -> list[str]:
@@ -512,23 +463,18 @@ def _empty_git_check() -> dict[str, Any]:
 
 
 def _collect_incomplete_blockers(
-    incomplete_nodes: Sequence[DagNode],
     all_work_units: Sequence[WorkUnit],
     *,
     require_non_completed_wu: bool = False,
 ) -> list[str]:
-    blockers: list[str] = [
-        f"DAG node '{node.node_key}' ({node.domain}/{node.target or 'general'}) is {node.status}"
-        for node in incomplete_nodes
-    ]
-    incomplete_node_ids = {n.id for n in incomplete_nodes}
+    blockers: list[str] = []
     for wu in _unresolved_work_units(all_work_units):
-        if wu.dag_node_id and wu.dag_node_id in incomplete_node_ids:
+        norm = normalize_work_unit_status(wu.status)
+        if require_non_completed_wu and norm in SATISFIED_DEPENDENCY_STATUSES:
             continue
-        if require_non_completed_wu and wu.status == "COMPLETED":
-            continue
+        label = wu.key or wu.id
         blockers.append(
-            f"WorkUnit {wu.id} ({wu.domain}/{wu.target or 'general'}) is {wu.status}"
+            f"WorkUnit {label} ({wu.domain}/{wu.target or 'general'}) is {norm.value}"
         )
     return blockers
 
@@ -616,14 +562,6 @@ class SessionRunnerService:
             return "standard_change"
         return template_name
 
-    async def _set_dag_node_pending(self, dag_node_id: str, active_wu_id: str) -> None:
-        node = await self._storage.get_dag_node(dag_node_id)
-        if node is not None:
-            node.active_work_unit_id = active_wu_id
-            node.status = DagNodeStatus.PENDING
-            node.updated_at = utcnow_iso()
-            await self._storage.upsert_dag_node(node)
-
     async def _resolve_target_work_unit(
         self,
         task_id: str,
@@ -645,6 +583,7 @@ class SessionRunnerService:
                         w
                         for w in all_wus
                         if w.id == clean_id
+                        or (w.key and w.key == clean_id)
                         or w.target == clean_id
                         or w.target == normalize_work_unit_target(w.domain, clean_id)
                     ),
@@ -657,7 +596,11 @@ class SessionRunnerService:
             if target_wu is None:
                 all_wus = await self._storage.list_work_units(task_id)
                 target_wu = next(
-                    (w for w in reversed(all_wus) if w.status != "COMPLETED"),
+                    (
+                        w
+                        for w in reversed(all_wus)
+                        if normalize_work_unit_status(w.status) not in TERMINAL_WORK_UNIT_STATUSES
+                    ),
                     all_wus[-1] if all_wus else None,
                 )
         if target_wu is None:
@@ -1466,11 +1409,6 @@ class SessionRunnerService:
                 summary = lead_summary or reason
 
         all_completed = bool(final_outcomes) and all(o.completed for o in final_outcomes)
-        if work_unit.dag_node_id:
-            await self._sync_dag_node_for_work_unit(
-                work_units[-1],
-                completed=all_completed,
-            )
         if finalize:
             await self._finalize_task_status(task, final_outcomes, summary)
         return work_units, stage_history, all_completed, summary
@@ -1513,145 +1451,32 @@ class SessionRunnerService:
         allow_recovery: bool = True,
         scope_locks: dict[tuple[str, str], asyncio.Lock] | None = None,
     ) -> tuple[list[PipelineRunResult], str]:
-        """Execute a batch of WorkUnits sequentially or in parallel (when task.mode == 'multi')."""
-        if not units:
-            return [], ""
+        """Execute a batch of WorkUnits sequentially or in parallel via work_unit_executor."""
 
-        parallel = task.mode == "multi" and len(units) > 1
-        max_sub = max(1, self._config.concurrency.max_concurrent_subagents_per_task)
-        sem = asyncio.Semaphore(max_sub) if parallel else None
+        async def _run_one(wu: WorkUnit) -> tuple[list[WorkUnit], list[str], bool, str]:
+            return await self._run_work_unit_with_recovery(
+                task,
+                wu,
+                model_override=model_override,
+                use_worktree=use_worktree,
+                event_callback=event_callback,
+                interaction_callback=interaction_callback,
+                finalize=False,
+                allow_escalation=allow_recovery,
+            )
 
-        async def _run_single(wu: WorkUnit) -> tuple[list[PipelineRunResult], list[str], list[str]]:
-            if task.status in {
-                TaskStatus.PAUSED_BUDGET,
-                TaskStatus.PAUSED,
-                TaskStatus.CANCELLED,
-            }:
-                return [], [], []
-            if fast_path_ids and wu.id in fast_path_ids and event_callback is not None:
-                event_callback(
-                    "route",
-                    {
-                        "mode": "fast_path",
-                        "domain": wu.domain,
-                        "pipeline_template": wu.pipeline_template,
-                        "skills": wu.skills,
-                    },
-                )
-            if scope_locks is not None:
-                lock = scope_locks.setdefault(
-                    _scope_lock_key(wu.domain, wu.target), asyncio.Lock()
-                )
-                async with lock:
-                    outcome = await self._pipeline_engine.execute_work_unit(
-                        task,
-                        wu,
-                        model_override=model_override,
-                        use_worktree=use_worktree,
-                        event_callback=event_callback,
-                        interaction_callback=interaction_callback,
-                    )
-            else:
-                outcome = await self._pipeline_engine.execute_work_unit(
-                    task,
-                    wu,
-                    model_override=model_override,
-                    use_worktree=use_worktree,
-                    event_callback=event_callback,
-                    interaction_callback=interaction_callback,
-                )
-            local_history = [f"{wu.domain}:{s}" for s in outcome.stage_history]
-            label = f"{wu.domain}/{wu.target}" if wu.target else wu.domain
-            if outcome.completed:
-                return [outcome], [f"[{label}] {wu.summary or 'Completed'}"], local_history
-            if task.status == TaskStatus.PAUSED_BUDGET:
-                return [outcome], [f"[{label}] Paused on budget: {outcome.escalation_reason}"], local_history
-            if allow_recovery and outcome.escalated_to_tech_lead:
-                lead_note, recovery_units, resolved_noop = await self._run_orchestrator_escalation(
-                    task,
-                    wu,
-                    outcome.escalation_reason,
-                    model_override=model_override,
-                    use_worktree=use_worktree,
-                    interaction_callback=interaction_callback,
-                    event_callback=event_callback,
-                )
-                local_history.append("orchestrator_escalation")
-                if resolved_noop:
-                    resolved_outcome = PipelineRunResult(
-                        completed=True,
-                        work_unit=wu,
-                        escalated_to_tech_lead=False,
-                        stage_history=outcome.stage_history,
-                    )
-                    noop_msg = f"[{label}] {wu.summary or lead_note or 'Completed (no changes required)'}"
-                    if recovery_units:
-                        rec_outcomes, rec_summary = await self._execute_recovery_units(
-                            task,
-                            recovery_units,
-                            stage_history=local_history,
-                            model_override=model_override,
-                            use_worktree=use_worktree,
-                            event_callback=event_callback,
-                            interaction_callback=interaction_callback,
-                        )
-                        combined_msgs = [noop_msg]
-                        if rec_summary:
-                            combined_msgs.append(rec_summary)
-                        return [resolved_outcome, *rec_outcomes], combined_msgs, local_history
-                    return (
-                        [resolved_outcome],
-                        [noop_msg],
-                        local_history,
-                    )
-                if recovery_units:
-                    rec_outcomes, rec_summary = await self._execute_recovery_units(
-                        task,
-                        recovery_units,
-                        stage_history=local_history,
-                        model_override=model_override,
-                        use_worktree=use_worktree,
-                        event_callback=event_callback,
-                        interaction_callback=interaction_callback,
-                    )
-                    return rec_outcomes, [rec_summary or lead_note], local_history
-                return (
-                    [outcome],
-                    [f"[{label}] Escalated: {lead_note or outcome.escalation_reason}"],
-                    local_history,
-                )
-            if not allow_recovery and not outcome.completed:
-                return [outcome], [f"[{label}] Escalated: {outcome.escalation_reason}"], local_history
-            return [outcome], [], local_history
-
-        async def _guarded(wu: WorkUnit) -> tuple[list[PipelineRunResult], list[str], list[str]]:
-            if sem is None:
-                raise RuntimeError("Parallel execution semaphore was not initialized.")
-            async with sem:
-                return await _run_single(wu)
-
-        outcomes: list[PipelineRunResult] = []
-        summaries: list[str] = []
-        if parallel:
-            # Materialize task worktree upfront once before fanning out WorkUnits
-            wt_kwargs: dict[str, Any] = {}
-            if use_worktree is False:
-                wt_kwargs["use_worktree"] = False
-            await self._worktree.ensure_worktree(task.id, **wt_kwargs)
-            batch_results = await asyncio.gather(*(_guarded(wu) for wu in units))
-            for sub_outcomes, sub_summaries, sub_hist in batch_results:
-                outcomes.extend(sub_outcomes)
-                summaries.extend(sub_summaries)
-                stage_history.extend(sub_hist)
-        else:
-            for wu in units:
-                sub_outcomes, sub_summaries, sub_hist = await _run_single(wu)
-                outcomes.extend(sub_outcomes)
-                summaries.extend(sub_summaries)
-                stage_history.extend(sub_hist)
-                if task.status == TaskStatus.PAUSED_BUDGET:
-                    break
-        return outcomes, "\n".join(s for s in summaries if s)
+        return await execute_work_unit_batch(
+            task,
+            units,
+            worktree=self._worktree,
+            config=self._config,
+            run_unit=_run_one,
+            stage_history=stage_history,
+            fast_path_ids=fast_path_ids,
+            use_worktree=use_worktree,
+            event_callback=event_callback,
+            scope_locks=scope_locks,
+        )
 
     async def _emit_work_unit_event(
         self,
@@ -1720,58 +1545,43 @@ class SessionRunnerService:
         norm_default_target = normalize_work_unit_target(
             default_domain or "", default_target
         )
-        reuse_node = bool(
-            default_dag_node_id
+        # If an escalation recovery dispatch targets the exact same WorkUnit, retry it in-place
+        # rather than spawning a second mutable row.
+        if (
+            replaces_work_unit_id
             and domain == default_domain
             and normalized_target == norm_default_target
-        )
-        if reuse_node and default_dag_node_id:
-            dag_node_id = default_dag_node_id
-            existing_wus = await self._storage.list_work_units(task.id)
-            attempt = (
-                max(
-                    (w.attempt for w in existing_wus if w.dag_node_id == dag_node_id),
-                    default=1,
-                )
-                + 1
-            )
-            kind = "replacement"
-            replaces_id = replaces_work_unit_id
-            await self._set_dag_node_pending(dag_node_id, wu_id)
-        else:
-            existing_nodes = await self._storage.list_dag_nodes(task.id)
-            existing_keys = {n.node_key for n in existing_nodes}
-            base_key = (
-                f"{domain}_{normalized_target}"
-                if normalized_target
-                else f"{domain}_{len(existing_nodes) + 1}"
-            )
-            node_key = base_key
-            suffix = 2
-            while node_key in existing_keys:
-                node_key = f"{base_key}_{suffix}"
-                suffix += 1
-            dag_node = DagNode(
-                id=new_id("node"),
-                task_id=task.id,
-                node_key=node_key,
+        ):
+            retried_wu, _ = await self._storage.retry_work_unit_in_place(
+                replaces_work_unit_id,
+                prompt=eff_prompt,
                 title=title,
-                domain=domain,
-                target=normalized_target,
-                file_scopes=[],
-                depends_on=[],
                 pipeline_template=resolved_tpl_name,
                 complexity=eff_complexity,
                 skills=eff_skills,
-                prompt=eff_prompt,
-                status=DagNodeStatus.PENDING,
-                active_work_unit_id=wu_id,
+                from_start=True,
             )
-            await self._storage.upsert_dag_node(dag_node)
-            dag_node_id = dag_node.id
-            attempt = 1
-            kind = "execution"
-            replaces_id = None
+            await self._emit_work_unit_event(
+                task.id,
+                retried_wu,
+                "WORK_UNIT_DISPATCHED",
+                f"[{retried_wu.id}] Re-dispatched attempt #{retried_wu.attempt} for {domain}/{normalized_target or 'general'}",
+                event_callback=event_callback,
+            )
+            return retried_wu
+
+        existing_wus = await self._storage.list_work_units(task.id)
+        existing_keys = {work_unit_key(w) for w in existing_wus}
+        base_key = (
+            f"{domain}_{normalized_target}"
+            if normalized_target
+            else f"{domain}_{len(existing_wus) + 1}"
+        )
+        wu_key = base_key
+        suffix = 2
+        while wu_key in existing_keys:
+            wu_key = f"{base_key}_{suffix}"
+            suffix += 1
 
         wu = WorkUnit(
             id=wu_id,
@@ -1783,10 +1593,11 @@ class SessionRunnerService:
             complexity=eff_complexity,
             skills=eff_skills,
             prompt=eff_prompt,
-            dag_node_id=dag_node_id,
-            attempt=attempt,
-            kind=kind,
-            replaces_work_unit_id=replaces_id,
+            key=wu_key,
+            depends_on=[],
+            file_scopes=[],
+            attempt=1,
+            kind="execution",
         )
         await self._storage.upsert_work_unit(wu)
         await self._emit_work_unit_event(
@@ -1889,7 +1700,6 @@ class SessionRunnerService:
                     allow_escalation=False,
                 )
             final_wu = wus[-1]
-            await self._sync_dag_node_for_work_unit(final_wu, completed=ok)
             if executed_in_turn_ids is not None:
                 executed_in_turn_ids.update(w.id for w in wus)
             if stage_history is not None:
@@ -1982,10 +1792,6 @@ class SessionRunnerService:
                 executed_in_turn_ids.update(o.work_unit.id for o in outcomes)
             if in_turn_outcomes is not None:
                 in_turn_outcomes.extend(outcomes)
-            for out in outcomes:
-                await self._sync_dag_node_for_work_unit(
-                    out.work_unit, completed=out.completed
-                )
 
             wt_status = await self._get_worktree_dirty_summary(task.id)
             ledger = format_work_unit_ledger(
@@ -1999,7 +1805,7 @@ class SessionRunnerService:
     def _make_submit_dag_callback(
         self,
         task: Task,
-        submitted_nodes: list[DagNode],
+        submitted_units: list[WorkUnit],
         *,
         default_complexity: str = "simple",
         default_skills: Sequence[str] = (),
@@ -2008,7 +1814,6 @@ class SessionRunnerService:
         in_turn: bool = False,
         fast_path_ids: set[str] | None = None,
         executed_in_turn_ids: set[str] | None = None,
-        in_turn_dag_node_ids: set[str] | None = None,
         in_turn_outcomes: list[PipelineRunResult] | None = None,
         stage_history: list[str] | None = None,
         model_override: str | None = None,
@@ -2026,12 +1831,12 @@ class SessionRunnerService:
                     "PAUSED_BUDGET: Task budget exceeded. Wait for the user to grant "
                     "additional budget before submitting a WorkUnit DAG."
                 )
-            existing_nodes = await self._storage.list_dag_nodes(task.id)
-            existing_by_key = {n.node_key: n for n in existing_nodes}
-            new_nodes: list[DagNode] = []
+            existing_units = await self._storage.list_work_units(task.id)
+            existing_by_key = {work_unit_key(w): w for w in existing_units}
+            new_units: list[WorkUnit] = []
             for idx, item in enumerate(nodes):
                 domain = str(item.get("domain") or "").strip()
-                node_key = str(item.get("node_key") or f"node_{idx + 1}").strip()
+                node_key = str(item.get("node_key") or item.get("key") or f"node_{idx + 1}").strip()
                 if node_key in existing_by_key:
                     return (
                         f"Error: DAG validation failed:\n- Duplicate node_key '{node_key}' "
@@ -2063,11 +1868,11 @@ class SessionRunnerService:
                 eff_skills = list(item.get("skills") or default_skills)
                 eff_prompt = str(item.get("prompt") or "").strip() or task.prompt
                 deps = [str(d).strip() for d in (item.get("depends_on") or []) if str(d).strip()]
-                new_nodes.append(
-                    DagNode(
-                        id=new_id("node"),
+                new_units.append(
+                    WorkUnit(
+                        id=new_id("wu"),
                         task_id=task.id,
-                        node_key=node_key,
+                        key=node_key,
                         title=title,
                         domain=domain,
                         target=normalized_target,
@@ -2077,36 +1882,50 @@ class SessionRunnerService:
                         complexity=eff_complexity,
                         skills=eff_skills,
                         prompt=eff_prompt,
-                        status="PENDING",
+                        status=WorkUnitStatus.PENDING.value,
                     )
                 )
 
-            # Validate new nodes (and combined graph if prior nodes exist)
             try:
-                ordered_new = validate_dag(new_nodes)
-                if existing_nodes:
-                    # Only check structural/scope conflicts with still-active/pending existing nodes
+                ordered_new = validate_dag(new_units)
+                if existing_units:
                     active_existing = [
-                        n for n in existing_nodes if n.status not in {"COMPLETED", "FAILED", "BLOCKED"}
+                        w
+                        for w in existing_units
+                        if normalize_work_unit_status(w.status)
+                        not in {
+                            WorkUnitStatus.COMPLETED,
+                            WorkUnitStatus.SKIPPED,
+                            WorkUnitStatus.FAILED,
+                            WorkUnitStatus.CANCELLED,
+                        }
                     ]
                     if active_existing:
                         validate_dag([*active_existing, *ordered_new])
             except DagValidationError as exc:
                 return f"Error: {exc}"
 
-            await self._storage.upsert_dag_nodes(ordered_new)
-            submitted_nodes.extend(ordered_new)
+            await self._storage.upsert_work_units(ordered_new)
+            submitted_units.extend(ordered_new)
+            for wu in ordered_new:
+                await self._emit_work_unit_event(
+                    task.id,
+                    wu,
+                    "WORK_UNIT_DISPATCHED",
+                    f"[{wu.id}] Dispatched DAG WorkUnit '{wu.key}' ({wu.domain}/{wu.target or 'general'})",
+                    event_callback=event_callback,
+                )
             await self._storage.append_event(
                 TaskEvent(
                     id=new_id("evt"),
                     task_id=task.id,
                     source="session_runner",
                     event_type="DAG_SUBMITTED",
-                    content=f"Submitted DAG with {len(ordered_new)} node(s): "
-                    + ", ".join(n.node_key for n in ordered_new),
+                    content=f"Submitted DAG with {len(ordered_new)} WorkUnit(s): "
+                    + ", ".join(w.key for w in ordered_new),
                     metadata={
                         "node_count": len(ordered_new),
-                        "node_keys": [n.node_key for n in ordered_new],
+                        "node_keys": [w.key for w in ordered_new],
                     },
                 )
             )
@@ -2115,12 +1934,12 @@ class SessionRunnerService:
                     "DAG_SUBMITTED",
                     {
                         "node_count": len(ordered_new),
-                        "node_keys": [n.node_key for n in ordered_new],
+                        "node_keys": [w.key for w in ordered_new],
                     },
                 )
-            order_str = " -> ".join(n.node_key for n in ordered_new)
+            order_str = " -> ".join(w.key for w in ordered_new)
             if not in_turn:
-                return f"Accepted DAG with {len(ordered_new)} node(s) (topological order: {order_str})."
+                return f"Accepted DAG with {len(ordered_new)} WorkUnit(s) (topological order: {order_str})."
 
             local_hist: list[str] = []
             outcomes, dag_summary = await self._execute_dag_nodes(
@@ -2136,19 +1955,28 @@ class SessionRunnerService:
             )
             if stage_history is not None:
                 stage_history.extend(local_hist)
-            if in_turn_dag_node_ids is not None:
-                in_turn_dag_node_ids.update(n.id for n in ordered_new)
             if executed_in_turn_ids is not None:
+                executed_in_turn_ids.update(w.id for w in ordered_new)
                 executed_in_turn_ids.update(o.work_unit.id for o in outcomes)
             if in_turn_outcomes is not None:
                 in_turn_outcomes.extend(outcomes)
             wt_status = await self._get_worktree_dirty_summary(task.id)
-            ledger = format_work_unit_ledger(
-                [o.work_unit for o in outcomes],
-                worktree_status=wt_status,
+            snap = await reconcile_session(
+                task.id,
+                storage=self._storage,
+                worktree=self._worktree,
+                config=self._config,
+                active_task_ids={task.id},
+                inspect_git=False,
+                persist=False,
+            )
+            ledger = (
+                format_snapshot_ledger(snap, worktree_status=wt_status)
+                if snap is not None
+                else format_work_unit_ledger([o.work_unit for o in outcomes], worktree_status=wt_status)
             )
             return (
-                f"Executed DAG ({len(ordered_new)} node(s), order: {order_str}):\n"
+                f"Executed DAG ({len(ordered_new)} WorkUnit(s), order: {order_str}):\n"
                 f"{dag_summary}\n\n{ledger}"
             ).strip()
 
@@ -2182,8 +2010,19 @@ class SessionRunnerService:
 
     def _make_status_callback(self, task_id: str) -> Any:
         async def _on_status() -> str:
-            units = await self._storage.list_work_units(task_id)
             wt_status = await self._get_worktree_dirty_summary(task_id)
+            snap = await reconcile_session(
+                task_id,
+                storage=self._storage,
+                worktree=self._worktree,
+                config=self._config,
+                active_task_ids={task_id},
+                inspect_git=False,
+                persist=False,
+            )
+            if snap is not None:
+                return format_snapshot_ledger(snap, worktree_status=wt_status)
+            units = await self._storage.list_work_units(task_id)
             return format_work_unit_ledger(units, worktree_status=wt_status)
 
         return _on_status
@@ -2263,8 +2102,6 @@ class SessionRunnerService:
             report_holder["git_check"] = git_check
             report_holder["push_results"] = push_results
             all_wus = await self._storage.list_work_units(task.id)
-            all_dag_nodes = await self._storage.list_dag_nodes(task.id)
-            incomplete_nodes = _incomplete_dag_nodes(all_dag_nodes, all_wus)
             blockers = _non_push_git_blockers(git_check)
             dirty_repos = list(git_check.get("dirty_repos") or [])
             if dirty_repos:
@@ -2276,7 +2113,7 @@ class SessionRunnerService:
                 )
                 if action_hint not in blockers:
                     blockers.append(action_hint)
-            blockers.extend(_collect_incomplete_blockers(incomplete_nodes, all_wus))
+            blockers.extend(_collect_incomplete_blockers(all_wus))
             if event_callback is not None:
                 event_callback(
                     "COMPLETION_REPORT_SUBMITTED",
@@ -2797,53 +2634,117 @@ class SessionRunnerService:
             "total_tokens": usage.total_tokens,
         }
 
-    async def _unblock_satisfied_downstream_nodes(self, task_id: str) -> None:
-        """Reset BLOCKED downstream DAG nodes to PENDING once all upstream dependencies complete."""
-        all_nodes = await self._storage.list_dag_nodes(task_id)
-        if not all_nodes:
-            return
-        all_wus = await self._storage.list_work_units(task_id)
-        completed_node_ids = {
-            w.dag_node_id
-            for w in all_wus
-            if w.dag_node_id and w.status == "COMPLETED"
-        }
-        completed_keys = {
-            n.node_key
-            for n in all_nodes
-            if n.id in completed_node_ids or n.status == DagNodeStatus.COMPLETED
-        }
-        for node in all_nodes:
-            if node.status != DagNodeStatus.BLOCKED:
-                continue
-            if all(dep in completed_keys for dep in node.depends_on):
-                node.status = DagNodeStatus.PENDING
-                node.updated_at = utcnow_iso()
-                await self._storage.upsert_dag_node(node)
-
-    async def _sync_dag_node_for_work_unit(
+    def _make_skip_work_unit_callback(
         self,
-        wu: WorkUnit,
+        task: Task,
         *,
-        completed: bool,
-    ) -> None:
-        """Synchronize the DagNode owning `wu` and unblock any satisfied downstream nodes."""
-        if not wu.dag_node_id:
-            return
-        node = await self._storage.get_dag_node(wu.dag_node_id)
-        if node is None:
-            return
-        node.active_work_unit_id = wu.id
-        if completed:
-            node.status = DagNodeStatus.COMPLETED
-        elif wu.status in {"FAILED", "ESCALATED"}:
-            node.status = wu.status
-        else:
-            node.status = DagNodeStatus.FAILED
-        node.updated_at = utcnow_iso()
-        await self._storage.upsert_dag_node(node)
-        if completed:
-            await self._unblock_satisfied_downstream_nodes(wu.task_id)
+        resolved_units: list[WorkUnit] | None = None,
+        event_callback: EventCallback | None = None,
+    ) -> Any:
+        async def _on_skip(*, reason: str, work_unit_id: str = "") -> str:
+            clean_reason = (reason or "").strip() or "Skipped by orchestrator."
+            target_wu, err_msg = await self._resolve_target_work_unit(
+                task.id,
+                work_unit_id,
+                default_work_unit=None,
+                restrict_to_default=False,
+                action_label="skip",
+                empty_message="No matching WorkUnit found to skip.",
+            )
+            if err_msg is not None or target_wu is None:
+                return err_msg or "No matching WorkUnit found to skip."
+
+            patched = await self._storage.patch_work_unit(
+                target_wu.id,
+                status=WorkUnitStatus.SKIPPED,
+                summary=f"Skipped: {clean_reason}"[:1000],
+                pause_reason="",
+            )
+            updated_wu = patched or target_wu
+            if resolved_units is not None and all(u.id != updated_wu.id for u in resolved_units):
+                resolved_units.append(updated_wu)
+            await self._storage.append_event(
+                TaskEvent(
+                    id=new_id("evt"),
+                    task_id=task.id,
+                    source="session_runner",
+                    event_type="WORK_UNIT_SKIPPED",
+                    content=f"[{updated_wu.id}] Skipped ({updated_wu.key or updated_wu.id}): {clean_reason}",
+                    metadata={
+                        "work_unit_id": updated_wu.id,
+                        "key": updated_wu.key,
+                        "reason": clean_reason[:500],
+                    },
+                )
+            )
+            if event_callback is not None:
+                event_callback(
+                    "WORK_UNIT_SKIPPED",
+                    {
+                        "work_unit_id": updated_wu.id,
+                        "key": updated_wu.key,
+                        "content": clean_reason,
+                    },
+                )
+            return f"Skipped WorkUnit {updated_wu.id} ({updated_wu.key or updated_wu.domain}) — downstream dependencies unblocked."
+
+        return _on_skip
+
+    def _make_cancel_work_unit_callback(
+        self,
+        task: Task,
+        *,
+        resolved_units: list[WorkUnit] | None = None,
+        event_callback: EventCallback | None = None,
+    ) -> Any:
+        async def _on_cancel(*, reason: str, work_unit_id: str = "") -> str:
+            clean_reason = (reason or "").strip() or "Cancelled by orchestrator."
+            target_wu, err_msg = await self._resolve_target_work_unit(
+                task.id,
+                work_unit_id,
+                default_work_unit=None,
+                restrict_to_default=False,
+                action_label="cancel",
+                empty_message="No matching WorkUnit found to cancel.",
+            )
+            if err_msg is not None or target_wu is None:
+                return err_msg or "No matching WorkUnit found to cancel."
+
+            patched = await self._storage.patch_work_unit(
+                target_wu.id,
+                status=WorkUnitStatus.CANCELLED,
+                summary=f"Cancelled: {clean_reason}"[:1000],
+                pause_reason="",
+            )
+            updated_wu = patched or target_wu
+            if resolved_units is not None and all(u.id != updated_wu.id for u in resolved_units):
+                resolved_units.append(updated_wu)
+            await self._storage.append_event(
+                TaskEvent(
+                    id=new_id("evt"),
+                    task_id=task.id,
+                    source="session_runner",
+                    event_type="WORK_UNIT_CANCELLED",
+                    content=f"[{updated_wu.id}] Cancelled ({updated_wu.key or updated_wu.id}): {clean_reason}",
+                    metadata={
+                        "work_unit_id": updated_wu.id,
+                        "key": updated_wu.key,
+                        "reason": clean_reason[:500],
+                    },
+                )
+            )
+            if event_callback is not None:
+                event_callback(
+                    "WORK_UNIT_CANCELLED",
+                    {
+                        "work_unit_id": updated_wu.id,
+                        "key": updated_wu.key,
+                        "content": clean_reason,
+                    },
+                )
+            return f"Cancelled WorkUnit {updated_wu.id} ({updated_wu.key or updated_wu.domain})."
+
+        return _on_cancel
 
     def _make_resolve_callback(
         self,
@@ -2869,104 +2770,13 @@ class SessionRunnerService:
                 action_label="resolve",
                 empty_message="No matching WorkUnit found to resolve.",
             )
-            if (err_msg is not None or target_wu is None) and clean_id and not restrict_to_default:
-                # Allow resolving a BLOCKED/PENDING DAG node (by node_key or id) whose work was
-                # completed out-of-band or via another node and has no uncommitted edits.
-                dag_nodes = await self._storage.list_dag_nodes(task.id)
-                matched_node = next(
-                    (
-                        n
-                        for n in dag_nodes
-                        if n.node_key == clean_id or n.id == clean_id
-                    ),
-                    None,
-                )
-                if matched_node is not None and matched_node.status in {
-                    DagNodeStatus.BLOCKED,
-                    DagNodeStatus.PENDING,
-                }:
-                    if matched_node.domain in self._config.workspace.sub_repos:
-                        try:
-                            diff_text = await self._worktree.get_git_diff(
-                                task.id, sub_repos=[matched_node.domain]
-                            )
-                        except Exception:
-                            diff_text = ""
-                        probe_wu = WorkUnit(
-                            id=matched_node.id,
-                            task_id=task.id,
-                            title=matched_node.title,
-                            domain=matched_node.domain,
-                            target=matched_node.target,
-                        )
-                        dirty = _dirty_files_for_work_unit(diff_text, probe_wu)
-                        if dirty:
-                            return (
-                                f"Refusing to resolve DAG node '{matched_node.node_key}' as no-op: "
-                                f"uncommitted changes exist in the worktree ({', '.join(dirty[:5])}). "
-                                "Run validation and commit instead."
-                            )
-                    resolved_wu = WorkUnit(
-                        id=new_id("wu"),
-                        task_id=task.id,
-                        title=matched_node.title,
-                        domain=matched_node.domain,
-                        target=matched_node.target,
-                        pipeline_template=matched_node.pipeline_template
-                        or self._config.resolve_template_for_domain(matched_node.domain).name,
-                        complexity=matched_node.complexity or "simple",
-                        skills=list(matched_node.skills),
-                        prompt=matched_node.prompt or task.prompt,
-                        current_stage_name="resolve",
-                        status="COMPLETED",
-                        summary=clean_summary[:1000],
-                        dag_node_id=matched_node.id,
-                    )
-                    await self._storage.upsert_work_unit(resolved_wu)
-                    await self._sync_dag_node_for_work_unit(resolved_wu, completed=True)
-                    if resolved_units is not None:
-                        resolved_units.append(resolved_wu)
-                    await self._storage.append_event(
-                        TaskEvent(
-                            id=new_id("evt"),
-                            task_id=task.id,
-                            source="session_runner",
-                            event_type="WORK_UNIT_RESOLVED",
-                            content=f"[{resolved_wu.id}] Resolved DAG node '{matched_node.node_key}' as COMPLETED: {clean_summary}",
-                            metadata={
-                                "work_unit_id": resolved_wu.id,
-                                "dag_node_id": matched_node.id,
-                                "node_key": matched_node.node_key,
-                                "target": matched_node.target or "",
-                                "summary": clean_summary[:500],
-                            },
-                        )
-                    )
-                    if event_callback is not None:
-                        event_callback(
-                            "WORK_UNIT_RESOLVED",
-                            {
-                                "work_unit_id": resolved_wu.id,
-                                "dag_node_id": matched_node.id,
-                                "target": matched_node.target or "",
-                                "content": clean_summary,
-                            },
-                        )
-                    return (
-                        f"Resolved DAG node '{matched_node.node_key}' ({resolved_wu.id}) as COMPLETED."
-                    )
             if err_msg is not None or target_wu is None:
                 return err_msg or "No matching WorkUnit found to resolve."
 
-            all_wus_now = await self._storage.list_work_units(task.id)
-            is_superseded = target_wu.id in _superseded_work_unit_ids(all_wus_now)
-
-            # Guard 2: Never bypass an active failed build/validation gate as a no-op,
-            # unless a replacement WorkUnit has already superseded and completed it.
+            # Guard 2: Never bypass an active failed build/validation gate as a no-op.
             if (
-                not is_superseded
-                and target_wu.current_stage_name in _BLOCKED_NOOP_STAGES
-                and (target_wu.gate_attempts or target_wu.status == "ESCALATED")
+                target_wu.current_stage_name in _BLOCKED_NOOP_STAGES
+                and (target_wu.gate_attempts or target_wu.status == WorkUnitStatus.ESCALATED.value)
             ):
                 return (
                     f"Refusing to resolve '{target_wu.id}' as no-op: escalated from "
@@ -2990,10 +2800,16 @@ class SessionRunnerService:
                         "Run validation and commit instead."
                     )
 
-            target_wu.status = "COMPLETED"
+            target_wu.status = WorkUnitStatus.COMPLETED.value
             target_wu.summary = clean_summary[:1000]
-            await self._storage.upsert_work_unit(target_wu)
-            await self._sync_dag_node_for_work_unit(target_wu, completed=True)
+            patched = await self._storage.patch_work_unit(
+                target_wu.id,
+                status=WorkUnitStatus.COMPLETED,
+                summary=target_wu.summary,
+                pause_reason="",
+            )
+            if patched is not None:
+                target_wu = patched
             if resolved_units is not None and all(u.id != target_wu.id for u in resolved_units):
                 resolved_units.append(target_wu)
             await self._storage.append_event(
@@ -3005,6 +2821,7 @@ class SessionRunnerService:
                     content=f"[{target_wu.id}] Resolved as COMPLETED (no changes required): {clean_summary}",
                     metadata={
                         "work_unit_id": target_wu.id,
+                        "key": target_wu.key,
                         "target": target_wu.target or "",
                         "summary": clean_summary[:500],
                     },
@@ -3015,6 +2832,7 @@ class SessionRunnerService:
                     "WORK_UNIT_RESOLVED",
                     {
                         "work_unit_id": target_wu.id,
+                        "key": target_wu.key,
                         "target": target_wu.target or "",
                         "content": clean_summary,
                     },
@@ -3106,8 +2924,15 @@ class SessionRunnerService:
                 or f"Validated ({', '.join(validators) or 'clean'}) and committed {sha[:7]}."
             )
             target_wu.summary = clean_summary[:1000]
-            await self._storage.upsert_work_unit(target_wu)
-            await self._sync_dag_node_for_work_unit(target_wu, completed=True)
+            await self._storage.patch_work_unit(
+                target_wu.id,
+                last_gate_passed_at=now_ts,
+                commit_sha=sha,
+                current_stage_name="commit",
+                status=WorkUnitStatus.COMPLETED,
+                pause_reason="",
+                summary=target_wu.summary,
+            )
 
             # Also mark earlier escalated sibling WorkUnits targeting the exact same dirty repo/target
             # as COMPLETED when the repo is now clean so stale blockers do not linger.
@@ -3120,10 +2945,16 @@ class SessionRunnerService:
                 if not _dirty_files_for_work_unit(remaining_diff, sib):
                     sib.commit_sha = sha
                     sib.current_stage_name = "commit"
-                    sib.status = "COMPLETED"
+                    sib.status = WorkUnitStatus.COMPLETED.value
                     sib.summary = f"Committed via {target_wu.id} ({sha[:7]})."
-                    await self._storage.upsert_work_unit(sib)
-                    await self._sync_dag_node_for_work_unit(sib, completed=True)
+                    await self._storage.patch_work_unit(
+                        sib.id,
+                        commit_sha=sha,
+                        current_stage_name="commit",
+                        status=WorkUnitStatus.COMPLETED,
+                        pause_reason="",
+                        summary=sib.summary,
+                    )
 
             if resolved_units is not None and all(u.id != target_wu.id for u in resolved_units):
                 resolved_units.append(target_wu)
@@ -3212,7 +3043,7 @@ class SessionRunnerService:
     async def _execute_dag_nodes(
         self,
         task: Task,
-        dag_nodes: Sequence[DagNode],
+        dag_units: Sequence[WorkUnit],
         *,
         stage_history: list[str],
         fast_path_ids: set[str] | None = None,
@@ -3222,195 +3053,32 @@ class SessionRunnerService:
         interaction_callback: InteractionCallback | None = None,
         allow_recovery: bool = True,
     ) -> tuple[list[PipelineRunResult], str]:
-        """Execute DAG nodes in topological order, parallelizing independent ready nodes."""
-        if not dag_nodes:
-            return [], ""
+        """Execute unified WorkUnit DAG in topological order via work_unit_executor."""
 
-        try:
-            ordered_nodes = validate_dag(dag_nodes)
-        except DagValidationError:
-            ordered_nodes = list(dag_nodes)
-
-        existing_wus = await self._storage.list_work_units(task.id)
-        completed_node_ids = {
-            w.dag_node_id
-            for w in existing_wus
-            if w.dag_node_id and w.status == "COMPLETED"
-        }
-        completed_keys: set[str] = {
-            n.node_key for n in ordered_nodes if n.id in completed_node_ids
-        }
-        active_keys: set[str] = set()
-        failed_keys: set[str] = set()
-
-        parallel = task.mode == "multi"
-        if parallel:
-            wt_kwargs: dict[str, Any] = {}
-            if use_worktree is False:
-                wt_kwargs["use_worktree"] = False
-            await self._worktree.ensure_worktree(task.id, **wt_kwargs)
-
-        max_sub = max(1, self._config.concurrency.max_concurrent_subagents_per_task)
-        sem = asyncio.Semaphore(max_sub) if parallel else None
-
-        outcomes: list[PipelineRunResult] = []
-        summaries: list[str] = []
-
-        async def _run_node(node: DagNode) -> tuple[DagNode, list[WorkUnit], list[str], bool, str]:
-            all_wus_now = await self._storage.list_work_units(task.id)
-            wu = next(
-                (
-                    w
-                    for w in reversed(all_wus_now)
-                    if w.dag_node_id == node.id and w.status == "PENDING"
-                ),
-                None,
+        async def _run_one(wu: WorkUnit) -> tuple[list[WorkUnit], list[str], bool, str]:
+            return await self._run_work_unit_with_recovery(
+                task,
+                wu,
+                model_override=model_override,
+                use_worktree=use_worktree,
+                event_callback=event_callback,
+                interaction_callback=interaction_callback,
+                finalize=False,
+                allow_escalation=allow_recovery,
             )
-            if wu is None:
-                attempt_num = (
-                    max((w.attempt for w in all_wus_now if w.dag_node_id == node.id), default=0) + 1
-                )
-                wu = WorkUnit(
-                    id=new_id("wu"),
-                    task_id=task.id,
-                    title=node.title,
-                    domain=node.domain,
-                    target=node.target,
-                    pipeline_template=node.pipeline_template
-                    or self._config.resolve_template_for_domain(node.domain).name,
-                    complexity=node.complexity or "simple",
-                    skills=list(node.skills),
-                    prompt=node.prompt or task.prompt,
-                    dag_node_id=node.id,
-                    attempt=attempt_num,
-                    kind="execution",
-                )
-                await self._storage.upsert_work_unit(wu)
-                await self._emit_work_unit_event(
-                    task.id,
-                    wu,
-                    "WORK_UNIT_DISPATCHED",
-                    f"[{wu.id}] Dispatched DAG node '{node.node_key}' ({node.domain}/{node.target or 'general'})",
-                    event_callback=event_callback,
-                )
-            elif fast_path_ids and wu.id in fast_path_ids and event_callback is not None:
-                event_callback(
-                    "route",
-                    {
-                        "mode": "fast_path",
-                        "domain": wu.domain,
-                        "pipeline_template": wu.pipeline_template,
-                        "skills": wu.skills,
-                    },
-                )
 
-            node.status = "RUNNING"
-            node.active_work_unit_id = wu.id
-            node.updated_at = utcnow_iso()
-            await self._storage.upsert_dag_node(node)
-
-            if sem is not None:
-                async with sem:
-                    wus, hist, ok, node_summary = await self._run_work_unit_with_recovery(
-                        task,
-                        wu,
-                        model_override=model_override,
-                        use_worktree=use_worktree,
-                        event_callback=event_callback,
-                        interaction_callback=interaction_callback,
-                        finalize=False,
-                        allow_escalation=allow_recovery,
-                    )
-            else:
-                wus, hist, ok, node_summary = await self._run_work_unit_with_recovery(
-                    task,
-                    wu,
-                    model_override=model_override,
-                    use_worktree=use_worktree,
-                    event_callback=event_callback,
-                    interaction_callback=interaction_callback,
-                    finalize=False,
-                    allow_escalation=allow_recovery,
-                )
-            return node, wus, hist, ok, node_summary
-
-        running_tasks: dict[asyncio.Task[Any], DagNode] = {}
-        try:
-            while True:
-                if task.status in {
-                    TaskStatus.PAUSED_BUDGET,
-                    TaskStatus.PAUSED,
-                    TaskStatus.CANCELLED,
-                }:
-                    break
-
-                ready_nodes = compute_ready_nodes(
-                    ordered_nodes,
-                    completed_keys=completed_keys,
-                    active_keys=active_keys,
-                    failed_keys=failed_keys,
-                )
-                def _record_node_result(
-                    res_tuple: tuple[DagNode, list[WorkUnit], list[str], bool, str],
-                ) -> None:
-                    n_obj, wus, hist, ok, node_summary = res_tuple
-                    active_keys.discard(n_obj.node_key)
-                    stage_history.extend(f"{n_obj.domain}:{s}" for s in hist)
-                    final_wu = wus[-1]
-                    outcomes.append(
-                        PipelineRunResult(
-                            completed=ok,
-                            work_unit=final_wu,
-                            escalated_to_tech_lead=(final_wu.status == WorkUnitStatus.ESCALATED),
-                            escalation_reason=final_wu.summary if not ok else "",
-                            stage_history=hist,
-                        )
-                    )
-                    if node_summary:
-                        label = f"{n_obj.domain}/{n_obj.target}" if n_obj.target else n_obj.domain
-                        summaries.append(f"[{label}] {node_summary}")
-                    if ok:
-                        completed_keys.add(n_obj.node_key)
-                    else:
-                        failed_keys.add(n_obj.node_key)
-
-                if parallel:
-                    for node in ready_nodes:
-                        active_keys.add(node.node_key)
-                        t = asyncio.create_task(_run_node(node))
-                        running_tasks[t] = node
-                    if not running_tasks:
-                        break
-                    done, _ = await asyncio.wait(
-                        running_tasks.keys(), return_when=asyncio.FIRST_COMPLETED
-                    )
-                    done_list = list(done)
-                else:
-                    if not ready_nodes:
-                        break
-                    node = ready_nodes[0]
-                    active_keys.add(node.node_key)
-                    _record_node_result(await _run_node(node))
-                    continue
-
-                for finished in done_list:
-                    running_tasks.pop(finished, None)
-                    _record_node_result(await finished)
-        finally:
-            for pending_task in running_tasks:
-                if not pending_task.done():
-                    pending_task.cancel()
-
-        # Mark any downstream nodes blocked by failed upstream nodes
-        if failed_keys:
-            blocked_keys = compute_blocked_downstream(ordered_nodes, failed_keys=failed_keys)
-            for node in ordered_nodes:
-                if node.node_key in blocked_keys and node.status not in {"COMPLETED", "FAILED", "ESCALATED"}:
-                    node.status = "BLOCKED"
-                    node.updated_at = utcnow_iso()
-                    await self._storage.upsert_dag_node(node)
-
-        return outcomes, "\n".join(s for s in summaries if s)
+        return await execute_work_unit_dag(
+            task,
+            dag_units,
+            storage=self._storage,
+            worktree=self._worktree,
+            config=self._config,
+            run_unit=_run_one,
+            stage_history=stage_history,
+            fast_path_ids=fast_path_ids,
+            use_worktree=use_worktree,
+            event_callback=event_callback,
+        )
 
     async def _execute_swarm_path(
         self,
@@ -3436,10 +3104,29 @@ class SessionRunnerService:
                 },
             )
 
-        existing = await self._storage.list_work_units(task.id)
-        queued_units: list[WorkUnit] = [
-            wu for wu in existing if wu.status not in {"COMPLETED", "FAILED", "ESCALATED"}
-        ]
+        # Pre-turn hygiene: remove stale .git/index.lock and reconcile persisted WorkUnit state.
+        if task.worktree_path:
+            clean_stale_git_locks(task.worktree_path)
+        entry_snap = await reconcile_session(
+            task.id,
+            storage=self._storage,
+            worktree=self._worktree,
+            config=self._config,
+            active_task_ids={task.id},
+            inspect_git=False,
+            persist=False,
+        )
+        existing = [v.work_unit for v in entry_snap.work_units] if entry_snap is not None else await self._storage.list_work_units(task.id)
+        initial_runnable: list[WorkUnit] = (
+            list(entry_snap.runnable_work_units)
+            if entry_snap is not None
+            else [
+                wu
+                for wu in existing
+                if normalize_work_unit_status(wu.status)
+                in {WorkUnitStatus.PENDING, WorkUnitStatus.PAUSED}
+            ]
+        )
         fast_path_ids: set[str] = set()
         lead_text = ""
         stage_history: list[str] = []
@@ -3447,6 +3134,16 @@ class SessionRunnerService:
         coordinator_report: dict[str, Any] = {}
         on_status = self._make_status_callback(task.id)
         on_resolve = self._make_resolve_callback(
+            task,
+            resolved_units=resolved_this_turn,
+            event_callback=event_callback,
+        )
+        on_skip_wu = self._make_skip_work_unit_callback(
+            task,
+            resolved_units=resolved_this_turn,
+            event_callback=event_callback,
+        )
+        on_cancel_wu = self._make_cancel_work_unit_callback(
             task,
             resolved_units=resolved_this_turn,
             event_callback=event_callback,
@@ -3468,16 +3165,17 @@ class SessionRunnerService:
             create_pr_callback=on_create_pr,
         )
 
-        # On a fresh turn (no pending paused WorkUnits waiting to resume), let the unified
+        # On a fresh turn (no runnable WorkUnits waiting to resume), let the unified
         # Orchestrator converse, research, plan, and dispatch single/batched WorkUnits or a DAG.
         in_turn = bool(self._config.pipeline.in_turn_orchestration)
         scope_locks: dict[tuple[str, str], asyncio.Lock] = {}
         executed_in_turn_ids: set[str] = set()
         in_turn_outcomes: list[PipelineRunResult] = []
-        in_turn_dag_node_ids: set[str] = set()
-        submitted_dag_nodes: list[DagNode] = []
-        if not queued_units or is_follow_up:
-            dispatched_this_turn: list[WorkUnit] = []
+        submitted_dag_units: list[WorkUnit] = []
+        dispatched_this_turn: list[WorkUnit] = []
+        orchestrator_ran = False
+        if not initial_runnable or is_follow_up:
+            orchestrator_ran = True
             turn_prompt_str = turn_prompt or ""
             is_plan_qa_turn = turn_prompt_str.lstrip().startswith(PLAN_QA_PREFIX)
 
@@ -3496,7 +3194,11 @@ class SessionRunnerService:
             ):
                 task.plan_approved = True
                 task.updated_at = utcnow_iso()
-                await self._storage.upsert_task(task)
+                await self._storage.patch_task(
+                    task.id,
+                    plan_approved=True,
+                    updated_at=task.updated_at,
+                )
             require_plan_approval = (
                 bool(task.plan_mode)
                 and not task.plan_approved
@@ -3557,7 +3259,12 @@ class SessionRunnerService:
                             task.plan_markdown = captured
                         task.plan_approved = False
                         task.updated_at = utcnow_iso()
-                        await self._storage.upsert_task(task)
+                        await self._storage.patch_task(
+                            task.id,
+                            plan_markdown=task.plan_markdown,
+                            plan_approved=False,
+                            updated_at=task.updated_at,
+                        )
 
                     answers = await interaction_callback(questions)
                     is_qa_answer = any(
@@ -3581,12 +3288,20 @@ class SessionRunnerService:
                         plan_state["saw_qa"] = False
                         task.plan_approved = True
                         task.updated_at = utcnow_iso()
-                        await self._storage.upsert_task(task)
+                        await self._storage.patch_task(
+                            task.id,
+                            plan_approved=True,
+                            updated_at=task.updated_at,
+                        )
                     else:
                         plan_state["saw_qa"] = False
                         task.plan_approved = False
                         task.updated_at = utcnow_iso()
-                        await self._storage.upsert_task(task)
+                        await self._storage.patch_task(
+                            task.id,
+                            plan_approved=False,
+                            updated_at=task.updated_at,
+                        )
                     return answers
 
                 turn_interaction = _plan_aware_interaction
@@ -3630,7 +3345,7 @@ class SessionRunnerService:
             )
             on_submit_dag = self._make_submit_dag_callback(
                 task,
-                submitted_dag_nodes,
+                submitted_dag_units,
                 default_complexity=route.complexity,
                 default_skills=route.skills,
                 plan_state=plan_state,
@@ -3638,7 +3353,6 @@ class SessionRunnerService:
                 in_turn=in_turn,
                 fast_path_ids=fast_path_ids,
                 executed_in_turn_ids=executed_in_turn_ids,
-                in_turn_dag_node_ids=in_turn_dag_node_ids,
                 in_turn_outcomes=in_turn_outcomes,
                 stage_history=stage_history,
                 model_override=model_override,
@@ -3704,6 +3418,8 @@ class SessionRunnerService:
                 retry_work_unit_callback=on_retry,
                 replace_work_unit_callback=on_replace,
                 resolve_callback=on_resolve,
+                skip_work_unit_callback=on_skip_wu,
+                cancel_work_unit_callback=on_cancel_wu,
                 commit_verified_callback=on_commit_verified,
                 status_callback=on_status,
                 complete_session_callback=on_complete_session,
@@ -3724,37 +3440,40 @@ class SessionRunnerService:
                     else existing
                 )
                 return wus_now, stage_history, False, lead_text
-            if not dispatched_this_turn and not submitted_dag_nodes and not queued_units:
-                refreshed = await self._storage.list_work_units(task.id)
+
+            # Reconcile persisted WorkUnits after the orchestrator turn (single source of truth).
+            post_snap = await reconcile_session(
+                task.id,
+                storage=self._storage,
+                worktree=self._worktree,
+                config=self._config,
+                active_task_ids={task.id},
+                inspect_git=False,
+                persist=False,
+            )
+            post_wus = (
+                [v.work_unit for v in post_snap.work_units]
+                if post_snap is not None
+                else await self._storage.list_work_units(task.id)
+            )
+            post_runnable = list(post_snap.runnable_work_units) if post_snap is not None else []
+            had_turn_work = bool(
+                dispatched_this_turn
+                or submitted_dag_units
+                or in_turn_outcomes
+                or resolved_this_turn
+            )
+
+            # Conversational / planning / pure-resolution turn (zero runnable WorkUnits left).
+            if not had_turn_work and not post_runnable:
                 summary = (
                     lead_text.strip()
                     or str(coordinator_report.get("summary") or "").strip()
                     or "Session turn completed."
                 )
-                if resolved_this_turn and refreshed:
-                    wt_status = await self._get_worktree_dirty_summary(task.id)
-                    ledger = format_work_unit_ledger(refreshed, worktree_status=wt_status)
-                    summary = f"{summary}\n\n{ledger}"
-                    synth_outcomes = _effective_work_unit_outcomes(refreshed)
-                    all_ok = all(o.completed for o in synth_outcomes)
-                    await self._finalize_task_status(
-                        task,
-                        synth_outcomes,
-                        summary,
-                        coordinator_report=coordinator_report or None,
-                        halted_reasons=halted_reasons,
-                    )
-                    return refreshed, stage_history, all_ok, summary
-                # Conversational / planning turn without WorkUnit execution (or halted before dispatch).
-                if (
-                    plan_state is not None
-                    and not plan_state.get("approved", False)
-                    and not halted_reasons
-                    and task.status not in {TaskStatus.PAUSED_BUDGET, TaskStatus.PAUSED, TaskStatus.CANCELLED}
-                ):
+                if plan_state is not None and not plan_state.get("approved", False) and not halted_reasons and task.status not in {TaskStatus.PAUSED_BUDGET, TaskStatus.PAUSED, TaskStatus.CANCELLED}:
                     is_qa_context = is_plan_qa_turn or bool(plan_state.get("saw_qa"))
                     if is_qa_context and (task.plan_markdown or "").strip():
-                        # Preserve the active plan untouched when answering a Q&A turn in chat.
                         task.plan_approved = False
                     elif not is_qa_context:
                         captured_plan = summary.split("### WorkUnit Status Ledger", 1)[0].strip()
@@ -3764,27 +3483,25 @@ class SessionRunnerService:
                         task.review_summary = summary[:1000]
                     else:
                         task.plan_approved = False
-                    plan_q_text = (
-                        "Review the proposed plan above. Approve to start implementation, "
-                        "or reply with requested changes."
-                    )
-                    plan_questions = [
-                        {
-                            "question": plan_q_text,
-                            "options": [
-                                {"id": "approve", "text": "Approve plan and start implementation"},
-                                {"id": "revise", "text": "Revise plan"},
-                            ],
-                            "is_multi_select": False,
-                        }
-                    ]
+                    plan_q_text, plan_questions = build_plan_approval_prompt()
                     task.status = TaskStatus.WAITING_FOR_INPUT
                     task.pending_question = plan_q_text
+                    task.pending_interaction = {"questions": plan_questions, "plan_approval": True}
                     if not (is_qa_context and (task.plan_markdown or "").strip()):
                         task.review_summary = summary[:1000]
                     task.error_message = None
                     task.updated_at = utcnow_iso()
-                    await self._storage.upsert_task(task)
+                    await self._storage.patch_task(
+                        task.id,
+                        status=TaskStatus.WAITING_FOR_INPUT,
+                        plan_markdown=task.plan_markdown,
+                        plan_approved=False,
+                        pending_question=plan_q_text,
+                        pending_interaction=task.pending_interaction,
+                        review_summary=task.review_summary,
+                        error_message=None,
+                        updated_at=task.updated_at,
+                    )
                     await self._storage.append_event(
                         TaskEvent(
                             id=new_id("evt"),
@@ -3800,86 +3517,97 @@ class SessionRunnerService:
                             "TASK_WAITING_FOR_INPUT",
                             {"content": plan_q_text, "questions": plan_questions},
                         )
-                    return refreshed, stage_history, True, summary
+                    return post_wus, stage_history, True, summary
                 await self._finalize_task_status(
                     task,
-                    [],
+                    _effective_work_unit_outcomes(post_wus) if post_wus else [],
                     summary,
                     coordinator_report=coordinator_report or None,
                     halted_reasons=halted_reasons,
                 )
-                turn_ok = task.status not in {TaskStatus.BLOCKED, TaskStatus.FAILED}
-                return refreshed, stage_history, turn_ok, summary
-            queued_units.extend(
-                w for w in dispatched_this_turn if w.id not in executed_in_turn_ids
-            )
+                turn_ok = task.status not in {TaskStatus.FAILED} and not halted_reasons
+                return post_wus, stage_history, turn_ok, summary
         else:
             stage_history.append("orchestrator_turn")
 
-        all_wus_after_turn = await self._storage.list_work_units(task.id)
-        terminal_wu_ids = {
-            w.id
-            for w in all_wus_after_turn
-            if w.status in {"COMPLETED", "FAILED", "ESCALATED"}
-        }
-        queued_units = [w for w in queued_units if w.id not in terminal_wu_ids]
-        completed_node_ids = {
-            w.dag_node_id
-            for w in all_wus_after_turn
-            if w.dag_node_id and w.status == "COMPLETED"
-        }
-        all_dag_nodes = await self._storage.list_dag_nodes(task.id)
-        pending_dag_nodes = [
-            n
-            for n in all_dag_nodes
-            if n.id not in in_turn_dag_node_ids
-            and n.id not in completed_node_ids
-            and n.status in {"PENDING", "RUNNING"}
+        # Post-turn execution strictly reads from reconciled DB state (never stale pre-turn lists).
+        # Hard invariant: when in-turn orchestration ran and either complete_session() was called
+        # or zero runnable WorkUnits remain in SQLite, NEVER execute anything post-turn.
+        snap_after = await reconcile_session(
+            task.id,
+            storage=self._storage,
+            worktree=self._worktree,
+            config=self._config,
+            active_task_ids={task.id},
+            inspect_git=False,
+            persist=False,
+        )
+        all_wus_after_turn = (
+            [v.work_unit for v in snap_after.work_units]
+            if snap_after is not None
+            else await self._storage.list_work_units(task.id)
+        )
+        runnable_after_turn = (
+            list(snap_after.runnable_work_units) if snap_after is not None else []
+        )
+        unexecuted_runnable = [
+            w for w in runnable_after_turn if w.id not in executed_in_turn_ids
         ]
-        if (
-            in_turn
-            and not queued_units
-            and not pending_dag_nodes
-            and (in_turn_outcomes or resolved_this_turn)
-        ):
-            outcomes = list(in_turn_outcomes) or _effective_work_unit_outcomes(all_wus_after_turn)
-            base_summary_batch = lead_text.strip()
-        elif all_dag_nodes and (
-            (not in_turn and submitted_dag_nodes)
-            or bool(pending_dag_nodes)
-        ):
-            runnable_nodes = [
-                n for n in all_dag_nodes if n.status not in {"FAILED", "ESCALATED", "BLOCKED"}
-            ]
-            outcomes, base_summary_batch = await self._execute_dag_nodes(
-                task,
-                runnable_nodes,
-                stage_history=stage_history,
-                fast_path_ids=fast_path_ids,
-                model_override=model_override,
-                use_worktree=use_worktree,
-                event_callback=event_callback,
-                interaction_callback=interaction_callback,
-            )
-        else:
-            outcomes, base_summary_batch = await self._execute_work_unit_batch(
-                task,
-                queued_units,
-                stage_history=stage_history,
-                fast_path_ids=fast_path_ids,
-                model_override=model_override,
-                use_worktree=use_worktree,
-                event_callback=event_callback,
-                interaction_callback=interaction_callback,
-                allow_recovery=True,
-            )
 
-        all_work_units = await self._storage.list_work_units(task.id)
-        all_dag_nodes = await self._storage.list_dag_nodes(task.id)
-        if all_dag_nodes:
-            all_completed = len(_incomplete_dag_nodes(all_dag_nodes, all_work_units)) == 0
+        if in_turn and orchestrator_ran and (
+            bool(coordinator_report.get("summary"))
+            or not unexecuted_runnable
+        ):
+            outcomes = _effective_work_unit_outcomes(all_wus_after_turn)
+            base_summary_batch = lead_text.strip()
+        elif unexecuted_runnable:
+            has_dag_edges = any(bool(w.depends_on) for w in all_wus_after_turn)
+            if has_dag_edges:
+                outcomes, base_summary_batch = await self._execute_dag_nodes(
+                    task,
+                    all_wus_after_turn,
+                    stage_history=stage_history,
+                    fast_path_ids=fast_path_ids,
+                    model_override=model_override,
+                    use_worktree=use_worktree,
+                    event_callback=event_callback,
+                    interaction_callback=interaction_callback,
+                )
+            else:
+                outcomes, base_summary_batch = await self._execute_work_unit_batch(
+                    task,
+                    unexecuted_runnable,
+                    stage_history=stage_history,
+                    fast_path_ids=fast_path_ids,
+                    model_override=model_override,
+                    use_worktree=use_worktree,
+                    event_callback=event_callback,
+                    interaction_callback=interaction_callback,
+                    allow_recovery=True,
+                )
         else:
-            all_completed = bool(outcomes) and all(o.completed for o in outcomes)
+            outcomes = _effective_work_unit_outcomes(all_wus_after_turn)
+            base_summary_batch = lead_text.strip()
+
+        final_snap = await reconcile_session(
+            task.id,
+            storage=self._storage,
+            worktree=self._worktree,
+            config=self._config,
+            active_task_ids={task.id},
+            inspect_git=False,
+            persist=False,
+        )
+        all_work_units = (
+            [v.work_unit for v in final_snap.work_units]
+            if final_snap is not None
+            else await self._storage.list_work_units(task.id)
+        )
+        all_completed = (
+            final_snap.all_work_units_terminal
+            if final_snap is not None and final_snap.work_units
+            else (bool(outcomes) and all(o.completed for o in outcomes))
+        )
         base_summary = (
             (coordinator_report.get("summary") or "").strip()
             or base_summary_batch
@@ -3888,7 +3616,11 @@ class SessionRunnerService:
         ledger_report = ""
         if all_work_units and task.status != TaskStatus.PAUSED_BUDGET:
             wt_status = await self._get_worktree_dirty_summary(task.id)
-            ledger_report = format_work_unit_ledger(all_work_units, worktree_status=wt_status)
+            ledger_report = (
+                format_snapshot_ledger(final_snap, worktree_status=wt_status)
+                if final_snap is not None
+                else format_work_unit_ledger(all_work_units, worktree_status=wt_status)
+            )
             combined_summary = f"{base_summary}\n\n{ledger_report}"
         else:
             combined_summary = base_summary
@@ -3966,6 +3698,8 @@ class SessionRunnerService:
         replace_work_unit_callback: Any = None,
         escalate_callback: Any = None,
         resolve_callback: Any = None,
+        skip_work_unit_callback: Any = None,
+        cancel_work_unit_callback: Any = None,
         commit_verified_callback: Any = None,
         status_callback: Any = None,
         complete_session_callback: Any = None,
@@ -3993,7 +3727,11 @@ class SessionRunnerService:
         if not task.worktree_path:
             task.worktree_path = wt_info.root_path
             task.branch_name = wt_info.branch_name
-            await self._storage.upsert_task(task)
+            await self._storage.patch_task(
+                task.id,
+                worktree_path=wt_info.root_path,
+                branch_name=wt_info.branch_name,
+            )
         if event_callback is not None:
             event_callback(
                 "STAGE_STARTED",
@@ -4012,6 +3750,8 @@ class SessionRunnerService:
                 replace_work_unit_callback=replace_work_unit_callback,
                 escalate_callback=escalate_callback,
                 resolve_callback=resolve_callback,
+                skip_work_unit_callback=skip_work_unit_callback,
+                cancel_work_unit_callback=cancel_work_unit_callback,
                 commit_verified_callback=commit_verified_callback,
                 status_callback=status_callback,
                 complete_session_callback=complete_session_callback,
@@ -4092,24 +3832,74 @@ class SessionRunnerService:
             stage_span.set_attribute("wintermute.role", role.value)
             stage_span.set_attribute("wintermute.domain", domain)
             stage_t0 = time.perf_counter()
-            turn = await self._harness.run_stage_turn(
-                task=task,
-                work_unit=work_unit,
-                role=role,
-                prompt=prompt,
-                tools=tools,
-                worktree_path=wt_info.root_path,
-                read_only=role_cfg.read_only,
-                budget_scope=effective_budget_scope,
-                model_override=model_override,
-                thinking_level_override=thinking_level_override,
-                conversation_id=conversation_id,
-                interaction_callback=interaction_callback,
-                event_callback=event_callback,
-                subagent_tools=subagent_tools,
-                env_overrides=wt_env,
-                attachments=attachments,
-            )
+            try:
+                turn = await self._harness.run_stage_turn(
+                    task=task,
+                    work_unit=work_unit,
+                    role=role,
+                    prompt=prompt,
+                    tools=tools,
+                    worktree_path=wt_info.root_path,
+                    read_only=role_cfg.read_only,
+                    budget_scope=effective_budget_scope,
+                    model_override=model_override,
+                    thinking_level_override=thinking_level_override,
+                    conversation_id=conversation_id,
+                    interaction_callback=interaction_callback,
+                    event_callback=event_callback,
+                    subagent_tools=subagent_tools,
+                    env_overrides=wt_env,
+                    attachments=attachments,
+                )
+            except Exception as exc:
+                err_low = str(exc).lower()
+                is_stale_conv = bool(
+                    conversation_id
+                    and persist_conversation_id
+                    and "conversation" in err_low
+                    and any(
+                        tok in err_low
+                        for tok in ("not found", "expired", "invalid", "unknown", "closed")
+                    )
+                )
+                if not is_stale_conv:
+                    raise
+                fresh_conv_id = new_conversation_id()
+                task.conversation_id = fresh_conv_id
+                await self._storage.patch_task(task.id, conversation_id=fresh_conv_id)
+                snap = await reconcile_session(
+                    task.id,
+                    storage=self._storage,
+                    worktree=self._worktree,
+                    config=self._config,
+                    active_task_ids={task.id},
+                    inspect_git=False,
+                    persist=False,
+                )
+                seeded_prompt = prompt
+                if snap is not None:
+                    seeded_prompt = (
+                        f"[Recovered session context after conversation rotation]\n"
+                        f"{format_snapshot_ledger(snap)}\n\n{prompt}"
+                    )
+                turn = await self._harness.run_stage_turn(
+                    task=task,
+                    work_unit=work_unit,
+                    role=role,
+                    prompt=seeded_prompt,
+                    tools=tools,
+                    worktree_path=wt_info.root_path,
+                    read_only=role_cfg.read_only,
+                    budget_scope=BudgetScope.LIFETIME,
+                    model_override=model_override,
+                    thinking_level_override=thinking_level_override,
+                    conversation_id=fresh_conv_id,
+                    interaction_callback=interaction_callback,
+                    event_callback=event_callback,
+                    subagent_tools=subagent_tools,
+                    env_overrides=wt_env,
+                    attachments=attachments,
+                )
             wintermute_metrics.record_stage(
                 stage=stage_name,
                 kind="orchestrator",
@@ -4123,7 +3913,7 @@ class SessionRunnerService:
             and turn.conversation_id != task.conversation_id
         ):
             task.conversation_id = turn.conversation_id
-            await self._storage.upsert_task(task)
+            await self._storage.patch_task(task.id, conversation_id=turn.conversation_id)
         entry, _ = await self._cost_controller.record_turn_usage(
             task=task,
             role=role,
@@ -4189,6 +3979,8 @@ class SessionRunnerService:
         retry_work_unit_callback: Any = None,
         replace_work_unit_callback: Any = None,
         resolve_callback: Any = None,
+        skip_work_unit_callback: Any = None,
+        cancel_work_unit_callback: Any = None,
         commit_verified_callback: Any = None,
         status_callback: Any = None,
         complete_session_callback: Any = None,
@@ -4206,7 +3998,7 @@ class SessionRunnerService:
         if not verdict.allowed:
             if self._config.cost.policy.pause_on_budget_exceeded:
                 task.status = TaskStatus.PAUSED_BUDGET
-                await self._storage.upsert_task(task)
+                await self._storage.patch_task(task.id, status=TaskStatus.PAUSED_BUDGET)
             return verdict.reason
 
         msg = (turn_prompt or task.prompt).strip()
@@ -4302,6 +4094,8 @@ class SessionRunnerService:
             retry_work_unit_callback=retry_work_unit_callback,
             replace_work_unit_callback=replace_work_unit_callback,
             resolve_callback=resolve_callback,
+            skip_work_unit_callback=skip_work_unit_callback,
+            cancel_work_unit_callback=cancel_work_unit_callback,
             commit_verified_callback=commit_verified_callback,
             status_callback=status_callback,
             complete_session_callback=complete_session_callback,
@@ -4318,16 +4112,8 @@ class SessionRunnerService:
         )
 
     async def _next_attempt_for_work_unit(self, task_id: str, work_unit: WorkUnit) -> int:
-        if work_unit.dag_node_id:
-            all_wus = await self._storage.list_work_units(task_id)
-            return (
-                max(
-                    (w.attempt for w in all_wus if w.dag_node_id == work_unit.dag_node_id),
-                    default=work_unit.attempt,
-                )
-                + 1
-            )
-        return work_unit.attempt + 1
+        del task_id
+        return int(work_unit.attempt or 1) + 1
 
     async def _execute_recovery_in_turn(
         self,
@@ -4370,13 +4156,11 @@ class SessionRunnerService:
                 escalation_reason=final_wu.summary if not ok else "",
                 stage_history=hist,
             )
-            superseded_ids = {wu.replaces_work_unit_id} if wu.replaces_work_unit_id else set()
             replaced_idx = next(
                 (
                     idx
                     for idx, prev in enumerate(in_turn_outcomes)
-                    if prev.work_unit.id in superseded_ids
-                    or (wu.dag_node_id and prev.work_unit.dag_node_id == wu.dag_node_id)
+                    if prev.work_unit.id == wu.id
                 ),
                 None,
             )
@@ -4454,7 +4238,7 @@ class SessionRunnerService:
                     + (f" ({focus})" if focus else ""),
                     metadata={
                         "work_unit_id": target_wu.id,
-                        "dag_node_id": target_wu.dag_node_id,
+                        "key": target_wu.key,
                         "focus": focus,
                     },
                 )
@@ -4464,7 +4248,7 @@ class SessionRunnerService:
                     "TROUBLESHOOTER_DISPATCHED",
                     {
                         "work_unit_id": target_wu.id,
-                        "dag_node_id": target_wu.dag_node_id,
+                        "key": target_wu.key,
                         "focus": focus,
                     },
                 )
@@ -4511,7 +4295,7 @@ class SessionRunnerService:
                     content=f"[{target_wu.id}] Troubleshooter finished: {ts_result[:240]}",
                     metadata={
                         "work_unit_id": target_wu.id,
-                        "dag_node_id": target_wu.dag_node_id,
+                        "key": target_wu.key,
                     },
                 )
             )
@@ -4520,7 +4304,7 @@ class SessionRunnerService:
                     "TROUBLESHOOTER_COMPLETED",
                     {
                         "work_unit_id": target_wu.id,
-                        "dag_node_id": target_wu.dag_node_id,
+                        "key": target_wu.key,
                         "content": ts_result[:240],
                     },
                 )
@@ -4567,43 +4351,21 @@ class SessionRunnerService:
             if err_msg or target_wu is None:
                 return err_msg or "No WorkUnits available to retry in this session."
 
-            next_attempt = await self._next_attempt_for_work_unit(task.id, target_wu)
             clean_guidance = guidance.strip()
             new_prompt = target_wu.prompt
             if clean_guidance and clean_guidance not in new_prompt:
                 new_prompt = f"{new_prompt}\n\nRetry guidance: {clean_guidance}"
-            retry_wu = WorkUnit(
-                id=new_id("wu"),
-                task_id=task.id,
-                title=target_wu.title,
-                domain=target_wu.domain,
-                target=target_wu.target,
-                pipeline_template=target_wu.pipeline_template,
-                complexity=target_wu.complexity,
-                skills=list(target_wu.skills),
+            retry_wu, _ = await self._storage.retry_work_unit_in_place(
+                target_wu.id,
                 prompt=new_prompt,
-                current_stage_idx=0 if from_start else target_wu.current_stage_idx,
-                current_stage_name="" if from_start else target_wu.current_stage_name,
-                gate_attempts={},
-                last_file_modified_at=0.0 if from_start else target_wu.last_file_modified_at,
-                last_gate_passed_at=0.0 if from_start else target_wu.last_gate_passed_at,
-                commit_sha=None,
-                status=WorkUnitStatus.PENDING,
-                summary="",
-                dag_node_id=target_wu.dag_node_id,
-                attempt=next_attempt,
-                kind="retry",
-                replaces_work_unit_id=target_wu.id,
+                from_start=bool(from_start),
+                archive_summary=target_wu.summary,
             )
-            await self._storage.upsert_work_unit(retry_wu)
-            if target_wu.dag_node_id:
-                await self._set_dag_node_pending(target_wu.dag_node_id, retry_wu.id)
             await self._emit_work_unit_event(
                 task.id,
                 retry_wu,
                 "WORK_UNIT_RETRY_SCHEDULED",
-                f"[{retry_wu.id}] Scheduled retry attempt #{next_attempt} on DAG node "
-                f"{target_wu.dag_node_id or '-'} (replaces {target_wu.id})",
+                f"[{retry_wu.id}] Scheduled in-place retry attempt #{retry_wu.attempt} ({retry_wu.key or retry_wu.id})",
                 event_callback=event_callback,
             )
             if recovery_units is not None:
@@ -4622,8 +4384,8 @@ class SessionRunnerService:
                     event_callback=event_callback,
                 )
             return (
-                f"Scheduled retry WorkUnit {retry_wu.id} (attempt #{next_attempt}, "
-                f"from_start={bool(from_start)}) on DAG node {target_wu.dag_node_id or 'standalone'}."
+                f"Scheduled in-place retry for WorkUnit {retry_wu.id} (attempt #{retry_wu.attempt}, "
+                f"from_start={bool(from_start)})."
             )
 
         return _on_retry_work_unit
@@ -4673,32 +4435,21 @@ class SessionRunnerService:
             if err_msg or target_wu is None:
                 return err_msg or "No WorkUnits available to replace in this session."
 
-            next_attempt = await self._next_attempt_for_work_unit(task.id, target_wu)
-            rep_wu = WorkUnit(
-                id=new_id("wu"),
-                task_id=task.id,
-                title=(title or "").strip() or target_wu.title,
-                domain=target_wu.domain,
-                target=target_wu.target,
-                pipeline_template=(pipeline_template or "").strip() or target_wu.pipeline_template,
-                complexity=(complexity or "").strip() or target_wu.complexity,
-                skills=list(skills) if skills is not None else list(target_wu.skills),
+            rep_wu, _ = await self._storage.retry_work_unit_in_place(
+                target_wu.id,
                 prompt=clean_prompt,
-                status=WorkUnitStatus.PENDING,
-                dag_node_id=target_wu.dag_node_id,
-                attempt=next_attempt,
-                kind="replacement",
-                replaces_work_unit_id=target_wu.id,
+                title=(title or "").strip() or None,
+                pipeline_template=(pipeline_template or "").strip() or None,
+                complexity=(complexity or "").strip() or None,
+                skills=list(skills) if skills is not None else None,
+                from_start=True,
+                archive_summary=target_wu.summary,
             )
-            await self._storage.upsert_work_unit(rep_wu)
-            if target_wu.dag_node_id:
-                await self._set_dag_node_pending(target_wu.dag_node_id, rep_wu.id)
             await self._emit_work_unit_event(
                 task.id,
                 rep_wu,
                 "WORK_UNIT_REPLACED",
-                f"[{rep_wu.id}] Replaced {target_wu.id} on DAG node "
-                f"{target_wu.dag_node_id or '-'} (attempt #{next_attempt})",
+                f"[{rep_wu.id}] Replaced prompt in-place (attempt #{rep_wu.attempt}, key={rep_wu.key or rep_wu.id})",
                 event_callback=event_callback,
             )
             if recovery_units is not None:
@@ -4717,8 +4468,7 @@ class SessionRunnerService:
                     event_callback=event_callback,
                 )
             return (
-                f"Replaced {target_wu.id} with {rep_wu.id} (attempt #{next_attempt}) on DAG node "
-                f"{target_wu.dag_node_id or 'standalone'}."
+                f"Updated WorkUnit {rep_wu.id} in-place (attempt #{rep_wu.attempt}, key={rep_wu.key or rep_wu.id})."
             )
 
         return _on_replace_work_unit
@@ -4746,7 +4496,6 @@ class SessionRunnerService:
             default_complexity=work_unit.complexity,
             default_skills=work_unit.skills,
             event_callback=event_callback,
-            default_dag_node_id=work_unit.dag_node_id,
             default_domain=work_unit.domain,
             default_target=work_unit.target,
             replaces_work_unit_id=work_unit.id,
@@ -4793,7 +4542,7 @@ class SessionRunnerService:
 
         prompt = (
             f"WorkUnit '{work_unit.title}' ({work_unit.domain}, target={work_unit.target or 'none'}, "
-            f"dag_node={work_unit.dag_node_id or 'none'}, attempt={work_unit.attempt}) "
+            f"key={work_unit.key or work_unit.id}, attempt={work_unit.attempt}) "
             f"escalated from stage '{work_unit.current_stage_name}'.\n"
             f"Reason: {reason}\n\n"
             f"Decide the next step:\n"
@@ -4844,8 +4593,6 @@ class SessionRunnerService:
         halted_reasons: Sequence[dict[str, str]] = (),
     ) -> None:
         all_work_units = await self._storage.list_work_units(task.id)
-        all_dag_nodes = await self._storage.list_dag_nodes(task.id)
-        incomplete_nodes = _incomplete_dag_nodes(all_dag_nodes, all_work_units)
         is_worktree_session = bool(
             task.worktree_path
             and Path(task.worktree_path).resolve()
@@ -4853,6 +4600,8 @@ class SessionRunnerService:
         )
         git_check = _empty_git_check()
         push_results: list[dict[str, Any]] = []
+        pending_question: str | None = task.pending_question
+        pending_interaction: dict[str, Any] | None = task.pending_interaction
 
         if task.status in {
             TaskStatus.PAUSED_BUDGET,
@@ -4863,12 +4612,17 @@ class SessionRunnerService:
                 task.error_message = summary
         elif halted_reasons and not outcomes:
             # Orchestrator turn halted early (e.g. MAX_TOOL_CALLS_EXCEEDED) before dispatching work.
-            # Never silently mark as COMPLETED.
+            # Transition to WAITING_FOR_INPUT with a synthesized guidance prompt (never BLOCKED).
             halt_blockers = [
                 f"{h.get('role', 'agent')} halted ({h.get('stop_reason', 'UNKNOWN')})"
                 for h in halted_reasons
             ]
-            task.status = TaskStatus.BLOCKED
+            q_text, q_payload = build_guidance_question(halt_blockers)
+            task.status = TaskStatus.WAITING_FOR_INPUT
+            task.pending_question = q_text
+            task.pending_interaction = {"questions": q_payload}
+            pending_question = q_text
+            pending_interaction = task.pending_interaction
             task.review_summary = summary[:2000]
             task.error_message = (
                 "Execution halted before work could be dispatched: "
@@ -4905,10 +4659,8 @@ class SessionRunnerService:
                     has_committed_or_dirty = False
 
             blockers: list[str] = _non_push_git_blockers(git_check)
-            if outcomes or coordinator_report or all_dag_nodes:
-                blockers.extend(
-                    _collect_incomplete_blockers(incomplete_nodes, all_work_units)
-                )
+            if outcomes or coordinator_report or all_work_units:
+                blockers.extend(_collect_incomplete_blockers(all_work_units))
 
             persisted_prs = await self._load_and_backfill_session_prs(
                 task,
@@ -4919,33 +4671,57 @@ class SessionRunnerService:
             )
             awaiting_change_approval = False
 
-            if blockers and (outcomes or has_committed_or_dirty or coordinator_report or incomplete_nodes):
-                # Hard completion gate: never mark COMPLETED or READY_FOR_REVIEW while dirty files,
-                # unfinished WorkUnits, or incomplete DAG nodes remain.
-                task.status = TaskStatus.BLOCKED
+            if blockers and (outcomes or has_committed_or_dirty or coordinator_report or all_work_units):
+                # Hard completion gate: never mark COMPLETED or READY_FOR_REVIEW while dirty files
+                # or unfinished WorkUnits remain. Ask operator for guidance via WAITING_FOR_INPUT.
+                escalated = [
+                    w
+                    for w in all_work_units
+                    if normalize_work_unit_status(w.status) == WorkUnitStatus.ESCALATED
+                ]
+                q_text, q_payload = build_guidance_question(
+                    blockers, escalated_units=escalated
+                )
+                task.status = TaskStatus.WAITING_FOR_INPUT
+                task.pending_question = q_text
+                task.pending_interaction = {"questions": q_payload}
+                pending_question = q_text
+                pending_interaction = task.pending_interaction
                 task.review_summary = summary[:2000]
                 task.error_message = (
-                    "Completion blocked until all DAG nodes and changes are completed and committed: "
+                    "Completion requires guidance until all WorkUnits and changes are completed and committed: "
                     + "; ".join(blockers[:4])
                 )
             elif pending_approval:
                 # Mandatory review gate: any session with local commits awaiting push/PR
                 # transitions to READY_FOR_REVIEW until the user approves in the Review drawer.
                 task.status = TaskStatus.READY_FOR_REVIEW
+                task.pending_question = None
+                task.pending_interaction = None
+                pending_question = None
+                pending_interaction = None
                 task.review_summary = summary[:1000]
                 task.error_message = None
                 awaiting_change_approval = True
-            elif not outcomes and not all_work_units and not all_dag_nodes and not coordinator_report and not has_committed_or_dirty:
+            elif not outcomes and not all_work_units and not coordinator_report and not has_committed_or_dirty:
                 # Conversational / Q&A / open planning turn without WorkUnit execution or explicit completion.
                 task.status = TaskStatus.IDLE
+                task.pending_question = None
+                task.pending_interaction = None
+                pending_question = None
+                pending_interaction = None
                 task.review_summary = summary[:1000]
                 task.error_message = None
             else:
                 task.status = TaskStatus.COMPLETED
+                task.pending_question = None
+                task.pending_interaction = None
+                pending_question = None
+                pending_interaction = None
                 task.review_summary = summary[:1000]
                 task.error_message = None
 
-            if all_work_units or all_dag_nodes or has_committed_or_dirty or coordinator_report:
+            if all_work_units or has_committed_or_dirty or coordinator_report:
                 task.completion_report = await self._build_completion_report(
                     task,
                     summary=summary,
@@ -4958,8 +4734,6 @@ class SessionRunnerService:
                     awaiting_change_approval=awaiting_change_approval,
                 )
         else:
-            task.status = TaskStatus.FAILED
-            task.error_message = summary[:1000]
             if is_worktree_session:
                 git_check, _ = await self._verify_and_push_worktree(
                     task.id, auto_push=False
@@ -4967,11 +4741,37 @@ class SessionRunnerService:
             blockers = list(git_check.get("blockers") or [])
             blockers.extend(
                 _collect_incomplete_blockers(
-                    incomplete_nodes,
                     all_work_units,
                     require_non_completed_wu=True,
                 )
             )
+            escalated = [
+                w
+                for w in all_work_units
+                if normalize_work_unit_status(w.status) == WorkUnitStatus.ESCALATED
+            ]
+            # If WorkUnits escalated (recoverable with operator guidance), pause in WAITING_FOR_INPUT;
+            # reserve FAILED for hard execution failures.
+            if escalated and not any(
+                normalize_work_unit_status(o.work_unit.status) == WorkUnitStatus.FAILED
+                for o in outcomes
+            ):
+                q_text, q_payload = build_guidance_question(
+                    blockers or [summary[:300]], escalated_units=escalated
+                )
+                task.status = TaskStatus.WAITING_FOR_INPUT
+                task.pending_question = q_text
+                task.pending_interaction = {"questions": q_payload}
+                pending_question = q_text
+                pending_interaction = task.pending_interaction
+                task.error_message = summary[:1000]
+            else:
+                task.status = TaskStatus.FAILED
+                task.pending_question = None
+                task.pending_interaction = None
+                pending_question = None
+                pending_interaction = None
+                task.error_message = summary[:1000]
             task.completion_report = await self._build_completion_report(
                 task,
                 summary=summary,
@@ -4983,19 +4783,33 @@ class SessionRunnerService:
             )
 
         task.updated_at = utcnow_iso()
-        await self._storage.upsert_task(task)
+        patched = await self._storage.patch_task(
+            task.id,
+            status=task.status,
+            pending_question=pending_question,
+            pending_interaction=pending_interaction,
+            review_summary=task.review_summary,
+            completion_report=task.completion_report,
+            error_message=task.error_message,
+            updated_at=task.updated_at,
+        )
+        if patched is None:
+            await self._storage.upsert_task(task)
+        ev_meta: dict[str, Any] = {
+            "status": task.status.value,
+            "git_ok": bool(git_check.get("ok", True)),
+            "push_results": push_results,
+        }
+        if task.status == TaskStatus.WAITING_FOR_INPUT and pending_interaction:
+            ev_meta["questions"] = pending_interaction.get("questions", [])
         await self._storage.append_event(
             TaskEvent(
                 id=new_id("evt"),
                 task_id=task.id,
                 source="session_runner",
                 event_type=f"TASK_{task.status.value}",
-                content=summary[:500],
-                metadata={
-                    "status": task.status.value,
-                    "git_ok": bool(git_check.get("ok", True)),
-                    "push_results": push_results,
-                },
+                content=(pending_question or summary)[:500],
+                metadata=ev_meta,
             )
         )
 
@@ -5017,7 +4831,12 @@ class SessionRunnerService:
             task.completion_report = updated_report
             task.status = TaskStatus.READY_FOR_REVIEW
             task.updated_at = utcnow_iso()
-            await self._storage.upsert_task(task)
+            await self._storage.patch_task(
+                task.id,
+                status=TaskStatus.READY_FOR_REVIEW,
+                completion_report=updated_report,
+                updated_at=task.updated_at,
+            )
             raise ApprovalError(err_msg)
 
         git_check, _ = await self._verify_and_push_worktree(task.id, auto_push=False)
@@ -5116,7 +4935,13 @@ class SessionRunnerService:
         if isinstance(task.completion_report, dict):
             task.completion_report.pop("approval_error", None)
         task.updated_at = utcnow_iso()
-        await self._storage.upsert_task(task)
+        await self._storage.patch_task(
+            task.id,
+            status=TaskStatus.COMPLETED,
+            error_message=None,
+            completion_report=task.completion_report,
+            updated_at=task.updated_at,
+        )
 
         pr_links = ", ".join(
             str(p.get("url")) for p in pr_dicts if isinstance(p, dict) and p.get("url")
@@ -5220,24 +5045,15 @@ class SessionRunnerService:
             return compact_command_output("\n\n".join(sections), max_chars=16_000)
         return wu.summary or "No logs recorded."
 
-    async def _unblock_budget_paused_work_units(self, task_id: str) -> None:
-        work_units = await self._storage.list_work_units(task_id)
-        for wu in work_units:
-            if wu.status in {"BLOCKED_BUDGET", "PAUSED_BUDGET"}:
-                wu.status = "PENDING"
-                await self._storage.upsert_work_unit(wu)
-
     async def grant_task_budget(
         self, task_id: str, extra_usd: float
     ) -> Task:
-        """Grant forward-looking USD budget to a task and unpause blocked work units."""
-        task = await self._cost_controller.grant_budget(
+        """Grant forward-looking USD budget to a task."""
+        return await self._cost_controller.grant_budget(
             task_id=task_id,
             additional_usd=extra_usd,
             scope=BudgetScope.FORWARD_LOOKING,
         )
-        await self._unblock_budget_paused_work_units(task_id)
-        return task
 
     async def update_daily_budget(
         self,
@@ -5252,10 +5068,13 @@ class SessionRunnerService:
         if task_id:
             task = await self._storage.get_task(task_id)
             if task is not None and task.status == TaskStatus.PAUSED_BUDGET:
-                task.status = TaskStatus.RUNNING
-                task.updated_at = utcnow_iso()
-                await self._storage.upsert_task(task)
-                await self._unblock_budget_paused_work_units(task.id)
+                patched = await self._storage.patch_task(
+                    task.id,
+                    status=TaskStatus.PAUSED,
+                    updated_at=utcnow_iso(),
+                )
+                if patched is not None:
+                    task = patched
         return new_limit, task
 
     async def get_task_cost_breakdown(self, task_id: str) -> tuple[float, TokenUsage, dict[str, float]]:

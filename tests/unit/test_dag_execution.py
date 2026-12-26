@@ -19,7 +19,8 @@ from app.domain.dag import (
     compute_ready_nodes,
     validate_dag,
 )
-from app.domain.models import AgentRole, DagNode, TaskStatus, WorkUnit
+from app.domain.models import AgentRole, TaskStatus, WorkUnit
+from app.domain.work_unit_state_machine import WorkUnitReadiness, compute_work_unit_readiness
 from tests.helpers import fake_just_dump, init_git_repo
 
 
@@ -34,11 +35,11 @@ def _node(
     target: str | None = None,
     file_scopes: list[str] | None = None,
     depends_on: list[str] | None = None,
-) -> DagNode:
-    return DagNode(
-        id=f"node_{key}",
+) -> WorkUnit:
+    return WorkUnit(
+        id=f"wu_{key}",
         task_id="session_test",
-        node_key=key,
+        key=key,
         title=f"{domain}: {key}",
         domain=domain,
         target=target,
@@ -71,8 +72,8 @@ def test_validate_dag_rejects_cycles_and_dangling_dependencies() -> None:
     with pytest.raises(DagValidationError, match="missing node 'ghost'"):
         validate_dag([_node("a", depends_on=["ghost"])])
 
-    # Duplicate node_key
-    with pytest.raises(DagValidationError, match="Duplicate node_key 'a'"):
+    # Duplicate key
+    with pytest.raises(DagValidationError, match="Duplicate key 'a'"):
         validate_dag([_node("a", domain="docs"), _node("a", domain="wintermute")])
 
     # Invalid file scope traversal
@@ -107,21 +108,21 @@ def test_validate_dag_enforces_scope_exclusivity_for_parallel_nodes() -> None:
         _node("a", domain="wintermute", file_scopes=["app/domain/dag.py"]),
         _node("b", domain="wintermute", file_scopes=["app/adapters/web"]),
     ])
-    assert [n.node_key for n in ordered] == ["a", "b"]
+    assert [n.key for n in ordered] == ["a", "b"]
 
     # Distinct package targets -> valid
     ordered_pkgs = validate_dag([
         _node("p1", domain="packages", target="zlib"),
         _node("p2", domain="packages", target="curl"),
     ])
-    assert [n.node_key for n in ordered_pkgs] == ["p1", "p2"]
+    assert [n.key for n in ordered_pkgs] == ["p1", "p2"]
 
     # Overlapping scopes WITH dependency path -> valid & topologically ordered
     ordered_seq = validate_dag([
         _node("step2", domain="wintermute", file_scopes=["app/domain/dag.py"], depends_on=["step1"]),
         _node("step1", domain="wintermute", file_scopes=["app/domain/dag.py"]),
     ])
-    assert [n.node_key for n in ordered_seq] == ["step1", "step2"]
+    assert [n.key for n in ordered_seq] == ["step1", "step2"]
 
 
 @pytest.mark.asyncio
@@ -168,7 +169,7 @@ async def test_dag_topological_parallel_execution_and_downstream_blocking(tmp_pa
                     },
                 ]
                 res = await tools["submit_work_unit_dag"](dag_json=json.dumps(dag_payload))
-                assert "Executed DAG (3 node(s)" in res
+                assert "Executed DAG (3 WorkUnit(s)" in res
             return StageTurnResult(response_text="Submitted DAG.", usage=usage)
         if wu is not None:
             concurrent_active += 1
@@ -205,9 +206,9 @@ async def test_dag_topological_parallel_execution_and_downstream_blocking(tmp_pa
     assert execution_order[2] == "fstools"
     assert max_concurrent == 2
 
-    nodes = await container.storage.list_dag_nodes(res.task.id)
-    assert len(nodes) == 3
-    assert all(n.status == "COMPLETED" for n in nodes)
+    wus = await container.storage.list_work_units(res.task.id)
+    assert len(wus) == 3
+    assert all(w.status == "COMPLETED" for w in wus)
 
 
 @pytest.mark.asyncio
@@ -267,7 +268,7 @@ async def test_out_of_dag_troubleshooter_retry_and_replacement_recovery(tmp_path
                 guidance="Re-run with clean state",
                 from_start=True,
             )
-            assert "Scheduled retry WorkUnit" in retry_msg
+            assert "Scheduled in-place retry for WorkUnit" in retry_msg
             return StageTurnResult(response_text="Dispatched retry after troubleshooter.", usage=usage)
 
         if role == AgentRole.TROUBLESHOOTER:
@@ -307,22 +308,19 @@ async def test_out_of_dag_troubleshooter_retry_and_replacement_recovery(tmp_path
     assert "Partial Work Git Diff:" in troubleshooter_prompts[0]
     assert "README.md" in troubleshooter_prompts[0]
 
-    dag_nodes = await container.storage.list_dag_nodes(res.task.id)
-    assert len(dag_nodes) == 2  # Troubleshooter did NOT add a DAG node
-    assert all(n.status == "COMPLETED" for n in dag_nodes)
-
     wus = await container.storage.list_work_units(res.task.id)
-    docs_wus = [w for w in wus if w.dag_node_id == dag_nodes[0].id]
-    assert [(w.attempt, w.kind, w.status) for w in docs_wus] == [
-        (1, "execution", "ESCALATED"),
-        (2, "retry", "COMPLETED"),
-    ]
-    assert docs_wus[1].replaces_work_unit_id == docs_wus[0].id
+    assert len(wus) == 2  # Troubleshooter & in-place retry do NOT create extra rows
+    assert all(w.status == "COMPLETED" for w in wus)
+    docs_wu = next(w for w in wus if w.key == "step_docs")
+    assert docs_wu.attempt == 2
+
+    attempts = await container.storage.list_work_unit_attempts(res.task.id, work_unit_id=docs_wu.id)
+    assert [(a.attempt, a.status) for a in attempts] == [(1, "ESCALATED")]
 
     runs = await container.storage.list_subagent_runs(res.task.id)
     ts_runs = [r for r in runs if r.role == AgentRole.TROUBLESHOOTER]
     assert len(ts_runs) == 1
-    assert ts_runs[0].work_unit_id == docs_wus[0].id
+    assert ts_runs[0].work_unit_id == docs_wu.id
 
     # Test 2: Replacement path preserves downstream DAG dependency
     async def turn_runner_replace(ctx: dict[str, Any]) -> StageTurnResult:
@@ -356,7 +354,7 @@ async def test_out_of_dag_troubleshooter_retry_and_replacement_recovery(tmp_path
             rep_msg = await tools["replace_work_unit"](
                 prompt="Updated replacement prompt to finish remaining work"
             )
-            assert "Replaced" in rep_msg
+            assert "Updated WorkUnit" in rep_msg
             return StageTurnResult(response_text="Replaced unit.", usage=usage)
 
         if wu is not None and wu.domain == "docs" and wu.attempt == 1:
@@ -382,14 +380,12 @@ async def test_out_of_dag_troubleshooter_retry_and_replacement_recovery(tmp_path
     )
     assert res2.completed is True
     assert res2.task.status == TaskStatus.COMPLETED
-    nodes2 = await container2.storage.list_dag_nodes(res2.task.id)
-    assert [n.status for n in nodes2] == ["COMPLETED", "COMPLETED"]
     wus2 = await container2.storage.list_work_units(res2.task.id)
-    n1_wus = [w for w in wus2 if w.dag_node_id == nodes2[0].id]
-    assert [(w.attempt, w.kind, w.status) for w in n1_wus] == [
-        (1, "execution", "ESCALATED"),
-        (2, "replacement", "COMPLETED"),
-    ]
+    assert [w.status for w in wus2] == ["COMPLETED", "COMPLETED"]
+    n1_wu = next(w for w in wus2 if w.key == "n1")
+    assert n1_wu.attempt == 2
+    n1_atts = await container2.storage.list_work_unit_attempts(res2.task.id, work_unit_id=n1_wu.id)
+    assert [(a.attempt, a.status) for a in n1_atts] == [(1, "ESCALATED")]
 
 
 @pytest.mark.asyncio
@@ -454,50 +450,57 @@ async def test_completion_gate_blocks_when_any_dag_node_incomplete(tmp_path: Pat
         "Run failing DAG", mode="multi", use_worktree=False
     )
     assert res.completed is False
-    assert res.task.status == TaskStatus.FAILED
-    nodes = await container.storage.list_dag_nodes(res.task.id)
-    by_key = {n.node_key: n for n in nodes}
+    # Escalated WorkUnits pause the session in WAITING_FOR_INPUT with operator guidance prompt.
+    assert res.task.status == TaskStatus.WAITING_FOR_INPUT
+    assert res.task.pending_question
+    wus = await container.storage.list_work_units(res.task.id)
+    by_key = {w.key: w for w in wus}
     assert by_key["n_fail"].status == "ESCALATED"
-    assert by_key["n_blocked"].status == "BLOCKED"
+    assert by_key["n_blocked"].status == "PENDING"
+    dep_state = compute_work_unit_readiness(by_key["n_blocked"], wus)
+    assert dep_state.readiness == WorkUnitReadiness.BLOCKED_BY_UPSTREAM
+    assert dep_state.blocking_deps == ("n_fail",)
     assert res.task.completion_report is not None
     assert any("n_fail" in b or "n_blocked" in b for b in res.task.completion_report["blockers"])
 
 
 def test_validate_dag_edge_cases_and_helpers() -> None:
-    # Empty node list
-    with pytest.raises(DagValidationError, match="at least one node"):
+    # Empty WorkUnit list
+    with pytest.raises(DagValidationError, match="at least one WorkUnit"):
         validate_dag([])
 
-    # Blank node_key, blank domain, unknown domain, empty depends_on
+    # Blank key, blank domain, unknown domain, empty depends_on
     bad_nodes = [
-        DagNode(id="1", task_id="t", node_key="", title="Blank key", domain="docs"),
-        DagNode(id="2", task_id="t", node_key="a", title="Blank dom", domain=""),
-        DagNode(
+        WorkUnit(id="1", task_id="t", key="", title="Blank key", domain="docs", target=None),
+        WorkUnit(id="2", task_id="t", key="a", title="Blank dom", domain="", target=None),
+        WorkUnit(
             id="3",
             task_id="t",
-            node_key="b",
+            key="b",
             title="Unknown dom",
             domain="bogus",
+            target=None,
             depends_on=[""],
         ),
     ]
     with pytest.raises(DagValidationError) as exc_info:
         validate_dag(bad_nodes, known_domains=["docs", "packages"])
     msg = str(exc_info.value)
-    assert "node_key" in msg
+    assert "key" in msg
     assert "domain" in msg
     assert "unknown domain" in msg.lower()
     assert "empty depends_on" in msg.lower()
 
     # Packages domain mixing target with file_scopes overlapping that package
     pkg_overlap = [
-        DagNode(id="p1", task_id="t", node_key="p1", title="P1", domain="packages", target="zlib"),
-        DagNode(
+        WorkUnit(id="p1", task_id="t", key="p1", title="P1", domain="packages", target="zlib"),
+        WorkUnit(
             id="p2",
             task_id="t",
-            node_key="p2",
+            key="p2",
             title="P2",
             domain="packages",
+            target=None,
             file_scopes=["packages/zlib/package.manifest"],
         ),
     ]
@@ -507,14 +510,14 @@ def test_validate_dag_edge_cases_and_helpers() -> None:
     # compute_ready_nodes and multi-hop transitive compute_blocked_downstream
     chain = validate_dag(
         [
-            DagNode(id="n1", task_id="t", node_key="n1", title="N1", domain="docs", file_scopes=["a.md"]),
-            DagNode(id="n2", task_id="t", node_key="n2", title="N2", domain="docs", file_scopes=["b.md"], depends_on=["n1"]),
-            DagNode(id="n3", task_id="t", node_key="n3", title="N3", domain="docs", file_scopes=["c.md"], depends_on=["n2"]),
-            DagNode(id="n4", task_id="t", node_key="n4", title="N4", domain="docs", file_scopes=["d.md"]),
+            WorkUnit(id="n1", task_id="t", key="n1", title="N1", domain="docs", target=None, file_scopes=["a.md"]),
+            WorkUnit(id="n2", task_id="t", key="n2", title="N2", domain="docs", target=None, file_scopes=["b.md"], depends_on=["n1"]),
+            WorkUnit(id="n3", task_id="t", key="n3", title="N3", domain="docs", target=None, file_scopes=["c.md"], depends_on=["n2"]),
+            WorkUnit(id="n4", task_id="t", key="n4", title="N4", domain="docs", target=None, file_scopes=["d.md"]),
         ]
     )
     ready = compute_ready_nodes(chain, completed_keys=set(), active_keys=set(), failed_keys=set())
-    assert [n.node_key for n in ready] == ["n1", "n4"]
+    assert [n.key for n in ready] == ["n1", "n4"]
 
     blocked = compute_blocked_downstream(chain, failed_keys={"n1"})
     assert blocked == {"n2", "n3"}
@@ -524,7 +527,7 @@ def test_validate_dag_edge_cases_and_helpers() -> None:
 async def test_dag_resolves_superseded_escalated_wu_and_blocked_downstream_nodes(
     tmp_path: Path,
 ) -> None:
-    """Session completes cleanly after replacing a failed/escalated unit and resolving superseded/blocked nodes."""
+    """Session completes cleanly after in-place replacement of escalated unit and resolving downstream unit by key."""
     ws = tmp_path / "ws"
     _init_repo(ws, "docs", "README.md", "# Docs\n")
     _init_repo(ws, "wintermute", "app.py", "print('hi')\n")
@@ -563,26 +566,18 @@ async def test_dag_resolves_superseded_escalated_wu_and_blocked_downstream_nodes
                         ]
                     )
                 )
-                # Replace the escalated n_up WorkUnit so n_up completes and n_down unblocks
+                # Replace the escalated n_up WorkUnit in-place so n_up completes (zero zombie rows)
                 rep_msg = await tools["replace_work_unit"](
-                    work_unit_id="n_up" if False else "",
+                    work_unit_id="n_up",
                     prompt="Pass upstream now",
                 )
                 assert "COMPLETED" in rep_msg
-                # Resolve the remaining blocked/unblocked downstream node by node_key,
-                # and also verify resolving the superseded escalated WorkUnit is allowed.
-                wus_now = await container.storage.list_work_units(ctx["task"].id)
-                esc_wu = next(w for w in wus_now if w.status == "ESCALATED")
-                res_sup = await tools["resolve_work_unit"](
-                    work_unit_id=esc_wu.id,
-                    summary="Superseded by completed replacement.",
-                )
-                assert res_sup.startswith("Resolved ")
+                # Resolve the remaining downstream WorkUnit directly by its key
                 res_down = await tools["resolve_work_unit"](
                     work_unit_id="n_down",
                     summary="Already covered.",
                 )
-                assert res_down.startswith("Resolved DAG node 'n_down'")
+                assert res_down.startswith("Resolved ")
                 await tools["complete_session"](summary="All work completed cleanly.")
                 return StageTurnResult(response_text="Done.", usage=usage)
         if wu is not None and wu.domain == "docs" and wu.attempt == 1:
@@ -608,8 +603,8 @@ async def test_dag_resolves_superseded_escalated_wu_and_blocked_downstream_nodes
     )
     assert res.completed is True
     assert res.task.status == TaskStatus.COMPLETED
-    nodes = await container.storage.list_dag_nodes(res.task.id)
-    assert {n.node_key: n.status for n in nodes} == {
+    wus = await container.storage.list_work_units(res.task.id)
+    assert {w.key: w.status for w in wus} == {
         "n_up": "COMPLETED",
         "n_down": "COMPLETED",
     }

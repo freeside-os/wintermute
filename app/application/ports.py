@@ -11,9 +11,9 @@ from app.domain.cost import CostLedgerEntry, ModelPricing, TokenUsage
 from app.domain.models import (
     AgentRole,
     Attachment,
-    DagNode,
     JustRecipeSpec,
     KnowledgeEntry,
+    QueuedFollowup,
     SessionPullRequest,
     SubagentRun,
     Task,
@@ -22,6 +22,7 @@ from app.domain.models import (
     TaskStatus,
     WorktreeInfo,
     WorkUnit,
+    WorkUnitAttempt,
 )
 
 if TYPE_CHECKING:
@@ -90,6 +91,8 @@ class StoragePort(Protocol):
 
     async def upsert_task(self, task: Task) -> None: ...
 
+    async def patch_task(self, task_id: str, **fields: Any) -> Task | None: ...
+
     async def get_task(self, task_id: str) -> Task | None: ...
 
     async def list_tasks(
@@ -128,17 +131,40 @@ class StoragePort(Protocol):
 
     async def upsert_work_unit(self, work_unit: WorkUnit) -> None: ...
 
+    async def upsert_work_units(self, work_units: Sequence[WorkUnit]) -> None: ...
+
+    async def patch_work_unit(self, work_unit_id: str, **fields: Any) -> WorkUnit | None: ...
+
     async def get_work_unit(self, work_unit_id: str) -> WorkUnit | None: ...
 
     async def list_work_units(self, task_id: str) -> list[WorkUnit]: ...
 
-    async def upsert_dag_node(self, node: DagNode) -> None: ...
+    async def record_work_unit_attempt(self, attempt: WorkUnitAttempt) -> None: ...
 
-    async def upsert_dag_nodes(self, nodes: Sequence[DagNode]) -> None: ...
+    async def list_work_unit_attempts(
+        self, task_id: str, *, work_unit_id: str | None = None
+    ) -> list[WorkUnitAttempt]: ...
 
-    async def get_dag_node(self, node_id: str) -> DagNode | None: ...
+    async def retry_work_unit_in_place(
+        self,
+        work_unit_id: str,
+        *,
+        prompt: str | None = None,
+        title: str | None = None,
+        pipeline_template: str | None = None,
+        complexity: str | None = None,
+        skills: Sequence[str] | None = None,
+        from_start: bool = False,
+        archive_summary: str = "",
+    ) -> tuple[WorkUnit, WorkUnitAttempt]: ...
 
-    async def list_dag_nodes(self, task_id: str) -> list[DagNode]: ...
+    async def enqueue_followup(self, followup: QueuedFollowup) -> None: ...
+
+    async def list_followups(self, task_id: str) -> list[QueuedFollowup]: ...
+
+    async def pop_next_followup(self, task_id: str) -> QueuedFollowup | None: ...
+
+    async def clear_followups(self, task_id: str) -> int: ...
 
     async def upsert_subagent_run(self, run: SubagentRun) -> None: ...
 
@@ -357,6 +383,8 @@ class JustToolProviderPort(Protocol):
         replace_work_unit_callback: Callable[..., Awaitable[str]] | None = None,
         escalate_callback: Callable[..., Awaitable[str]] | None = None,
         resolve_callback: Callable[..., Awaitable[str]] | None = None,
+        skip_work_unit_callback: Callable[..., Awaitable[str]] | None = None,
+        cancel_work_unit_callback: Callable[..., Awaitable[str]] | None = None,
         commit_verified_callback: Callable[..., Awaitable[str]] | None = None,
         status_callback: Callable[..., Awaitable[str]] | None = None,
         complete_session_callback: Callable[..., Awaitable[str]] | None = None,

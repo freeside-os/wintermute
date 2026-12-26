@@ -334,7 +334,7 @@ async def test_web_sse_replay_last_event_id_and_work_unit_resume(tmp_path: Path)
             bus.publish(t.id, "E3", {"n": 3})
             ev_a = q.get_nowait()
             ev_b = q.get_nowait()
-            assert [ev_a.event_type, ev_b.event_type] == ["E2", "E3"]
+            assert [ev_a.event_type, ev_b.event_type] == ["STATE_RESYNC", "E3"]
     finally:
         await app.stop()
 
@@ -864,7 +864,7 @@ async def test_web_collapsible_sidebar_plan_mode_and_ask_mode(tmp_path: Path) ->
         )
         await container.storage.upsert_task(plan_blocked_task)
         blocked_html = await (await client.get(f"/sessions/{plan_blocked_task.id}")).text()
-        assert "Plan mode: session is blocked waiting for your approval or requested changes." in blocked_html
+        assert "Plan mode: waiting for your approval or requested changes" in blocked_html
         assert "Waiting for your plan approval or requested changes" in blocked_html
         assert "Plan approval required before execution" in blocked_html
         assert 'id="completion-report-dialog"' not in blocked_html

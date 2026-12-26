@@ -5,7 +5,12 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Sequence
 
-from app.domain.models import DagNode
+from app.domain.models import WorkUnit
+
+
+def work_unit_key(wu: WorkUnit) -> str:
+    """Return the canonical DAG lookup key for a WorkUnit (`key` if set, else `id`)."""
+    return (wu.key or "").strip() or wu.id
 
 
 class DagValidationError(ValueError):
@@ -124,8 +129,8 @@ def file_scopes_overlap(scopes_a: Sequence[str], scopes_b: Sequence[str]) -> boo
     return False
 
 
-def scopes_overlap(a: DagNode, b: DagNode) -> bool:
-    """Return True if two DagNodes have overlapping domain/repo or file scopes."""
+def scopes_overlap(a: WorkUnit, b: WorkUnit) -> bool:
+    """Return True if two WorkUnits have overlapping domain/repo or file scopes."""
     dom_a = (a.domain or "").strip()
     dom_b = (b.domain or "").strip()
     if dom_a != dom_b:
@@ -158,45 +163,45 @@ def scopes_overlap(a: DagNode, b: DagNode) -> bool:
     return True
 
 
-def _format_scope_desc(node: DagNode) -> str:
-    parts = [node.domain]
-    if node.target:
-        parts.append(f"target={node.target}")
-    if node.file_scopes:
-        parts.append(f"file_scopes={node.file_scopes}")
+def _format_scope_desc(unit: WorkUnit) -> str:
+    parts = [unit.domain]
+    if unit.target:
+        parts.append(f"target={unit.target}")
+    if unit.file_scopes:
+        parts.append(f"file_scopes={unit.file_scopes}")
     return ", ".join(parts)
 
 
 def validate_dag(
-    nodes: Sequence[DagNode],
+    units: Sequence[WorkUnit],
     *,
     known_domains: Sequence[str] | None = None,
-) -> list[DagNode]:
-    """Validate DAG structure, topological acyclicity, and parallel scope exclusivity.
+) -> list[WorkUnit]:
+    """Validate WorkUnit DAG structure, topological acyclicity, and parallel scope exclusivity.
 
-    Returns the nodes sorted in deterministic topological order (preserving submission
+    Returns the WorkUnits sorted in deterministic topological order (preserving submission
     order for ties). Raises `DagValidationError` on any violation.
     """
-    if not nodes:
-        raise DagValidationError(["DAG must contain at least one node."])
+    if not units:
+        raise DagValidationError(["DAG must contain at least one WorkUnit."])
 
     errors: list[str] = []
     known_domain_set = {d.strip() for d in known_domains if d.strip()} if known_domains else None
-    by_key: dict[str, DagNode] = {}
+    by_key: dict[str, WorkUnit] = {}
     order_index: dict[str, int] = {}
 
-    for idx, node in enumerate(nodes):
-        key = (node.node_key or "").strip()
+    for idx, unit in enumerate(units):
+        key = (unit.key or "").strip()
         if not key:
-            errors.append(f"Node at index {idx} is missing a non-empty 'node_key'.")
+            errors.append(f"Node at index {idx} is missing a non-empty 'key'.")
             continue
         if key in by_key:
-            errors.append(f"Duplicate node_key '{key}'.")
+            errors.append(f"Duplicate key '{key}'.")
             continue
-        by_key[key] = node
+        by_key[key] = unit
         order_index[key] = idx
 
-        dom = (node.domain or "").strip()
+        dom = (unit.domain or "").strip()
         if not dom:
             errors.append(f"Node '{key}' is missing a non-empty 'domain'.")
         elif known_domain_set is not None and dom not in known_domain_set:
@@ -204,7 +209,7 @@ def validate_dag(
                 f"Node '{key}' has unknown domain '{dom}' (expected one of: {', '.join(sorted(known_domain_set))})."
             )
 
-        for raw_scope in node.file_scopes:
+        for raw_scope in unit.file_scopes:
             try:
                 normalize_file_scope(raw_scope, dom)
             except ValueError as exc:
@@ -288,39 +293,41 @@ def validate_dag(
 
 
 def compute_ready_nodes(
-    nodes: Sequence[DagNode],
+    units: Sequence[WorkUnit],
     *,
     completed_keys: set[str],
     active_keys: set[str],
     failed_keys: set[str],
-) -> list[DagNode]:
-    """Return nodes whose dependencies are all in `completed_keys` and are not active/done/failed."""
+) -> list[WorkUnit]:
+    """Return WorkUnits whose dependencies are all in `completed_keys` and are not active/done/failed."""
     excluded = completed_keys | active_keys | failed_keys
-    ready: list[DagNode] = []
-    for node in nodes:
-        if node.node_key in excluded:
+    ready: list[WorkUnit] = []
+    for unit in units:
+        k = work_unit_key(unit)
+        if k in excluded:
             continue
-        if all(dep in completed_keys for dep in node.depends_on):
-            ready.append(node)
+        if all(dep in completed_keys for dep in unit.depends_on):
+            ready.append(unit)
     return ready
 
 
 def compute_blocked_downstream(
-    nodes: Sequence[DagNode],
+    units: Sequence[WorkUnit],
     *,
     failed_keys: set[str],
 ) -> set[str]:
-    """Return all node_keys that transitively depend on any node in `failed_keys`."""
+    """Return all WorkUnit keys that transitively depend on any unit in `failed_keys`."""
     if not failed_keys:
         return set()
     blocked: set[str] = set()
     changed = True
     while changed:
         changed = False
-        for node in nodes:
-            if node.node_key in failed_keys or node.node_key in blocked:
+        for unit in units:
+            k = work_unit_key(unit)
+            if k in failed_keys or k in blocked:
                 continue
-            if any(dep in failed_keys or dep in blocked for dep in node.depends_on):
-                blocked.add(node.node_key)
+            if any(dep in failed_keys or dep in blocked for dep in unit.depends_on):
+                blocked.add(k)
                 changed = True
     return blocked

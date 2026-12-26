@@ -943,7 +943,8 @@ async def test_finalize_task_status_transitions_ready_for_review_completed_and_b
     await container.session_runner._finalize_task_status(
         t_dirty, [], "Partial edits", coordinator_report={"summary": "Partial edits"}
     )
-    assert t_dirty.status == TaskStatus.BLOCKED
+    assert t_dirty.status == TaskStatus.WAITING_FOR_INPUT
+    assert t_dirty.pending_question
     assert "uncommitted changes present" in (t_dirty.error_message or "")
 
 

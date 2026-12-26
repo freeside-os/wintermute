@@ -42,10 +42,12 @@ from app.domain.models import (
     TaskEvent,
     TaskStatus,
     WorkUnit,
+    WorkUnitStatus,
     new_id,
     utcnow_iso,
 )
 from app.domain.text_compaction import compact_command_output, compact_diff_output
+from app.domain.work_unit_state_machine import WorkUnitOutcomeKind
 
 try:
     import pydantic as _pydantic
@@ -72,6 +74,7 @@ class PipelineRunResult:
     escalated_to_tech_lead: bool = False
     escalation_reason: str = ""
     stage_history: list[str] = field(default_factory=list)
+    outcome: WorkUnitOutcomeKind = WorkUnitOutcomeKind.COMPLETED
 
 
 _GATE_ERR_RE = re.compile(
@@ -413,13 +416,21 @@ class WorkUnitPipelineEngine:
                 )
                 return result
             except asyncio.CancelledError:
+                is_cancelled = task.status == TaskStatus.CANCELLED
                 work_unit.status = (
-                    "CANCELLED" if task.status == TaskStatus.CANCELLED else "PAUSED"
+                    WorkUnitStatus.CANCELLED.value
+                    if is_cancelled
+                    else WorkUnitStatus.PAUSED.value
                 )
-                await self.storage.upsert_work_unit(work_unit)
+                work_unit.pause_reason = "" if is_cancelled else "operator"
+                await self.storage.patch_work_unit(
+                    work_unit.id,
+                    status=work_unit.status,
+                    pause_reason=work_unit.pause_reason,
+                )
                 ev_type = (
                     "WORK_UNIT_CANCELLED"
-                    if work_unit.status == "CANCELLED"
+                    if is_cancelled
                     else "WORK_UNIT_PAUSED"
                 )
                 try:
@@ -433,6 +444,7 @@ class WorkUnitPipelineEngine:
                                 "domain": work_unit.domain,
                                 "target": work_unit.target,
                                 "status": work_unit.status,
+                                "pause_reason": work_unit.pause_reason,
                                 "title": work_unit.title,
                             },
                             event_callback=event_callback,
@@ -443,9 +455,13 @@ class WorkUnitPipelineEngine:
                 raise
             except Exception as exc:
                 record_span_exception(span, exc)
-                work_unit.status = "FAILED"
+                work_unit.status = WorkUnitStatus.FAILED.value
                 work_unit.summary = str(exc)[:1000]
-                await self.storage.upsert_work_unit(work_unit)
+                await self.storage.patch_work_unit(
+                    work_unit.id,
+                    status=WorkUnitStatus.FAILED,
+                    summary=work_unit.summary,
+                )
                 wintermute_metrics.record_work_unit(
                     status="FAILED",
                     domain=work_unit.domain,
@@ -474,7 +490,8 @@ class WorkUnitPipelineEngine:
         template = self.resolve_template(work_unit)
         tracer = get_tracer()
         work_unit.pipeline_template = template.name
-        work_unit.status = "RUNNING"
+        work_unit.status = WorkUnitStatus.RUNNING.value
+        work_unit.pause_reason = ""
         wt_kwargs: dict[str, Any] = {}
         if use_worktree is False:
             wt_kwargs["use_worktree"] = False
@@ -482,7 +499,11 @@ class WorkUnitPipelineEngine:
         if not task.worktree_path:
             task.worktree_path = wt_info.root_path
             task.branch_name = wt_info.branch_name
-            await self.storage.upsert_task(task)
+            await self.storage.patch_task(
+                task.id,
+                worktree_path=wt_info.root_path,
+                branch_name=wt_info.branch_name,
+            )
 
         current_stage_ref: dict[str, str] = {"name": ""}
 
@@ -565,16 +586,30 @@ class WorkUnitPipelineEngine:
             if stage.kind == StageKind.AGENT:
                 verdict = await self.cost_controller.check_budget(task)
                 if not verdict.allowed:
+                    work_unit.status = WorkUnitStatus.PAUSED.value
+                    work_unit.pause_reason = "budget"
+                    await self.storage.patch_work_unit(
+                        work_unit.id,
+                        status=WorkUnitStatus.PAUSED,
+                        pause_reason="budget",
+                    )
                     if self.config.cost.policy.pause_on_budget_exceeded:
+                        # Notify Session layer via typed outcome; Session state machine
+                        # updates TaskStatus.PAUSED_BUDGET via patch_task.
                         task.status = TaskStatus.PAUSED_BUDGET
                         task.updated_at = utcnow_iso()
-                        await self.storage.upsert_task(task)
+                        await self.storage.patch_task(
+                            task.id,
+                            status=TaskStatus.PAUSED_BUDGET,
+                            updated_at=task.updated_at,
+                        )
                     return PipelineRunResult(
                         completed=False,
                         work_unit=work_unit,
                         escalated_to_tech_lead=False,
                         escalation_reason=verdict.reason,
                         stage_history=stage_history,
+                        outcome=WorkUnitOutcomeKind.BUDGET_EXCEEDED,
                     )
 
                 role = self.resolve_role(stage, work_unit)
@@ -821,6 +856,7 @@ class WorkUnitPipelineEngine:
                         status="COMPLETED",
                         prompt=prompt[:500],
                         summary=turn.response_text[:500],
+                        attempt=int(work_unit.attempt or 1),
                         prompt_tokens=turn.usage.prompt_tokens,
                         cached_tokens=turn.usage.cached_tokens,
                         candidate_tokens=turn.usage.candidate_tokens,
@@ -833,12 +869,20 @@ class WorkUnitPipelineEngine:
                 )
 
                 if not post_verdict.allowed:
+                    work_unit.status = WorkUnitStatus.PAUSED.value
+                    work_unit.pause_reason = "budget"
+                    await self.storage.patch_work_unit(
+                        work_unit.id,
+                        status=WorkUnitStatus.PAUSED,
+                        pause_reason="budget",
+                    )
                     return PipelineRunResult(
                         completed=False,
                         work_unit=work_unit,
                         escalated_to_tech_lead=False,
                         escalation_reason=post_verdict.reason,
                         stage_history=stage_history,
+                        outcome=WorkUnitOutcomeKind.BUDGET_EXCEEDED,
                     )
 
                 normalized_stop = (turn.stop_reason or "UNSPECIFIED").removeprefix(
@@ -1187,8 +1231,14 @@ class WorkUnitPipelineEngine:
                         target=work_unit.target,
                     )
                     work_unit.commit_sha = commit_sha
-                    work_unit.status = "COMPLETED"
-                    await self.storage.upsert_work_unit(work_unit)
+                    work_unit.status = WorkUnitStatus.COMPLETED.value
+                    work_unit.pause_reason = ""
+                    await self.storage.patch_work_unit(
+                        work_unit.id,
+                        commit_sha=commit_sha,
+                        status=WorkUnitStatus.COMPLETED,
+                        pause_reason="",
+                    )
                     if commit_sha:
                         commit_span.set_attribute("worktree.commit_sha", commit_sha)
                     wintermute_metrics.record_stage(
@@ -1233,13 +1283,19 @@ class WorkUnitPipelineEngine:
                     idx += 1
                     continue
 
-        work_unit.status = "COMPLETED"
-        await self.storage.upsert_work_unit(work_unit)
+        work_unit.status = WorkUnitStatus.COMPLETED.value
+        work_unit.pause_reason = ""
+        await self.storage.patch_work_unit(
+            work_unit.id,
+            status=WorkUnitStatus.COMPLETED,
+            pause_reason="",
+        )
         return PipelineRunResult(
             completed=True,
             work_unit=work_unit,
             escalated_to_tech_lead=False,
             stage_history=stage_history,
+            outcome=WorkUnitOutcomeKind.COMPLETED,
         )
 
     async def _escalate(
@@ -1251,8 +1307,15 @@ class WorkUnitPipelineEngine:
         *,
         event_callback: EventCallback | None = None,
     ) -> PipelineRunResult:
-        work_unit.status = "ESCALATED"
-        await self.storage.upsert_work_unit(work_unit)
+        work_unit.status = WorkUnitStatus.ESCALATED.value
+        work_unit.pause_reason = ""
+        work_unit.summary = (reason or work_unit.summary or "")[:1000]
+        await self.storage.patch_work_unit(
+            work_unit.id,
+            status=WorkUnitStatus.ESCALATED,
+            pause_reason="",
+            summary=work_unit.summary,
+        )
         await self._emit(
             task.id,
             "WORK_UNIT_ESCALATED",
@@ -1266,5 +1329,6 @@ class WorkUnitPipelineEngine:
             escalated_to_tech_lead=True,
             escalation_reason=reason,
             stage_history=stage_history,
+            outcome=WorkUnitOutcomeKind.ESCALATED,
         )
 

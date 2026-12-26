@@ -109,7 +109,11 @@ class CostController:
             )
             task.status = TaskStatus.PAUSED_BUDGET
             task.updated_at = utcnow_iso()
-            await self.storage.upsert_task(task)
+            await self.storage.patch_task(
+                task.id,
+                status=TaskStatus.PAUSED_BUDGET,
+                updated_at=task.updated_at,
+            )
             await self.storage.append_event(
                 TaskEvent(
                     id=new_id("evt"),
@@ -140,11 +144,23 @@ class CostController:
         if task is None:
             raise KeyError(f"Session '{task_id}' not found")
 
-        task.extra_usd_granted += additional_usd
+        new_extra = float(task.extra_usd_granted) + float(additional_usd)
+        patch_fields: dict[str, Any] = {
+            "extra_usd_granted": new_extra,
+            "updated_at": utcnow_iso(),
+        }
+        # CostController never sets TaskStatus.RUNNING directly (only SessionScheduler owns RUNNING).
+        # If the session was PAUSED_BUDGET, transition to PAUSED so scheduler.resume_session() can enqueue it.
         if task.status == TaskStatus.PAUSED_BUDGET:
-            task.status = TaskStatus.RUNNING
-        task.updated_at = utcnow_iso()
-        await self.storage.upsert_task(task)
+            patch_fields["status"] = TaskStatus.PAUSED
+        updated = await self.storage.patch_task(task.id, **patch_fields)
+        if updated is not None:
+            task = updated
+        else:
+            task.extra_usd_granted = new_extra
+            if task.status == TaskStatus.PAUSED_BUDGET:
+                task.status = TaskStatus.PAUSED
+            task.updated_at = patch_fields["updated_at"]
 
         await self.storage.append_event(
             TaskEvent(

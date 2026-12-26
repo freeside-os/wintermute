@@ -237,7 +237,7 @@ async def test_session_runner_budget_pause_and_top_up_resume(
     top_up_task = await container.session_runner.grant_task_budget(
         paused_result.task.id, 10.00
     )
-    assert top_up_task.status == TaskStatus.RUNNING
+    assert top_up_task.status == TaskStatus.PAUSED
     assert top_up_task.extra_usd_granted == pytest.approx(10.00)
 
     resumed_result = await container.session_runner.execute_prompt(

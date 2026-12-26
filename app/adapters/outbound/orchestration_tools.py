@@ -321,7 +321,7 @@ def _build_resolve_tool(
     cb: Callable[..., Awaitable[str]] | None,
 ) -> Callable[..., Awaitable[str]]:
     async def resolve_work_unit(summary: str, work_unit_id: str = "") -> str:
-        """Confirm a WorkUnit (or blocked/pending DAG node_key) is already satisfied and mark it COMPLETED."""
+        """Confirm a WorkUnit (by id or key) is already satisfied and mark it COMPLETED."""
         if cb is not None:
             return await cb(summary=summary, work_unit_id=work_unit_id)
         return (
@@ -330,6 +330,30 @@ def _build_resolve_tool(
         )
 
     return resolve_work_unit
+
+
+def _build_skip_work_unit_tool(
+    cb: Callable[..., Awaitable[str]] | None,
+) -> Callable[..., Awaitable[str]]:
+    async def skip_work_unit(reason: str, work_unit_id: str = "") -> str:
+        """Explicitly skip an obsolete or unneeded WorkUnit (by id or key) so downstream deps unblock."""
+        if cb is not None:
+            return await cb(reason=reason, work_unit_id=work_unit_id)
+        return f"Skipped work unit {work_unit_id or 'active'}: {reason}"
+
+    return skip_work_unit
+
+
+def _build_cancel_work_unit_tool(
+    cb: Callable[..., Awaitable[str]] | None,
+) -> Callable[..., Awaitable[str]]:
+    async def cancel_work_unit(reason: str, work_unit_id: str = "") -> str:
+        """Cancel a WorkUnit (by id or key) that should no longer be executed."""
+        if cb is not None:
+            return await cb(reason=reason, work_unit_id=work_unit_id)
+        return f"Cancelled work unit {work_unit_id or 'active'}: {reason}"
+
+    return cancel_work_unit
 
 
 def _build_commit_verified_tool(
@@ -498,6 +522,8 @@ def collect_orchestration_tools(
     replace_work_unit_callback: Callable[..., Awaitable[str]] | None = None,
     escalate_callback: Callable[..., Awaitable[str]] | None = None,
     resolve_callback: Callable[..., Awaitable[str]] | None = None,
+    skip_work_unit_callback: Callable[..., Awaitable[str]] | None = None,
+    cancel_work_unit_callback: Callable[..., Awaitable[str]] | None = None,
     commit_verified_callback: Callable[..., Awaitable[str]] | None = None,
     status_callback: Callable[..., Awaitable[str]] | None = None,
     complete_session_callback: Callable[..., Awaitable[str]] | None = None,
@@ -533,6 +559,8 @@ def collect_orchestration_tools(
             lambda: _build_escalate_tool(escalate_callback, tool_name="escalate_to_tech_lead"),
         ),
         ("resolve_work_unit", lambda: _build_resolve_tool(resolve_callback)),
+        ("skip_work_unit", lambda: _build_skip_work_unit_tool(skip_work_unit_callback)),
+        ("cancel_work_unit", lambda: _build_cancel_work_unit_tool(cancel_work_unit_callback)),
         ("commit_verified_work_unit", lambda: _build_commit_verified_tool(commit_verified_callback)),
         ("get_work_unit_status", lambda: _build_status_tool(status_callback)),
         ("complete_session", lambda: _build_complete_session_tool(complete_session_callback)),

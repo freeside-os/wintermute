@@ -201,7 +201,7 @@ async def test_in_turn_batch_and_dag_and_overlap_rejection(tmp_path: Path) -> No
                 ]
             )
             dag_res = await tools["submit_work_unit_dag"](dag_json=good_dag)
-            assert "Executed DAG (2 node(s)" in dag_res
+            assert "Executed DAG (2 WorkUnit(s)" in dag_res
 
             batch_res = await tools["dispatch_work_units"](
                 units_json=json.dumps(
@@ -303,8 +303,12 @@ async def test_in_turn_escalation_recovery_and_plan_mode_gate(tmp_path: Path) ->
         )
         assert exec_res.completed is True
         assert exec_res.task.status == TaskStatus.READY_FOR_REVIEW
-        assert len(exec_res.work_units) == 2
-        assert exec_res.work_units[0].status == "ESCALATED"
-        assert exec_res.work_units[1].status == "COMPLETED"
+        assert len(exec_res.work_units) == 1
+        assert exec_res.work_units[0].attempt == 2
+        assert exec_res.work_units[0].status == "COMPLETED"
+        attempts = await container.storage.list_work_unit_attempts(
+            exec_res.task.id, work_unit_id=exec_res.work_units[0].id
+        )
+        assert [(a.attempt, a.status) for a in attempts] == [(1, "ESCALATED")]
     finally:
         container.shutdown()

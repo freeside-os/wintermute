@@ -85,23 +85,20 @@ class TaskStatus(StrEnum):
 class WorkUnitStatus(StrEnum):
     PENDING = "PENDING"
     RUNNING = "RUNNING"
-    WAITING_FOR_INPUT = "WAITING_FOR_INPUT"
     PAUSED = "PAUSED"
-    PAUSED_BUDGET = "PAUSED_BUDGET"
     ESCALATED = "ESCALATED"
-    COMMITTED = "COMMITTED"
-    RESOLVED = "RESOLVED"
-    FAILED = "FAILED"
-    CANCELLED = "CANCELLED"
-
-
-class DagNodeStatus(StrEnum):
-    PENDING = "PENDING"
-    RUNNING = "RUNNING"
     COMPLETED = "COMPLETED"
+    SKIPPED = "SKIPPED"
     FAILED = "FAILED"
-    BLOCKED = "BLOCKED"
     CANCELLED = "CANCELLED"
+
+    @property
+    def is_terminal(self) -> bool:
+        return self in {
+            WorkUnitStatus.COMPLETED,
+            WorkUnitStatus.SKIPPED,
+            WorkUnitStatus.CANCELLED,
+        }
 
 
 class PullRequestState(StrEnum):
@@ -206,26 +203,6 @@ class PipelineTemplate:
 
 
 @dataclass(slots=True)
-class DagNode:
-    id: str
-    task_id: str
-    node_key: str
-    title: str
-    domain: str
-    target: str | None = None
-    file_scopes: list[str] = field(default_factory=list)
-    depends_on: list[str] = field(default_factory=list)
-    pipeline_template: str = ""
-    complexity: str = "simple"
-    skills: list[str] = field(default_factory=list)
-    prompt: str = ""
-    status: str = "PENDING"
-    active_work_unit_id: str | None = None
-    created_at: str = field(default_factory=utcnow_iso)
-    updated_at: str = field(default_factory=utcnow_iso)
-
-
-@dataclass(slots=True)
 class WorkUnit:
     id: str
     task_id: str
@@ -236,18 +213,48 @@ class WorkUnit:
     complexity: str = "simple"
     skills: list[str] = field(default_factory=list)
     prompt: str = ""
+    key: str = ""
+    depends_on: list[str] = field(default_factory=list)
+    file_scopes: list[str] = field(default_factory=list)
     current_stage_idx: int = 0
     current_stage_name: str = ""
     gate_attempts: dict[str, int] = field(default_factory=dict)
     last_file_modified_at: float = 0.0
     last_gate_passed_at: float = 0.0
     commit_sha: str | None = None
-    status: str = "PENDING"
+    status: str = WorkUnitStatus.PENDING.value
+    pause_reason: str = ""
     summary: str = ""
-    dag_node_id: str | None = None
     attempt: int = 1
     kind: str = "execution"
-    replaces_work_unit_id: str | None = None
+    created_at: str = field(default_factory=utcnow_iso)
+    updated_at: str = field(default_factory=utcnow_iso)
+
+
+@dataclass(frozen=True, slots=True)
+class WorkUnitAttempt:
+    """Append-only, read-only history entry recording a completed/retired WorkUnit attempt."""
+
+    id: str
+    task_id: str
+    work_unit_id: str
+    attempt: int
+    status: str
+    stage_name: str = ""
+    prompt: str = ""
+    summary: str = ""
+    commit_sha: str | None = None
+    created_at: str = field(default_factory=utcnow_iso)
+
+
+@dataclass(slots=True)
+class QueuedFollowup:
+    """Persisted follow-up prompt or work-unit job queued while a session is busy."""
+
+    id: str
+    task_id: str
+    payload: dict[str, Any] = field(default_factory=dict)
+    created_at: str = field(default_factory=utcnow_iso)
 
 
 @dataclass(slots=True)
@@ -283,12 +290,17 @@ class Task:
     plan_markdown: str | None = None
     plan_approved: bool = False
     pending_question: str | None = None
+    pending_interaction: dict[str, Any] | None = None
+    task_options: dict[str, Any] = field(default_factory=dict)
     review_summary: str | None = None
     completion_report: dict[str, Any] | None = None
     error_message: str | None = None
     created_at: str = field(default_factory=utcnow_iso)
     updated_at: str = field(default_factory=utcnow_iso)
     attachments: list[Attachment] = field(default_factory=list)
+
+
+Session = Task
 
 
 @dataclass(slots=True)
@@ -302,6 +314,7 @@ class SubagentRun:
     status: str = "RUNNING"
     prompt: str = ""
     summary: str = ""
+    attempt: int = 1
     prompt_tokens: int = 0
     cached_tokens: int = 0
     candidate_tokens: int = 0

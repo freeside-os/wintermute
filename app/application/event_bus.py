@@ -37,7 +37,37 @@ class EventBus:
         return self._closed
 
     @staticmethod
-    def _push_nowait(q: asyncio.Queue[StreamEvent | None], item: StreamEvent | None) -> None:
+    def _push_nowait(
+        q: asyncio.Queue[StreamEvent | None],
+        item: StreamEvent | None,
+        *,
+        task_id: str = "*",
+    ) -> bool:
+        """Push an event without blocking. Returns True if an older event was evicted."""
+        evicted = False
+        if q.full():
+            try:
+                q.get_nowait()
+                evicted = True
+            except asyncio.QueueEmpty:
+                pass
+        if evicted and item is not None and item.event_type != "STATE_RESYNC":
+            # Make room for a STATE_RESYNC signal so SSE clients know to refresh the snapshot.
+            if q.full():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            resync = StreamEvent(
+                seq=None,
+                task_id=task_id,
+                event_type="STATE_RESYNC",
+                payload={"reason": "queue_overflow"},
+            )
+            try:
+                q.put_nowait(resync)
+            except asyncio.QueueFull:
+                pass
         if q.full():
             try:
                 q.get_nowait()
@@ -47,6 +77,7 @@ class EventBus:
             q.put_nowait(item)
         except asyncio.QueueFull:
             pass
+        return evicted
 
     def close(self) -> None:
         """Signal all active SSE subscribers to close their streams promptly."""
@@ -76,7 +107,7 @@ class EventBus:
             + list(self._subscribers.get("*", ()))
         )
         for q in targets:
-            self._push_nowait(q, evt)
+            self._push_nowait(q, evt, task_id=task_id)
         return evt
 
     @asynccontextmanager

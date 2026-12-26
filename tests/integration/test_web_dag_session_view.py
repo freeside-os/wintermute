@@ -14,7 +14,14 @@ from app.application.ports import StageTurnResult
 from app.bootstrap.config import load_config
 from app.bootstrap.container import build_container
 from app.domain.cost import TokenUsage
-from app.domain.models import AgentRole, DagNode, SubagentRun, Task, TaskStatus, WorkUnit
+from app.domain.models import (
+    AgentRole,
+    SubagentRun,
+    Task,
+    TaskStatus,
+    WorkUnit,
+    WorkUnitAttempt,
+)
 
 
 @pytest.mark.asyncio
@@ -60,23 +67,28 @@ async def test_web_session_view_groups_work_units_and_troubleshooter_under_dag_n
     )
     await container.storage.upsert_task(task)
 
-    node1 = DagNode(
-        id="node_step1",
+    wu1 = WorkUnit(
+        id="wu_step1",
         task_id=task.id,
-        node_key="step_docs",
+        key="step_docs",
         title="Update Docs",
         domain="docs",
         target="README.md",
         file_scopes=["README.md"],
         depends_on=[],
         pipeline_template="standard_change",
+        current_stage_idx=2,
+        current_stage_name="review",
         status="COMPLETED",
-        active_work_unit_id="wu_attempt2",
+        commit_sha="abcdef123456",
+        summary="Retry succeeded after troubleshooter diagnosis.",
+        attempt=2,
+        kind="execution",
     )
-    node2 = DagNode(
-        id="node_step2",
+    wu2 = WorkUnit(
+        id="wu_step2",
         task_id=task.id,
-        node_key="step_verify",
+        key="step_verify",
         title="Verify Wintermute",
         domain="wintermute",
         target="session_view",
@@ -84,55 +96,22 @@ async def test_web_session_view_groups_work_units_and_troubleshooter_under_dag_n
         depends_on=["step_docs"],
         pipeline_template="investigation_audit",
         status="COMPLETED",
-        active_work_unit_id="wu_step2",
-    )
-    await container.storage.upsert_dag_nodes([node1, node2])
-
-    wu1 = WorkUnit(
-        id="wu_attempt1",
-        task_id=task.id,
-        title="Update Docs",
-        domain="docs",
-        target="README.md",
-        pipeline_template="standard_change",
-        status="ESCALATED",
-        summary="Initial attempt failed lint check.",
-        dag_node_id=node1.id,
-        attempt=1,
-        kind="execution",
-    )
-    wu2 = WorkUnit(
-        id="wu_attempt2",
-        task_id=task.id,
-        title="Update Docs",
-        domain="docs",
-        target="README.md",
-        pipeline_template="standard_change",
-        current_stage_idx=2,
-        current_stage_name="review",
-        status="COMPLETED",
-        commit_sha="abcdef123456",
-        summary="Retry succeeded after troubleshooter diagnosis.",
-        dag_node_id=node1.id,
-        attempt=2,
-        kind="retry",
-        replaces_work_unit_id="wu_attempt1",
-    )
-    wu3 = WorkUnit(
-        id="wu_step2",
-        task_id=task.id,
-        title="Verify Wintermute",
-        domain="wintermute",
-        target="session_view",
-        pipeline_template="investigation_audit",
-        status="COMPLETED",
         summary="Downstream verification passed.",
-        dag_node_id=node2.id,
         attempt=1,
         kind="execution",
     )
-    for wu in (wu1, wu2, wu3):
-        await container.storage.upsert_work_unit(wu)
+    await container.storage.upsert_work_units([wu1, wu2])
+    await container.storage.record_work_unit_attempt(
+        WorkUnitAttempt(
+            id="att_step1_1",
+            task_id=task.id,
+            work_unit_id=wu1.id,
+            attempt=1,
+            status="ESCALATED",
+            stage_name="validate_1",
+            summary="Initial attempt failed lint check.",
+        )
+    )
 
     await container.storage.upsert_subagent_run(
         SubagentRun(
@@ -145,6 +124,7 @@ async def test_web_session_view_groups_work_units_and_troubleshooter_under_dag_n
             status="COMPLETED",
             prompt="Inspect diff",
             summary="Found trailing whitespace in README.md",
+            attempt=1,
             total_tokens=200,
             usd_cost=0.01,
         )
@@ -153,13 +133,14 @@ async def test_web_session_view_groups_work_units_and_troubleshooter_under_dag_n
         SubagentRun(
             id="run_rev1",
             task_id=task.id,
-            work_unit_id=wu2.id,
+            work_unit_id=wu1.id,
             role=AgentRole.REVIEWER,
             model_alias="neon",
             model_id="gemini-neon",
             status="COMPLETED",
             prompt="Review diff",
             summary="LGTM: formatting looks clean",
+            attempt=2,
             total_tokens=150,
             usd_cost=0.005,
         )
