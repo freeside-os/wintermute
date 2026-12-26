@@ -738,3 +738,105 @@ async def test_review_fix_pass_requires_fresh_edits(tmp_path: Path):
     assert result.escalated_to_tech_lead is True
 
 
+@pytest.mark.asyncio
+async def test_troubleshoot_build_halt_retries_in_place_and_never_skips_to_review(
+    tmp_path: Path,
+):
+    """A run_only_on_failure stage halting with MAX_MODEL_CALLS_EXCEEDED must retry in place, never skip to review."""
+    troubleshoot_calls = 0
+
+    async def turn_runner(ctx: dict) -> StageTurnResult:
+        nonlocal troubleshoot_calls
+        role = ctx["role"]
+        usage = TokenUsage(prompt_tokens=40, candidate_tokens=10, total_tokens=50)
+        if role == AgentRole.TROUBLESHOOTER:
+            troubleshoot_calls += 1
+            return StageTurnResult(
+                response_text="Still debugging OOM",
+                usage=usage,
+                files_modified=True,
+                stop_reason="MAX_MODEL_CALLS_EXCEEDED",
+            )
+        if role == AgentRole.REVIEWER:
+            raise AssertionError("compliance_review must not run after a halted troubleshoot_build")
+        wt_file = Path(ctx["worktree_path"]) / "packages" / "mise" / "package.manifest"
+        wt_file.parent.mkdir(parents=True, exist_ok=True)
+        wt_file.write_text('[package]\nname = "mise"\n', encoding="utf-8")
+        return StageTurnResult(response_text="Scaffolded", usage=usage, files_modified=True)
+
+    async def cmd_runner(cmd: list[str], cwd: Path, env: dict) -> tuple[int, str, str]:
+        if "build" in cmd:
+            return 1, "", "SIGKILL OOM"
+        return 0, "ok", ""
+
+    _, storage, _, _, engine = await _setup_engine(tmp_path, turn_runner, cmd_runner)
+    task = Task(id="t_ts_halt", title="Create mise", prompt="Create mise", status=TaskStatus.RUNNING)
+    await storage.upsert_task(task)
+    wu = WorkUnit(
+        id="wu_ts_halt",
+        task_id=task.id,
+        title="packages: mise",
+        domain="packages",
+        target="mise",
+        pipeline_template="package_lifecycle",
+    )
+
+    result = await engine.execute_work_unit(task, wu)
+    assert result.completed is False
+    assert result.escalated_to_tech_lead is True
+    assert "compliance_review" not in result.stage_history
+    assert troubleshoot_calls == 3
+    assert "MAX_MODEL_CALLS_EXCEEDED" in result.escalation_reason
+
+
+@pytest.mark.asyncio
+async def test_troubleshoot_build_explicit_escalation_before_halt_escalates_immediately(
+    tmp_path: Path,
+):
+    """If troubleshoot_build calls escalate_to_orchestrator and also hits MAX_MODEL_CALLS_EXCEEDED, escalate immediately."""
+    troubleshoot_calls = 0
+
+    async def turn_runner(ctx: dict) -> StageTurnResult:
+        nonlocal troubleshoot_calls
+        role = ctx["role"]
+        usage = TokenUsage(prompt_tokens=40, candidate_tokens=10, total_tokens=50)
+        if role == AgentRole.TROUBLESHOOTER:
+            troubleshoot_calls += 1
+            tools = {getattr(t, "__name__", ""): t for t in ctx.get("tools", ())}
+            await tools["escalate_to_orchestrator"](brief="OOM SIGKILL compiling mise lib")
+            return StageTurnResult(
+                response_text="Escalated",
+                usage=usage,
+                files_modified=True,
+                stop_reason="MAX_MODEL_CALLS_EXCEEDED",
+            )
+        wt_file = Path(ctx["worktree_path"]) / "packages" / "mise" / "package.manifest"
+        wt_file.parent.mkdir(parents=True, exist_ok=True)
+        wt_file.write_text('[package]\nname = "mise"\n', encoding="utf-8")
+        return StageTurnResult(response_text="Scaffolded", usage=usage, files_modified=True)
+
+    async def cmd_runner(cmd: list[str], cwd: Path, env: dict) -> tuple[int, str, str]:
+        if "build" in cmd:
+            return 1, "", "SIGKILL OOM"
+        return 0, "ok", ""
+
+    _, storage, _, _, engine = await _setup_engine(tmp_path, turn_runner, cmd_runner)
+    task = Task(id="t_ts_esc", title="Create mise", prompt="Create mise", status=TaskStatus.RUNNING)
+    await storage.upsert_task(task)
+    wu = WorkUnit(
+        id="wu_ts_esc",
+        task_id=task.id,
+        title="packages: mise",
+        domain="packages",
+        target="mise",
+        pipeline_template="package_lifecycle",
+    )
+
+    result = await engine.execute_work_unit(task, wu)
+    assert result.completed is False
+    assert result.escalated_to_tech_lead is True
+    assert troubleshoot_calls == 1
+    assert "compliance_review" not in result.stage_history
+    assert "OOM SIGKILL compiling mise lib" in result.escalation_reason
+
+

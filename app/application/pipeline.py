@@ -856,6 +856,17 @@ class WorkUnitPipelineEngine:
                         },
                         event_callback=event_callback,
                     )
+                    if escalation_state:
+                        detail = escalation_state.get("brief") or (
+                            f"Stage '{stage.name}' escalated before halting ({normalized_stop})."
+                        )
+                        return await self._escalate(
+                            task,
+                            work_unit,
+                            stage_history,
+                            detail,
+                            event_callback=event_callback,
+                        )
                     attempts = work_unit.gate_attempts.get(stage.name, 0) + 1
                     work_unit.gate_attempts[stage.name] = attempts
                     await self.storage.upsert_work_unit(work_unit)
@@ -873,6 +884,8 @@ class WorkUnitPipelineEngine:
                     last_failure_output = (
                         f"Stage '{stage.name}' halted early ({normalized_stop}); retrying."
                     )
+                    if stage.run_only_on_failure:
+                        forced_jump_idx = idx
                     continue
 
                 if escalation_state:
