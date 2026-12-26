@@ -2,7 +2,6 @@
 
 - Show model and thinking level on workunit details/main view
 - Syntax Highlight on diffs
-- Should reviewer change the files or only leave comments (in other words, should it be `read-only`)?
 
 # Next Features
 

@@ -1,4 +1,4 @@
-"""Web Workspace Console routes: git repo state, packages & build status, and direct `just` runner."""
+"""Web Workspace Console routes: git repo state, packages & build status, and direct `rig` runner."""
 
 from __future__ import annotations
 
@@ -189,12 +189,14 @@ def register_workspace_routes(
             )
         return json_response(pr_data)
 
+    @app.router.get("/api/workspace/rig/recipes")
     @app.router.get("/api/workspace/just/recipes")
     async def api_workspace_recipes(request: Request) -> Response:
         reload = as_bool(query_param(request, "reload"))
         module = query_param(request, "module")
         return json_response(ws.list_recipes(reload=reload, module=module))
 
+    @app.router.post("/api/workspace/rig/run")
     @app.router.post("/api/workspace/just/run")
     async def api_workspace_just_run(request: Request) -> Response:
         body = await parse_body(request)
@@ -228,6 +230,7 @@ def register_workspace_routes(
             return _render_job_detail(request, job, trigger="wm:workspace-jobs-refresh")
         return json_response({"job": job.to_dict()}, status=202)
 
+    @app.router.get("/api/workspace/rig/jobs")
     @app.router.get("/api/workspace/just/jobs")
     async def api_workspace_jobs(request: Request) -> Response:
         jobs = ws.list_jobs()
@@ -240,6 +243,7 @@ def register_workspace_routes(
             )
         return json_response({"jobs": jobs})
 
+    @app.router.get("/api/workspace/rig/jobs/{job_id}")
     @app.router.get("/api/workspace/just/jobs/{job_id}")
     async def api_workspace_job_detail(request: Request, job_id: str) -> Response:
         job, err_resp = _get_valid_job(job_id)
@@ -250,6 +254,7 @@ def register_workspace_routes(
             return _render_job_detail(request, job, trigger=trigger)
         return json_response({"job": job.to_dict()})
 
+    @app.router.post("/api/workspace/rig/jobs/{job_id}/cancel")
     @app.router.post("/api/workspace/just/jobs/{job_id}/cancel")
     async def api_workspace_job_cancel(request: Request, job_id: str) -> Response:
         try:

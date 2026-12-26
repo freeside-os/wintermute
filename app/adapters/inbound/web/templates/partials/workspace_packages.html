@@ -54,12 +54,12 @@
           <td class="wm-num wm-nowrap">
             <button type="button"
                     class="wm-btn-ghost wm-btn-sm"
-                    title="Run just pkg::build {{ p.name }}"
-                    hx-post="/api/workspace/just/run"
-                    hx-vals='{{ {"recipe": "pkg::build", "param_pkg_name": p.name} | tojson }}'
+                    title="Run rig build --pkg {{ p.name }}"
+                    hx-post="/api/workspace/rig/run"
+                    hx-vals='{{ {"recipe": "build", "param_pkg_name": p.name} | tojson }}'
                     hx-target="#workspace-job-detail"
                     hx-swap="outerHTML"
-                    x-on:click="tab = 'just'">
+                    x-on:click="tab = 'rig'">
               {{ ui.icon("play", 12) }} Build
             </button>
           </td>

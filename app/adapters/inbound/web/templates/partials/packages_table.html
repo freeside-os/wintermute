@@ -104,9 +104,9 @@
             {% endif %}
             <button type="button"
                     class="wm-btn-ghost wm-btn-sm"
-                    title="Run just pkg::build {{ p.package_name }}"
-                    hx-post="/api/workspace/just/run"
-                    hx-vals='{{ {"recipe": "pkg::build", "param_pkg_name": p.package_name} | tojson }}'
+                    title="Run rig build --pkg {{ p.package_name }}"
+                    hx-post="/api/workspace/rig/run"
+                    hx-vals='{{ {"recipe": "build", "param_pkg_name": p.package_name} | tojson }}'
                     hx-target="#workspace-job-detail"
                     hx-swap="outerHTML">
               {{ ui.icon("play", 12) }} {% if p.build_status in ("stale", "outdated") %}Rebuild{% else %}Build{% endif %}

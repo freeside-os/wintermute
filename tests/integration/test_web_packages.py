@@ -133,14 +133,14 @@ async def test_web_packages_page_check_ignore_and_upgrade(tmp_path: Path) -> Non
     try:
         client = TestClient(app)
 
-        # 1. GET /packages renders page, nav, build columns, and pkg::build action
+        # 1. GET /packages renders page, nav, build columns, and rig build action
         resp = await client.get("/packages")
         assert resp.status == 200
         html = await resp.text()
         assert "Packages" in html
         assert "<th>Built</th>" in html
         assert "<th>Modified</th>" in html
-        assert "pkg::build" in html
+        assert "Run rig build --pkg" in html
         assert "curl" in html
         assert "zlib" in html
         assert "/packages" in html
@@ -302,12 +302,12 @@ async def test_web_packages_stale_detection_and_artifacts(tmp_path: Path) -> Non
         resp = await client.get("/packages")
         assert resp.status == 200
         html = await resp.text()
-        assert "pkg::build-stale" in html
+        assert "Run rig build stale" in html
         assert "Rebuild stale (1)" in html
         assert "recipe modified" in html
         assert "Rebuild" in html
-        assert "sandbox::build" in html
-        assert "live::build" in html
+        assert "Run rig build sandbox" in html
+        assert "Run rig build live-iso" in html
         assert "STALE" in html
 
         stale_resp = await client.get("/api/packages/updates?build_status=stale")

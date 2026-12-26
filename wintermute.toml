@@ -125,27 +125,24 @@ docs = ["lint docs"]
 
 # 1. TDD Coding Pipeline (Rust / Python features & bugfixes)
 [pipeline.templates.tdd_coding]
-description = "Test-Driven Development: write/update tests first, implement, validate, refactor, re-validate if changed, commit."
+description = "Test-Driven Development: write/update tests first, implement, validate, read-only review (looping back on comments), commit."
 max_retries_per_gate = 3
 stages = [
     { name = "write_tests", kind = "agent", role = "coder", require_file_edits = true, instruction_hint = "Write or update unit/integration tests ONLY (under tests/ or *_test.py) covering the requirement. Do NOT edit production source files or justfiles in this stage — leave production changes for the next `implement` stage." },
-    { name = "implement", kind = "agent", role = "coder", require_file_edits = true, instruction_hint = "Implement the production code to satisfy the tests." },
+    { name = "implement", kind = "agent", role = "coder", require_file_edits = true, instruction_hint = "Implement the production code to satisfy the tests (and address any reviewer comments if returning from review)." },
     { name = "validate_green", kind = "gate", validators = [
         "@domain_test",
     ], on_fail_goto = "implement" },
-    { name = "refactor", kind = "agent", role = "reviewer", pass_git_diff = true, skip_next_gate_if_unmodified = true, instruction_hint = "Review git diff for quality, duplication, and style. Refactor if needed or reply LGTM with no edits." },
-    { name = "validate_refactor", kind = "gate", validators = [
-        "@domain_test",
-    ], on_fail_goto = "implement" },
+    { name = "review", kind = "agent", role = "reviewer", read_only = true, pass_git_diff = true, on_fail_goto = "implement", instruction_hint = "Review git diff for quality, duplication, and style without editing files. Approve (LGTM) if clean, or set approved=false with actionable issues for the coder to address." },
     { name = "commit", kind = "commit", capture_knowledge = true },
 ]
 
 # 2. Package Lifecycle Pipeline (create, import, upgrade, fix)
 [pipeline.templates.package_lifecycle]
-description = "Freeside packaging flow: fast static manifest/dep verification before heavy sandbox build, troubleshooting loop, compliance review, and commit."
+description = "Freeside packaging flow: fast static manifest/dep verification before heavy sandbox build, troubleshooting loop, read-only compliance review (looping back on comments), and commit."
 max_retries_per_gate = 3
 stages = [
-    { name = "scaffold_or_edit", kind = "agent", role = "coder", require_file_edits = true, instruction_hint = "Author or update package.manifest, package.justfile, and patches using Freeside packaging conventions." },
+    { name = "scaffold_or_edit", kind = "agent", role = "coder", require_file_edits = true, instruction_hint = "Author or update package.manifest, package.justfile, and patches using Freeside packaging conventions (and address any reviewer comments if returning from review)." },
     { name = "static_verify", kind = "gate", validators = [
         "utils pkg verify",
         "utils pkg resolve",
@@ -154,27 +151,20 @@ stages = [
         "build",
     ], on_fail_goto = "troubleshoot_build" },
     { name = "troubleshoot_build", kind = "agent", role = "troubleshooter", run_only_on_failure = true, attach_build_logs = true, on_complete_goto = "static_verify", instruction_hint = "Diagnose the sandbox build failure using attached logs and memory, apply the fix, and record the lesson." },
-    { name = "compliance_review", kind = "agent", role = "reviewer", pass_git_diff = true, skip_next_gate_if_unmodified = true, instruction_hint = "Audit package diff for dynamic variables, DESTDIR usage, and [build.environment] conventions. Reply LGTM if clean." },
-    { name = "reverify_after_review", kind = "gate", validators = [
-        "utils pkg verify",
-        "build",
-    ], on_fail_goto = "troubleshoot_build" },
+    { name = "compliance_review", kind = "agent", role = "reviewer", read_only = true, pass_git_diff = true, on_fail_goto = "scaffold_or_edit", instruction_hint = "Audit package diff for dynamic variables, DESTDIR usage, and [build.environment] conventions without editing files. Approve (LGTM) if clean, or set approved=false with actionable issues." },
     { name = "commit", kind = "commit", capture_knowledge = true },
 ]
 
 # 3. Standard Change Pipeline (docs, justfiles, configs, general edits)
 [pipeline.templates.standard_change]
-description = "Implement -> Validate -> Refactor -> Validate (if modified) -> Commit."
+description = "Implement -> Validate -> Read-Only Review (looping back on comments) -> Commit."
 max_retries_per_gate = 3
 stages = [
     { name = "implement", kind = "agent", role = "coder", require_file_edits = true },
     { name = "validate_1", kind = "gate", validators = [
         "@domain_test",
     ], on_fail_goto = "implement" },
-    { name = "refactor", kind = "agent", role = "reviewer", pass_git_diff = true, skip_next_gate_if_unmodified = true },
-    { name = "validate_2", kind = "gate", validators = [
-        "@domain_test",
-    ], on_fail_goto = "implement" },
+    { name = "review", kind = "agent", role = "reviewer", read_only = true, pass_git_diff = true, on_fail_goto = "implement", instruction_hint = "Review git diff for quality and Freeside conventions without editing files. Approve (LGTM) if clean, or set approved=false with actionable issues." },
     { name = "commit", kind = "commit" },
 ]
 
@@ -189,17 +179,14 @@ stages = [
 
 # 5. Verify & Commit Pipeline (recovery / pre-existing uncommitted worktree edits)
 [pipeline.templates.verify_and_commit]
-description = "Validate existing uncommitted worktree edits, run reviewer audit, re-validate if modified, and commit."
+description = "Validate existing uncommitted worktree edits, run read-only reviewer audit (looping back on comments), and commit."
 max_retries_per_gate = 3
 stages = [
     { name = "validate_existing", kind = "gate", validators = [
         "@domain_test",
     ], on_fail_goto = "troubleshoot_existing" },
-    { name = "troubleshoot_existing", kind = "agent", role = "troubleshooter", run_only_on_failure = true, attach_build_logs = true, on_complete_goto = "validate_existing", instruction_hint = "Fix the validation failure in the existing uncommitted worktree changes." },
-    { name = "review", kind = "agent", role = "reviewer", pass_git_diff = true, skip_next_gate_if_unmodified = true, instruction_hint = "Review uncommitted git diff for correctness and style. Refactor if needed or reply LGTM with no edits." },
-    { name = "validate_after_review", kind = "gate", validators = [
-        "@domain_test",
-    ], on_fail_goto = "troubleshoot_existing" },
+    { name = "troubleshoot_existing", kind = "agent", role = "troubleshooter", run_only_on_failure = true, attach_build_logs = true, on_complete_goto = "validate_existing", instruction_hint = "Fix the validation failure in the existing uncommitted worktree changes (and address any reviewer comments if returning from review)." },
+    { name = "review", kind = "agent", role = "reviewer", read_only = true, pass_git_diff = true, on_fail_goto = "troubleshoot_existing", instruction_hint = "Review uncommitted git diff for correctness and style without editing files. Approve (LGTM) if clean, or set approved=false with actionable issues." },
     { name = "commit", kind = "commit", capture_knowledge = true },
 ]
 
@@ -209,7 +196,7 @@ model = "gemini-4-neon"
 
 [models.hydrogen]
 provider = "gemini"
-model = "gemini-4-hydrogen"
+model = "gemini-4-helium"
 
 [agents.orchestrator]
 model = "neon"

@@ -262,10 +262,15 @@ def parse_rig_schema_json(payload: dict[str, Any]) -> dict[str, WorkspaceToolSpe
     return specs
 
 
+_READ_ONLY_TOOL_TIMEOUT_S = 120.0
+_DEFAULT_TOOL_TIMEOUT_S = 300.0
+_HEAVY_TOOL_TIMEOUT_S = 3600.0
+
+
 async def _default_command_runner(
     cmd: list[str], cwd: Path, env: dict[str, str]
 ) -> tuple[int, str, str]:
-    return await run_subprocess(cmd, cwd=cwd, env=env)
+    return await run_subprocess(cmd, cwd=cwd, env=env, timeout=_DEFAULT_TOOL_TIMEOUT_S)
 
 
 @dataclass(slots=True)
@@ -460,6 +465,13 @@ class RigToolSynthesizer(WorkspaceToolProviderPort):
             self.mcp_client = StdioMcpClient(command=cmd, cwd=ws_root)
         return self.mcp_client
 
+    def _resolve_timeout(self, spec: WorkspaceToolSpec) -> float:
+        if spec.lock_scope or spec.name == "build" or spec.name.startswith("build ") or spec.target == "build":
+            return _HEAVY_TOOL_TIMEOUT_S
+        if spec.read_only:
+            return _READ_ONLY_TOOL_TIMEOUT_S
+        return _DEFAULT_TOOL_TIMEOUT_S
+
     async def _invoke_backend(
         self,
         spec: WorkspaceToolSpec,
@@ -479,9 +491,13 @@ class RigToolSynthesizer(WorkspaceToolProviderPort):
                 payload["_workspace"] = str(wt_root)
             if wt_build_root:
                 payload["_build_root"] = wt_build_root
-            ok_mcp, out = await self._get_mcp_client().call_tool(
-                self._tool_fn_name(spec.name), payload
-            )
+            timeout_s = self._resolve_timeout(spec)
+            try:
+                ok_mcp, out = await self._get_mcp_client().call_tool(
+                    self._tool_fn_name(spec.name), payload, timeout=timeout_s
+                )
+            except TimeoutError as exc:
+                return 124, "", str(exc)
             return (0 if ok_mcp else 1), out, ""
         return await runner(cmd, cwd, env)
 

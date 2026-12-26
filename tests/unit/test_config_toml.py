@@ -30,12 +30,13 @@ def test_load_default_wintermute_toml():
         "sandbox_build",
         "troubleshoot_build",
         "compliance_review",
-        "reverify_after_review",
         "commit",
     ]
     assert pkg_tpl.stages[1].kind == StageKind.GATE
     assert pkg_tpl.stages[3].run_only_on_failure is True
-    assert pkg_tpl.stages[6].capture_knowledge is True
+    assert pkg_tpl.stages[4].read_only is True
+    assert pkg_tpl.stages[4].on_fail_goto == "scaffold_or_edit"
+    assert pkg_tpl.stages[5].capture_knowledge is True
 
 
 def test_hierarchical_override_merges_and_saves(tmp_path: Path):
@@ -140,6 +141,14 @@ def test_agent_instructions_autoresolve_override_and_sdk_default(tmp_path: Path)
     assert reviewer_prompt is not None
     assert not reviewer_prompt.startswith("---")
     assert "LGTM" in reviewer_prompt
+
+    reviewer_cfg = repo_cfg.agents["reviewer"]
+    assert reviewer_cfg.read_only is True
+    assert reviewer_cfg.is_tool_allowed("edit_file") is False
+    assert reviewer_cfg.is_tool_allowed("create_file") is False
+    assert reviewer_cfg.is_tool_allowed("save_memory_note") is False
+    assert reviewer_cfg.is_tool_allowed("run_command") is False
+    assert reviewer_cfg.is_tool_allowed("view_file") is True
 
     # 2. Local .wintermute/agents/<role>.md overrides wintermute/agents/<role>.md,
     #    and explicit agent_file overrides default <role>.md

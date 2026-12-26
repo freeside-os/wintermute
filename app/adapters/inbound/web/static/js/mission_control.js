@@ -812,7 +812,7 @@
   // ---------------------------------------------------------------------------
   const STATIC_COMMANDS = [
     { label: "Home — Quick guide", href: "/", group: "Go to" },
-    { label: "Workspace — repos, PRs & just", href: "/workspace", group: "Go to" },
+    { label: "Workspace — repos, PRs & rig", href: "/workspace", group: "Go to" },
     { label: "Packages — build state & upstream watch", href: "/packages", group: "Go to" },
     { label: "Sessions", href: "/sessions", group: "Go to" },
     { label: "Sessions needing attention", href: "/sessions?group=attention", group: "Go to" },

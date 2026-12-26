@@ -4,9 +4,16 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark light">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#090c14">
   <meta name="csrf-token" content="{{ csrf_token }}">
   <title>{% block title %}Wintermute Mission Control{% endblock %}</title>
+  <link rel="icon" href="/static/assets/favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="/static/assets/favicon-32x32.png" sizes="32x32" type="image/png">
+  <link rel="apple-touch-icon" href="/static/assets/apple-touch-icon.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/static/vendor/pico.min.css">
   <link rel="stylesheet" href="{{ asset_url('css/wintermute.css') }}">
   {#- mission_control.js must load before Alpine so its alpine:init listener registers in time -#}
@@ -38,7 +45,7 @@
   <aside class="wm-sidebar" aria-label="Mission Control">
     <div class="wm-sidebar-top">
       <a class="wm-brand" href="/" title="Wintermute" {% if current_path == "/" %}aria-current="page"{% endif %}>
-        <span class="wm-brand-mark" aria-hidden="true"></span>
+        <img src="/static/assets/logo.svg" alt="" width="24" height="24" class="wm-brand-mark" aria-hidden="true">
         <span class="wm-brand-text">Wintermute</span>
       </a>
       <button type="button" class="wm-sidebar-toggle" data-sidebar-toggle title="Collapse / expand sidebar ([)" aria-label="Toggle sidebar" aria-expanded="true" aria-keyshortcuts="[">

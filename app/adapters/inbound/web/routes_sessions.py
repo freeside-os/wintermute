@@ -269,17 +269,21 @@ def _resolve_stage_agent_role(
     return str(role)
 
 
+_NESTED_AGENT_ROLES = frozenset({AgentRole.TROUBLESHOOTER, AgentRole.REVIEWER})
+
+
 def _resolve_wu_agent(wu: Any, tpl: Any, config: Any) -> str:
-    """Resolve the active or most recent agent role for a work unit's current stage."""
+    """Resolve the primary (owner) agent role for a work unit."""
     stages = getattr(tpl, "stages", ()) or ()
     if not stages:
         return ""
-    idx = next(
-        (i for i, s in enumerate(stages) if s.name == wu.current_stage_name),
-        max(0, min(wu.current_stage_idx, len(stages) - 1)),
-    )
     stage = next(
-        (stages[i] for i in range(idx, -1, -1) if stages[i].kind == StageKind.AGENT),
+        (
+            s
+            for s in stages
+            if s.kind == StageKind.AGENT
+            and (s.role or "coder") not in {"troubleshooter", "reviewer"}
+        ),
         next((s for s in stages if s.kind == StageKind.AGENT), None),
     )
     if stage is None:
@@ -383,8 +387,11 @@ def _build_subtask_views(
             orphan_wus.append(w)
 
     ts_runs_by_wu: dict[str, list[dict[str, Any]]] = {}
+    sub_runs_by_wu: dict[str, list[dict[str, Any]]] = {}
     for r in subagent_runs:
-        if r.work_unit_id and r.role == AgentRole.TROUBLESHOOTER:
+        if not r.work_unit_id:
+            continue
+        if r.role == AgentRole.TROUBLESHOOTER:
             ts_runs_by_wu.setdefault(r.work_unit_id, []).append(
                 {
                     "id": r.id,
@@ -392,6 +399,29 @@ def _build_subtask_views(
                     "role": r.role.value,
                     "model": r.model_id or r.model_alias,
                     "status": r.status,
+                    "summary": r.summary,
+                    "usd_cost": r.usd_cost,
+                    "total_tokens": r.total_tokens,
+                    "started_at": r.started_at,
+                    "completed_at": r.completed_at,
+                }
+            )
+        if r.role in _NESTED_AGENT_ROLES:
+            sub_id_str = str(r.id)
+            run_dom_id = sub_id_str if sub_id_str.startswith("run_") else f"run_{sub_id_str}"
+            _, run_thinking = _resolve_agent_model_and_thinking(
+                r.role.value, config, latest_run=r
+            )
+            sub_runs_by_wu.setdefault(r.work_unit_id, []).append(
+                {
+                    "id": run_dom_id,
+                    "run_id": r.id,
+                    "work_unit_id": r.work_unit_id,
+                    "role": r.role.value,
+                    "model": r.model_id or r.model_alias,
+                    "thinking_level": run_thinking,
+                    "status": r.status,
+                    "prompt": r.prompt,
                     "summary": r.summary,
                     "usd_cost": r.usd_cost,
                     "total_tokens": r.total_tokens,
@@ -476,8 +506,19 @@ def _build_subtask_views(
             summary = comp_wu.get("summary") or summary
 
         ts_runs: list[dict[str, Any]] = []
+        sub_runs: list[dict[str, Any]] = []
+        parent_label = target or title or node_key
         for a in ordered_attempts:
             ts_runs.extend(ts_runs_by_wu.get(a["id"], ()))
+            for sr in sub_runs_by_wu.get(a["id"], ()):
+                sub_runs.append(
+                    {
+                        **sr,
+                        "parent_id": sub_id,
+                        "parent_label": parent_label,
+                    }
+                )
+        sub_runs.sort(key=lambda r: (r.get("started_at") or "", str(r["run_id"])))
 
         dep_nodes = []
         for dep_key in depends_on:
@@ -531,6 +572,8 @@ def _build_subtask_views(
             "replacement_count": replacement_count,
             "troubleshooter_runs": ts_runs,
             "troubleshooter_count": len(ts_runs),
+            "sub_runs": sub_runs,
+            "reviewer_count": sum(1 for sr in sub_runs if sr["role"] == AgentRole.REVIEWER.value),
         }
 
     for node in dag_nodes:
@@ -678,7 +721,7 @@ async def _load_shell_context(container: AppContainer) -> dict[str, Any]:
             "id": j["id"],
             "command": j["command_display"],
             "recipe": j["recipe"],
-            "href": f"/workspace?job_id={j['id']}#just",
+            "href": f"/workspace?job_id={j['id']}#rig",
         }
         for j in container.workspace_service.list_jobs()
         if j.get("status") == "running"
@@ -787,9 +830,9 @@ async def _load_session_detail_context(
     for r in subagent_runs:
         if r.work_unit_id:
             prev = latest_run_by_wu.get(r.work_unit_id)
-            if prev is None or (prev.role == AgentRole.TROUBLESHOOTER and r.role != AgentRole.TROUBLESHOOTER):
+            if prev is None or (prev.role in _NESTED_AGENT_ROLES and r.role not in _NESTED_AGENT_ROLES):
                 latest_run_by_wu[r.work_unit_id] = r
-            elif r.role != AgentRole.TROUBLESHOOTER:
+            elif r.role not in _NESTED_AGENT_ROLES:
                 latest_run_by_wu[r.work_unit_id] = r
 
     wu_items: list[dict[str, Any]] = []

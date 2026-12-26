@@ -2,11 +2,11 @@
 {% import "partials/_ui.html" as ui %}
 {% block title %}Workspace — Wintermute{% endblock %}
 {% block content %}
-<script type="application/json" id="wm-just-recipes">{{ recipes | tojson }}</script>
+<script type="application/json" id="wm-rig-recipes">{{ recipes | tojson }}</script>
 
 <div class="wm-page" x-data='{
-       tab: (["repos", "prs", "just"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "repos"),
-       recipes: JSON.parse(document.getElementById("wm-just-recipes").textContent || "[]"),
+       tab: (location.hash.slice(1) === "just" ? "rig" : (["repos", "prs", "rig"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "repos")),
+       recipes: JSON.parse(document.getElementById("wm-rig-recipes").textContent || "[]"),
        moduleFilter: "",
        selectedRecipe: "{{ recipes[0].name if recipes else "" }}",
        paramValues: {},
@@ -21,16 +21,28 @@
          this.moduleFilter = "";
          this.selectedRecipe = name;
          this.paramValues = Object.assign({}, params || {});
-         this.tab = "just";
+         this.tab = "rig";
        },
        commandPreview() {
-         if (!this.currentSpec) return "just";
-         const parts = ["just", this.currentSpec.name];
+         if (!this.currentSpec) return "rig";
+         const parts = ["rig", this.currentSpec.name];
          for (const p of this.currentSpec.parameters) {
-           const v = (this.paramValues[p.name] || "").trim();
-           if (v) parts.push(v);
-           else if (p.has_default) parts.push("[" + (p.default || "") + "]");
-           else parts.push("<" + p.name + ">");
+           const raw = this.paramValues[p.name];
+           if (p.kind === "option" || p.kind === "flag") {
+             const flag = p.flag || ("--" + p.name.replace(/_/g, "-"));
+             if (p.param_type === "boolean") {
+               if (raw === true || raw === "true" || raw === "1") parts.push(flag);
+             } else {
+               const v = String(raw || "").trim();
+               if (v) parts.push(flag, v);
+               else if (!p.has_default) parts.push(flag, "<" + p.name + ">");
+             }
+           } else {
+             const v = String(raw || "").trim();
+             if (v) parts.push(v);
+             else if (p.has_default) parts.push("[" + (p.default || "") + "]");
+             else parts.push("<" + p.name + ">");
+           }
          }
          return parts.join(" ");
        }
@@ -39,7 +51,7 @@
   <div class="wm-page-head">
     <div>
       <h1>Workspace</h1>
-      <p>Repository state, open pull requests, and direct <code>just</code> execution in <code
+      <p>Repository state, open pull requests, and direct <code>rig</code> execution in <code
           class="wm-mono">{{ workspace_root }}</code></p>
     </div>
     <div class="wm-page-actions">
@@ -56,7 +68,7 @@
     <span>Repos <strong>{{ repos | length }}</strong></span>
     <span>Uncommitted <strong class="{% if dirty_repos %}wm-tone-warn{% else %}wm-tone-ok{% endif %}">{{ dirty_repos |
         length }}</strong></span>
-    <span>Just targets <strong>{{ recipes | length }}</strong></span>
+    <span>Rig targets <strong>{{ recipes | length }}</strong></span>
     <span>Running jobs <strong class="{% if running_jobs %}wm-tone-run{% endif %}">{{ running_jobs | length
         }}</strong></span>
   </div>
@@ -69,8 +81,8 @@
       x-on:click="tab = 'prs'">
       Open PRs <span id="ws-prs-count" class="wm-count">…</span>
     </button>
-    <button type="button" class="wm-tab" role="tab" x-bind:aria-selected="tab === 'just'" x-on:click="tab = 'just'">
-      Just runner <span class="wm-count">{{ recipes | length }}</span>
+    <button type="button" class="wm-tab" role="tab" x-bind:aria-selected="tab === 'rig'" x-on:click="tab = 'rig'">
+      Rig runner <span class="wm-count">{{ recipes | length }}</span>
     </button>
   </div>
 
@@ -84,29 +96,29 @@
     </div>
   </section>
 
-  <section x-show="tab === 'just'" x-cloak>
+  <section x-show="tab === 'rig'" x-cloak>
     <div class="wm-card">
       <div class="wm-card-head">
-        <h2>Run <code>just</code> target directly</h2>
+        <h2>Run <code>rig</code> target directly</h2>
         <span class="wm-faint wm-small">Direct subprocess execution · no LLM involved</span>
       </div>
 
       <div class="wm-row" style="gap: 0.4rem; flex-wrap: wrap; margin-bottom: 0.9rem;">
         <span class="wm-faint wm-small">Presets:</span>
         <button type="button" class="wm-btn-ghost wm-btn-sm"
-          x-on:click="selectPreset('pkg::build-group', { group_name: 'linux' })">pkg::build-group linux</button>
+          x-on:click="selectPreset('build', { pkg_group: 'linux' })">rig build --pkg-group linux</button>
         <button type="button" class="wm-btn-ghost wm-btn-sm"
-          x-on:click="selectPreset('pkg::verify-all', {})">pkg::verify-all</button>
+          x-on:click="selectPreset('utils pkg verify', { verify_all: true })">rig utils pkg verify --all</button>
         <button type="button" class="wm-btn-ghost wm-btn-sm"
-          x-on:click="selectPreset('git::pull', {})">git::pull</button>
+          x-on:click="selectPreset('git pull', {})">rig git pull</button>
       </div>
 
-      <form method="POST" action="/api/workspace/just/run" hx-post="/api/workspace/just/run"
+      <form method="POST" action="/api/workspace/rig/run" hx-post="/api/workspace/rig/run"
         hx-target="#workspace-job-detail" hx-swap="outerHTML">
         <div class="wm-form-grid">
           <div>
-            <label for="just-module">Module</label>
-            <select id="just-module" x-model="moduleFilter"
+            <label for="rig-module">Module</label>
+            <select id="rig-module" x-model="moduleFilter"
               x-on:change="if (filteredRecipes.length && !filteredRecipes.some(r => r.name === selectedRecipe)) { selectedRecipe = filteredRecipes[0].name; paramValues = {}; }">
               <option value="">All modules</option>
               {% for m in recipe_modules %}
@@ -115,8 +127,8 @@
             </select>
           </div>
           <div>
-            <label for="just-recipe">Target</label>
-            <select id="just-recipe" name="recipe" x-model="selectedRecipe" x-on:change="paramValues = {}">
+            <label for="rig-target">Target</label>
+            <select id="rig-target" name="recipe" x-model="selectedRecipe" x-on:change="paramValues = {}">
               <template x-for="r in filteredRecipes" :key="r.name">
                 <option :value="r.name" x-text="r.name"></option>
               </template>
@@ -131,13 +143,19 @@
               <div class="wm-form-grid" style="margin-bottom: 0.75rem;">
                 <template x-for="p in currentSpec.parameters" :key="p.name">
                   <div>
-                    <label :for="'just-param-' + p.name">
+                    <label :for="'rig-param-' + p.name">
                       <span class="wm-mono" x-text="p.name"></span>
                       <span class="wm-faint wm-small" x-text="p.has_default ? '(optional)' : '(required)'"></span>
                     </label>
-                    <input type="text" :id="'just-param-' + p.name" :name="'param_' + p.name" :required="!p.has_default"
-                      :placeholder="p.has_default ? ('default: ' + (p.default || 'empty')) : ('Enter ' + p.name)"
-                      x-model="paramValues[p.name]">
+                    <template x-if="p.param_type === 'boolean'">
+                      <input type="checkbox" :id="'rig-param-' + p.name" :name="'param_' + p.name" value="true"
+                        x-model="paramValues[p.name]">
+                    </template>
+                    <template x-if="p.param_type !== 'boolean'">
+                      <input type="text" :id="'rig-param-' + p.name" :name="'param_' + p.name" :required="!p.has_default"
+                        :placeholder="p.has_default ? ('default: ' + (p.default || 'empty')) : ('Enter ' + p.name)"
+                        x-model="paramValues[p.name]">
+                    </template>
                   </div>
                 </template>
               </div>

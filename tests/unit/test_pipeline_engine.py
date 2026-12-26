@@ -84,8 +84,9 @@ async def test_tdd_coding_pipeline_skips_revalidation_when_reviewer_lgtm(tmp_pat
     async def turn_runner(ctx: dict) -> StageTurnResult:
         roles_seen.append(ctx["role"])
         prompt = ctx["prompt"]
-        # Reviewer makes 0 edits -> skip validate_refactor
+        # Reviewer runs read-only and makes 0 edits -> approve and commit
         if ctx["role"] == AgentRole.REVIEWER:
+            assert ctx["read_only"] is True
             return StageTurnResult(
                 response_text="LGTM",
                 usage=TokenUsage(prompt_tokens=100, candidate_tokens=20, total_tokens=120),
@@ -121,7 +122,6 @@ async def test_tdd_coding_pipeline_skips_revalidation_when_reviewer_lgtm(tmp_pat
     result = await engine.execute_work_unit(task, wu)
     assert result.completed is True
     assert result.escalated_to_tech_lead is False
-    # validate_refactor was skipped because reviewer made 0 edits
     assert len(executed_validators) == 1
     assert "straylight" in executed_validators[0] and "test" in executed_validators[0]
     assert roles_seen == [
@@ -129,7 +129,7 @@ async def test_tdd_coding_pipeline_skips_revalidation_when_reviewer_lgtm(tmp_pat
         AgentRole.SENIOR_CODER,
         AgentRole.REVIEWER,
     ]
-    assert "validate_refactor" not in result.stage_history
+    assert "review" in result.stage_history
 
 
 @pytest.mark.asyncio
@@ -528,5 +528,213 @@ async def test_coordinator_and_tech_lead_receive_search_memory_tool(tmp_path: Pa
     await container.session_runner.execute_prompt("Check elfutils", use_worktree=False)
 
     assert "search_memory" in seen_tools[AgentRole.ORCHESTRATOR]
+
+
+@pytest.mark.asyncio
+async def test_reviewer_rejection_loops_back_to_original_agent_with_comments(tmp_path: Path):
+    executed_validators: list[str] = []
+    roles_seen: list[AgentRole] = []
+    implement_prompts: list[str] = []
+    events_seen: list[str] = []
+    review_calls = 0
+
+    async def turn_runner(ctx: dict) -> StageTurnResult:
+        nonlocal review_calls
+        roles_seen.append(ctx["role"])
+        if ctx["role"] == AgentRole.REVIEWER:
+            assert ctx["read_only"] is True
+            review_calls += 1
+            if review_calls == 1:
+                return StageTurnResult(
+                    response_text="Needs cleanup",
+                    usage=TokenUsage(prompt_tokens=80, candidate_tokens=25, total_tokens=105),
+                    files_modified=False,
+                    structured_output={
+                        "approved": False,
+                        "summary": "Needs cleanup",
+                        "issues": [
+                            "Avoid unwrap() in lib.rs",
+                            "Add doc comment",
+                        ],
+                    },
+                )
+            return StageTurnResult(
+                response_text="LGTM",
+                usage=TokenUsage(prompt_tokens=80, candidate_tokens=10, total_tokens=90),
+                files_modified=False,
+                structured_output={
+                    "approved": True,
+                    "summary": "LGTM",
+                    "issues": [],
+                },
+            )
+
+        if "Pipeline Stage: implement" in ctx["prompt"]:
+            implement_prompts.append(ctx["prompt"])
+        wt_file = Path(ctx["worktree_path"]) / "straylight" / "lib.rs"
+        wt_file.parent.mkdir(parents=True, exist_ok=True)
+        wt_file.write_text(f"// pass {len(roles_seen)}\n", encoding="utf-8")
+        return StageTurnResult(
+            response_text=f"Implemented pass {len(implement_prompts)}",
+            usage=TokenUsage(prompt_tokens=150, candidate_tokens=40, total_tokens=190),
+            files_modified=True,
+        )
+
+    async def cmd_runner(cmd: list[str], cwd: Path, env: dict) -> tuple[int, str, str]:
+        executed_validators.append(" ".join(cmd))
+        return 0, "ok", ""
+
+    _, storage, _, _, engine = await _setup_engine(tmp_path, turn_runner, cmd_runner)
+    task = Task(id="t_rev_loop", title="Add flag", prompt="Implement flag", status=TaskStatus.RUNNING)
+    await storage.upsert_task(task)
+    wu = WorkUnit(
+        id="wu_rev_loop",
+        task_id=task.id,
+        title="Add flag",
+        domain="straylight",
+        target="straylight",
+        pipeline_template="tdd_coding",
+        complexity="complex",
+    )
+
+    result = await engine.execute_work_unit(
+        task,
+        wu,
+        event_callback=lambda ev, _payload: events_seen.append(ev),
+    )
+    assert result.completed is True
+    assert result.escalated_to_tech_lead is False
+    assert roles_seen == [
+        AgentRole.SENIOR_CODER,
+        AgentRole.SENIOR_CODER,
+        AgentRole.REVIEWER,
+        AgentRole.SENIOR_CODER,
+        AgentRole.REVIEWER,
+    ]
+    assert len(executed_validators) == 2
+    assert len(implement_prompts) == 2
+    assert "Reviewer Comments to Address:" not in implement_prompts[0]
+    assert "Reviewer Comments to Address:" in implement_prompts[1]
+    assert "Avoid unwrap() in lib.rs" in implement_prompts[1]
+    assert "Add doc comment" in implement_prompts[1]
+    assert "REVIEW_CHANGES_REQUESTED" in events_seen
+    assert "REVIEW_APPROVED" in events_seen
+    assert wu.summary == "Implemented pass 2"
+
+
+@pytest.mark.asyncio
+async def test_reviewer_rejection_escalates_after_max_retries(tmp_path: Path):
+    async def turn_runner(ctx: dict) -> StageTurnResult:
+        if ctx["role"] == AgentRole.REVIEWER:
+            assert ctx["read_only"] is True
+            return StageTurnResult(
+                response_text="Still broken",
+                usage=TokenUsage(prompt_tokens=60, candidate_tokens=20, total_tokens=80),
+                files_modified=False,
+                structured_output={
+                    "approved": False,
+                    "summary": "Still broken",
+                    "issues": ["Missing error handling in parser"],
+                },
+            )
+        wt_file = Path(ctx["worktree_path"]) / "straylight" / "lib.rs"
+        wt_file.parent.mkdir(parents=True, exist_ok=True)
+        wt_file.write_text("// updated\n", encoding="utf-8")
+        return StageTurnResult(
+            response_text="Updated files",
+            usage=TokenUsage(prompt_tokens=100, candidate_tokens=25, total_tokens=125),
+            files_modified=True,
+        )
+
+    async def cmd_runner(cmd: list[str], cwd: Path, env: dict) -> tuple[int, str, str]:
+        return 0, "ok", ""
+
+    _, storage, _, _, engine = await _setup_engine(tmp_path, turn_runner, cmd_runner)
+    task = Task(id="t_rev_esc", title="Parser fix", prompt="Fix parser", status=TaskStatus.RUNNING)
+    await storage.upsert_task(task)
+    wu = WorkUnit(
+        id="wu_rev_esc",
+        task_id=task.id,
+        title="Parser fix",
+        domain="straylight",
+        target="straylight",
+        pipeline_template="tdd_coding",
+        complexity="complex",
+    )
+
+    result = await engine.execute_work_unit(task, wu)
+    assert result.completed is False
+    assert result.escalated_to_tech_lead is True
+    assert "Missing error handling in parser" in result.escalation_reason
+
+
+@pytest.mark.asyncio
+async def test_review_fix_pass_requires_fresh_edits(tmp_path: Path):
+    implement_stop_gate_decisions: list[tuple[bool, str]] = []
+    review_calls = 0
+
+    async def turn_runner(ctx: dict) -> StageTurnResult:
+        nonlocal review_calls
+        if ctx["role"] == AgentRole.REVIEWER:
+            review_calls += 1
+            if review_calls == 1:
+                return StageTurnResult(
+                    response_text="Fix style",
+                    usage=TokenUsage(prompt_tokens=40, candidate_tokens=10, total_tokens=50),
+                    files_modified=False,
+                    structured_output={
+                        "approved": False,
+                        "summary": "Fix style",
+                        "issues": ["Rename variable x"],
+                    },
+                )
+            return StageTurnResult(
+                response_text="LGTM",
+                usage=TokenUsage(prompt_tokens=40, candidate_tokens=10, total_tokens=50),
+                files_modified=False,
+                structured_output={"approved": True, "summary": "LGTM", "issues": []},
+            )
+
+        if "Reviewer Comments to Address:" in ctx["prompt"]:
+            # Even with pre-existing dirty files in worktree, stop_gate must reject a no-op turn
+            stop_gate = ctx["stop_gate"]
+            assert stop_gate is not None
+            implement_stop_gate_decisions.append(await stop_gate("No changes made", 0))
+            return StageTurnResult(
+                response_text="No changes made",
+                usage=TokenUsage(prompt_tokens=40, candidate_tokens=10, total_tokens=50),
+                files_modified=False,
+            )
+
+        wt_file = Path(ctx["worktree_path"]) / "straylight" / "lib.rs"
+        wt_file.parent.mkdir(parents=True, exist_ok=True)
+        wt_file.write_text("pub fn ok() {}\n", encoding="utf-8")
+        return StageTurnResult(
+            response_text="Initial implementation",
+            usage=TokenUsage(prompt_tokens=80, candidate_tokens=20, total_tokens=100),
+            files_modified=True,
+        )
+
+    async def cmd_runner(cmd: list[str], cwd: Path, env: dict) -> tuple[int, str, str]:
+        return 0, "ok", ""
+
+    _, storage, _, _, engine = await _setup_engine(tmp_path, turn_runner, cmd_runner)
+    task = Task(id="t_fresh", title="Style fix", prompt="Implement", status=TaskStatus.RUNNING)
+    await storage.upsert_task(task)
+    wu = WorkUnit(
+        id="wu_fresh",
+        task_id=task.id,
+        title="Style fix",
+        domain="straylight",
+        target="straylight",
+        pipeline_template="standard_change",
+    )
+
+    result = await engine.execute_work_unit(task, wu)
+    assert implement_stop_gate_decisions
+    assert implement_stop_gate_decisions[0][0] is False
+    assert "requires creating or editing files" in implement_stop_gate_decisions[0][1]
+    assert result.completed is False
+    assert result.escalated_to_tech_lead is True
 
 

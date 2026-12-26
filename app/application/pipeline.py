@@ -86,6 +86,36 @@ def _is_trivial_summary(text: str) -> bool:
     return cleaned in {"", "lgtm", "ok", "done", "no changes needed", "no edits needed"}
 
 
+def _extract_review_verdict(structured_output: Any) -> tuple[bool, str, list[str]] | None:
+    """Extract `(approved, summary, issues)` from a reviewer stage's structured output."""
+    if isinstance(structured_output, dict) and "approved" in structured_output:
+        approved = bool(structured_output.get("approved"))
+        summary = str(structured_output.get("summary") or "").strip()
+        raw_issues = structured_output.get("issues") or []
+        issues = [str(item).strip() for item in raw_issues if str(item).strip()]
+        return approved, summary, issues
+    if structured_output is not None and hasattr(structured_output, "approved"):
+        approved = bool(structured_output.approved)
+        summary = str(getattr(structured_output, "summary", "") or "").strip()
+        raw_issues = getattr(structured_output, "issues", ()) or ()
+        issues = [str(item).strip() for item in raw_issues if str(item).strip()]
+        return approved, summary, issues
+    return None
+
+
+def _format_review_feedback(summary: str, issues: list[str], fallback_text: str = "") -> str:
+    """Format reviewer verdict summary and issues into actionable feedback for the coder."""
+    parts: list[str] = []
+    if summary and not _is_trivial_summary(summary):
+        parts.append(f"Summary: {summary}")
+    if issues:
+        bullet_lines = "\n".join(f"- {issue}" for issue in issues)
+        parts.append(f"Requested Changes:\n{bullet_lines}")
+    if not parts and fallback_text.strip():
+        parts.append(fallback_text.strip())
+    return "\n\n".join(parts)
+
+
 def _is_test_file_path(rel_path: str) -> bool:
     """Return True when *rel_path* (relative to workspace or sub-repo) is a test file or test fixture."""
     parts = [p for p in Path(rel_path).parts if p and p != "."]
@@ -240,6 +270,7 @@ class WorkUnitPipelineEngine:
         work_unit: WorkUnit,
         stage: StageSpec,
         last_failure_output: str,
+        review_feedback: str = "",
     ) -> str:
         sections: list[str] = [
             f"Task: {task.title}",
@@ -288,6 +319,19 @@ class WorkUnitPipelineEngine:
             compacted_diff = compact_diff_output(diff_text, max_chars=24_000)
             sections.append(
                 f"Git Diff to Review:\n```diff\n{compacted_diff or '(no diff)'}\n```"
+            )
+
+        if (
+            review_feedback
+            and stage.kind == StageKind.AGENT
+            and stage.role != AgentRole.REVIEWER.value
+        ):
+            compacted_review = compact_command_output(review_feedback, max_chars=12_000)
+            sections.append(
+                "Reviewer Comments to Address:\n"
+                "The read-only reviewer requested the following changes on your diff. "
+                "Address every item below and ensure all checks pass:\n"
+                f"{compacted_review}"
             )
 
         if last_failure_output and (stage.attach_build_logs or stage.kind == StageKind.AGENT):
@@ -473,6 +517,7 @@ class WorkUnitPipelineEngine:
 
         stage_history: list[str] = []
         last_failure_output = ""
+        last_review_feedback = ""
         last_recovered_failure = ""
         last_fix_summary = ""
         idx = max(0, min(work_unit.current_stage_idx, len(template.stages) - 1))
@@ -589,21 +634,30 @@ class WorkUnitPipelineEngine:
                     work_unit=work_unit,
                     stage=stage,
                     last_failure_output=last_failure_output,
+                    review_feedback=last_review_feedback,
                 )
                 if role_cfg.is_tool_allowed("escalate_to_orchestrator") or role_cfg.is_tool_allowed("escalate_to_tech_lead"):
-                    prompt = (
-                        f"{prompt}\n\n"
-                        "If no file changes are needed (e.g. target is already up-to-date and passes verification), "
-                        "or if you are blocked or need clarification from the Orchestrator, call "
-                        "`escalate_to_orchestrator(brief=...)` instead of making dummy edits or stopping with a question."
-                    )
+                    if effective_read_only:
+                        prompt = (
+                            f"{prompt}\n\n"
+                            "If you are blocked or need clarification from the Orchestrator, call "
+                            "`escalate_to_orchestrator(brief=...)` instead of stopping with a question."
+                        )
+                    else:
+                        prompt = (
+                            f"{prompt}\n\n"
+                            "If no file changes are needed (e.g. target is already up-to-date and passes verification), "
+                            "or if you are blocked or need clarification from the Orchestrator, call "
+                            "`escalate_to_orchestrator(brief=...)` instead of making dummy edits or stopping with a question."
+                        )
 
                 before_mtime = await self._get_latest_mtime(
                     task.id, domain=work_unit.domain, target=work_unit.target
                 )
+                require_fresh_edits = bool(last_review_feedback)
                 pre_existing_dirty = (
                     await self._has_uncommitted_target_edits(task.id, work_unit)
-                    if stage.require_file_edits
+                    if stage.require_file_edits and not require_fresh_edits
                     else False
                 )
 
@@ -615,6 +669,7 @@ class WorkUnitPipelineEngine:
                     stage_name: str = stage.name,
                     baseline_mtime: float = before_mtime,
                     has_prior_dirty: bool = pre_existing_dirty,
+                    fresh_edits_only: bool = require_fresh_edits,
                     esc_state: dict[str, str] = escalation_state,
                 ) -> tuple[bool, str]:
                     if not req_edits or esc_state:
@@ -626,8 +681,9 @@ class WorkUnitPipelineEngine:
                     )
                     if current_mtime > baseline_mtime:
                         return True, ""
-                    if has_prior_dirty or await self._has_uncommitted_target_edits(
-                        task.id, work_unit
+                    if not fresh_edits_only and (
+                        has_prior_dirty
+                        or await self._has_uncommitted_target_edits(task.id, work_unit)
                     ):
                         return True, ""
                     reason = (
@@ -717,7 +773,9 @@ class WorkUnitPipelineEngine:
                     )
                 if (
                     role != AgentRole.REVIEWER
-                    or files_modified
+                    or not stage.pass_git_diff
+                ) and (
+                    role != AgentRole.REVIEWER
                     or not _is_trivial_summary(turn.response_text)
                 ):
                     work_unit.summary = turn.response_text[:1000]
@@ -874,8 +932,9 @@ class WorkUnitPipelineEngine:
                     )
 
                 if stage.require_file_edits and not files_modified:
-                    if pre_existing_dirty or await self._has_uncommitted_target_edits(
-                        task.id, work_unit
+                    if not require_fresh_edits and (
+                        pre_existing_dirty
+                        or await self._has_uncommitted_target_edits(task.id, work_unit)
                     ):
                         work_unit.last_file_modified_at = max(
                             work_unit.last_file_modified_at, after_mtime or time.time()
@@ -907,10 +966,63 @@ class WorkUnitPipelineEngine:
                         )
                         continue
 
-                review_rejected = (
-                    isinstance(turn.structured_output, dict)
-                    and turn.structured_output.get("approved") is False
-                )
+                verdict = _extract_review_verdict(turn.structured_output)
+                review_rejected = verdict is not None and verdict[0] is False
+                if review_rejected:
+                    assert verdict is not None
+                    feedback = _format_review_feedback(
+                        verdict[1], verdict[2], turn.response_text
+                    )
+                    attempts = work_unit.gate_attempts.get(stage.name, 0) + 1
+                    work_unit.gate_attempts[stage.name] = attempts
+                    await self.storage.upsert_work_unit(work_unit)
+                    await self._emit(
+                        task.id,
+                        "REVIEW_CHANGES_REQUESTED",
+                        f"[{work_unit.id}] Reviewer requested changes (attempt {attempts}/{template.max_retries_per_gate}): {verdict[1] or 'See issues.'}",
+                        {
+                            "work_unit_id": work_unit.id,
+                            "stage": stage.name,
+                            "attempt": attempts,
+                            "summary": verdict[1],
+                            "issues": verdict[2],
+                            "on_fail_goto": stage.on_fail_goto or "",
+                        },
+                        event_callback=event_callback,
+                    )
+                    if attempts >= template.max_retries_per_gate or not stage.on_fail_goto:
+                        return await self._escalate(
+                            task,
+                            work_unit,
+                            stage_history,
+                            f"Review stage '{stage.name}' requested changes {attempts} time(s):\n{feedback}",
+                            event_callback=event_callback,
+                        )
+                    last_review_feedback = feedback
+                    target_idx = template.stage_index(stage.on_fail_goto)
+                    forced_jump_idx = target_idx
+                    idx = target_idx
+                    continue
+
+                if role == AgentRole.REVIEWER and stage.pass_git_diff:
+                    last_review_feedback = ""
+                    approved_summary = (
+                        verdict[1] if verdict is not None and verdict[1] else turn.response_text[:300]
+                    )
+                    await self._emit(
+                        task.id,
+                        "REVIEW_APPROVED",
+                        f"[{work_unit.id}] Reviewer approved changes.",
+                        {
+                            "work_unit_id": work_unit.id,
+                            "stage": stage.name,
+                            "summary": approved_summary,
+                        },
+                        event_callback=event_callback,
+                    )
+                else:
+                    last_review_feedback = ""
+
                 if (
                     stage.skip_next_gate_if_unmodified
                     and not files_modified

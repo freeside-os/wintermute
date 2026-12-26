@@ -108,6 +108,8 @@ async def test_web_session_view_groups_work_units_and_troubleshooter_under_dag_n
         domain="docs",
         target="README.md",
         pipeline_template="standard_change",
+        current_stage_idx=2,
+        current_stage_name="review",
         status="COMPLETED",
         commit_sha="abcdef123456",
         summary="Retry succeeded after troubleshooter diagnosis.",
@@ -147,6 +149,21 @@ async def test_web_session_view_groups_work_units_and_troubleshooter_under_dag_n
             usd_cost=0.01,
         )
     )
+    await container.storage.upsert_subagent_run(
+        SubagentRun(
+            id="run_rev1",
+            task_id=task.id,
+            work_unit_id=wu2.id,
+            role=AgentRole.REVIEWER,
+            model_alias="neon",
+            model_id="gemini-neon",
+            status="COMPLETED",
+            prompt="Review diff",
+            summary="LGTM: formatting looks clean",
+            total_tokens=150,
+            usd_cost=0.005,
+        )
+    )
 
     app = create_app(
         container=container,
@@ -167,9 +184,12 @@ async def test_web_session_view_groups_work_units_and_troubleshooter_under_dag_n
         st1 = next(s for s in api_j["subtasks"] if s["node_key"] == "step_docs")
         assert st1["attempt_count"] == 2
         assert st1["retry_count"] == 1
+        assert st1["agent"] == "doc_writer"
         assert st1["model"]
         assert st1["thinking_level"]
         assert len(st1["troubleshooter_runs"]) == 1
+        assert [sr["role"] for sr in st1["sub_runs"]] == ["troubleshooter", "reviewer"]
+        assert st1["reviewer_count"] == 1
         st2 = next(s for s in api_j["subtasks"] if s["node_key"] == "step_verify")
         assert st2["depends_on"] == ["step_docs"]
 
@@ -185,9 +205,12 @@ async def test_web_session_view_groups_work_units_and_troubleshooter_under_dag_n
         assert "Execution attempts (2)" in html
         assert "Out-of-DAG Troubleshooter runs (1)" in html
         assert "Found trailing whitespace in README.md" in html
+        assert "LGTM: formatting looks clean" in html
+        assert "x-show=\"sel === 'run_ts1'\"" in html
+        assert "x-show=\"sel === 'run_rev1'\"" in html
         assert "Depends on:" in html
 
-        # 3. HTMX work_units partial renders sub-task list & OOB details
+        # 3. HTMX work_units partial renders nested sub-agent tree & OOB details
         partial_r = await client.get(
             f"/sessions/{task.id}?partial=work_units",
             headers={"HX-Request": "true"},
@@ -195,7 +218,10 @@ async def test_web_session_view_groups_work_units_and_troubleshooter_under_dag_n
         assert partial_r.status == 200
         partial_html = await partial_r.text()
         assert "2x" in partial_html
-        assert "TS:1" in partial_html
+        assert "TS:1" not in partial_html
+        assert "wm-wu-children" in partial_html
+        assert 'data-wu-id="run_ts1"' in partial_html
+        assert 'data-wu-id="run_rev1"' in partial_html
         assert "deps:1" in partial_html
     finally:
         await app.stop()

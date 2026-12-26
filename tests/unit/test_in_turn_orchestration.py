@@ -85,6 +85,13 @@ async def test_in_turn_single_dispatch_and_complete_session_skips_wrap_up(tmp_pa
                 usage=TokenUsage(prompt_tokens=100, candidate_tokens=20, total_tokens=120),
                 stop_reason="STOP",
             )
+        if ctx.get("read_only") or role == AgentRole.REVIEWER:
+            return StageTurnResult(
+                response_text="LGTM",
+                usage=TokenUsage(prompt_tokens=20, candidate_tokens=5, total_tokens=25),
+                stop_reason="STOP",
+                files_modified=False,
+            )
         # Worker modifies docs/README.md in worktree
         (Path(ctx["worktree_path"]) / "docs" / "README.md").write_text("updated\n", encoding="utf-8")
         return StageTurnResult(
@@ -136,6 +143,8 @@ async def test_in_turn_parallel_dispatch_serializes_same_repo_and_runs_disjoint_
             await tools["complete_session"](summary="Done parallel test.")
             return StageTurnResult(response_text="Done.", usage=TokenUsage(total_tokens=10))
 
+        if ctx.get("read_only") or role == AgentRole.REVIEWER:
+            return StageTurnResult(response_text="LGTM", usage=TokenUsage(total_tokens=5), files_modified=False)
         wu = ctx["work_unit"]
         dom = wu.domain
         active_by_domain[dom] = active_by_domain.get(dom, 0) + 1
@@ -210,6 +219,8 @@ async def test_in_turn_batch_and_dag_and_overlap_rejection(tmp_path: Path) -> No
             await tools["complete_session"](summary="DAG and batch done.")
             return StageTurnResult(response_text="All done.", usage=TokenUsage(total_tokens=10))
 
+        if ctx.get("read_only") or role == AgentRole.REVIEWER:
+            return StageTurnResult(response_text="LGTM", usage=TokenUsage(total_tokens=5), files_modified=False)
         wu = ctx["work_unit"]
         if wu.domain == "docs":
             fname = "a.md" if wu.prompt == "1" else "b.md"
@@ -254,6 +265,9 @@ async def test_in_turn_escalation_recovery_and_plan_mode_gate(tmp_path: Path) ->
 
         if role == AgentRole.TROUBLESHOOTER:
             return StageTurnResult(response_text="Diagnosed missing edit.", usage=TokenUsage(total_tokens=5))
+
+        if ctx.get("read_only") or role == AgentRole.REVIEWER:
+            return StageTurnResult(response_text="LGTM", usage=TokenUsage(total_tokens=5), files_modified=False)
 
         if ctx["work_unit"].attempt == 1:
             # No edits -> triggers stop gate exhaustion -> ESCALATED

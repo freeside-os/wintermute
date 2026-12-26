@@ -25,7 +25,7 @@
 
     <section class="wm-pane wm-pane-center" aria-label="Sub-task details">
       <div class="wm-pane-head">
-        <h2>{{ ui.icon("activity", 13) }} <span x-text="sel === 'orchestrator' ? 'Orchestrator' : 'Sub-task'">{% if default_wu == 'orchestrator' %}Orchestrator{% else %}Sub-task{% endif %}</span></h2>
+        <h2>{{ ui.icon("activity", 13) }} <span x-text="sel === 'orchestrator' ? 'Orchestrator' : (sel.startsWith('run_') ? 'Agent run' : 'Sub-task')">{% if default_wu == 'orchestrator' %}Orchestrator{% else %}Sub-task{% endif %}</span></h2>
       </div>
       <div class="wm-pane-body">
         {% include "partials/wu_details.html" %}

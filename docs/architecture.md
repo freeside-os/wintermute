@@ -153,7 +153,7 @@ Every `WorkUnit` executes a declarative `PipelineTemplate` defined in [wintermut
    * Resolves the concrete `AgentRole` (e.g., `role = "coder"` maps to `doc_writer` when `domain == "docs"`, `senior_coder` when `complexity == "complex"`, or `junior_coder` when `complexity == "simple"`).
    * Builds an isolated stage prompt (`conversation_id = None`) combining stage instructions, explicit `WorkUnit.skills`, hybrid memory lessons (`KnowledgeService.prime_context`), optional `git diff` (`pass_git_diff = true`), failure output, and extracted package build logs (`attach_build_logs = true`).
    * Enforces `@hooks.stop` when `require_file_edits = true`: the agent cannot finish its turn unless files were modified in the worktree (either in the current turn or already present uncommitted in the worktree for that target) or it explicitly called `escalate_to_tech_lead`. During `write_tests`, `@hooks.pre_tool_call_decide` restricts edits to test files (`tests/`, `*_test.*`).
-   * Evaluates `skip_next_gate_if_unmodified`: if a `reviewer` stage replies `LGTM` with zero file modifications, the engine skips the subsequent redundant validation gate.
+   * Evaluates structured `ReviewVerdict` (`approved`, `summary`, `issues`) on `reviewer` stages: when `approved = false`, emits `REVIEW_CHANGES_REQUESTED` and jumps to `on_fail_goto` (e.g. `implement` or `scaffold_or_edit`) with the reviewer's comments injected into the stage prompt so the original agent addresses them and re-runs validation; when `approved = true`, emits `REVIEW_APPROVED` and advances to `commit` (also retains `skip_next_gate_if_unmodified` for custom templates).
 2. **`GATE` stage:**
    * Expands `@domain_test` (using `[pipeline.domain_test_targets]`) or explicit recipes (`pkg::verify`, `pkg::resolve`, `pkg::build`) and runs them deterministically via `JustToolSynthesizer.run_validator()`.
    * On pass: updates `work_unit.last_gate_passed_at = time.time()` and advances.
@@ -483,8 +483,7 @@ stages = [
     { name = "implement", kind = "agent", role = "coder", require_file_edits = true, instruction_hint = "Implement the change." },
     { name = "verify", kind = "gate", validators = ["@domain_test"], on_fail_goto = "troubleshoot" },
     { name = "troubleshoot", kind = "agent", role = "troubleshooter", run_only_on_failure = true, attach_build_logs = true, on_complete_goto = "verify" },
-    { name = "review", kind = "agent", role = "reviewer", pass_git_diff = true, skip_next_gate_if_unmodified = true },
-    { name = "reverify", kind = "gate", validators = ["@domain_test"], on_fail_goto = "troubleshoot" },
+    { name = "review", kind = "agent", role = "reviewer", read_only = true, pass_git_diff = true, on_fail_goto = "implement" },
     { name = "commit", kind = "commit", capture_knowledge = true },
 ]
 ```
@@ -495,11 +494,11 @@ stages = [
 * `validators`: Tuple of `just` targets (e.g., `"pkg::verify"`) or `"@domain_test"` (expands via `[pipeline.domain_test_targets]`).
 * `require_file_edits`: Enforces `@hooks.stop` and stage check requiring worktree file changes before advancing.
 * `pass_git_diff`: Attaches compacted `git diff` of the worktree to the stage prompt.
-* `skip_next_gate_if_unmodified`: Skips the immediately following `gate` stage when the agent makes zero file edits (ideal for `reviewer` `LGTM`).
+* `skip_next_gate_if_unmodified`: Skips the immediately following `gate` stage when the agent makes zero file edits (legacy/custom templates).
 * `run_only_on_failure`: Stage is skipped during normal linear progression and only entered via `on_fail_goto`.
 * `attach_build_logs`: Automatically runs `pkg::logs` for `packages` work units and attaches the compacted log tail.
 * `read_only`: Strips file-edit and shell-command capabilities for that stage.
-* `on_fail_goto` / `on_complete_goto`: Target stage name for conditional or loop transitions.
+* `on_fail_goto` / `on_complete_goto`: Target stage name for conditional or loop transitions (including routing rejected `reviewer` verdicts back to the implementing agent).
 * `capture_knowledge`: Automatically records a knowledge base note upon `commit`.
 
 ---

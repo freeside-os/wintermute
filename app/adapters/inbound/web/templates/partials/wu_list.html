@@ -32,10 +32,27 @@
           </span>
           <span>{{ st.status | lower }}</span>
           {% if st.attempt_count > 1 %}<span class="wm-wu-badge" title="{{ st.attempt_count }} execution attempts">{{ st.attempt_count }}x</span>{% endif %}
-          {% if st.troubleshooter_count > 0 %}<span class="wm-wu-badge wm-tone-warn" title="{{ st.troubleshooter_count }} troubleshooter run(s)">TS:{{ st.troubleshooter_count }}</span>{% endif %}
           {% if st.depends_on %}<span class="wm-wu-badge wm-faint" title="Depends on {{ st.depends_on | join(', ') }}">deps:{{ st.depends_on | length }}</span>{% endif %}
         </span>
       </button>
+      {% if st.sub_runs %}
+      <ul class="wm-wu-children" aria-label="Sub-agents for {{ st.target or st.title or st.node_key }}">
+        {% for sr in st.sub_runs %}
+        {% set sr_tone = sr.status | tone %}
+        <li>
+          <button type="button" class="wm-wu-item wm-wu-child wm-tone-{{ sr_tone }}" data-wu-id="{{ sr.id }}"
+                  x-on:click="select('{{ sr.id }}')" x-bind:aria-current="sel === '{{ sr.id }}'">
+            <span class="wm-dot {% if sr.status == 'RUNNING' %}wm-pulse{% endif %}" title="{{ sr.status }}"></span>
+            <span class="wm-wu-name" title="{{ sr.role }} ({{ sr.model or 'default' }})">{{ sr.role }}</span>
+            <span class="wm-wu-cost">{% if sr.usd_cost %}{{ sr.usd_cost | usd2 }}{% endif %}</span>
+            <span class="wm-wu-sub">
+              <span class="wm-truncate">{{ sr.status | lower }}{% if sr.model %} · {{ sr.model }}{% endif %}</span>
+            </span>
+          </button>
+        </li>
+        {% endfor %}
+      </ul>
+      {% endif %}
     </li>
     {% endfor %}
   </ul>

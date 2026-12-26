@@ -198,6 +198,7 @@
     <p class="wm-section-label">Out-of-DAG Troubleshooter runs ({{ st.troubleshooter_runs | length }})</p>
     <ul class="wm-ts-list">
       {% for ts in st.troubleshooter_runs %}
+      {% set ts_id = ts.id if ts.id.startswith('run_') else 'run_' ~ ts.id %}
       <li class="wm-ts-item">
         <div class="wm-attempt-head">
           <span class="wm-mono"><strong>{{ ts.role }}</strong> <span class="wm-faint">({{ ts.model }})</span></span>
@@ -205,6 +206,7 @@
           <span class="wm-mono wm-faint">{{ ts.work_unit_id }}</span>
           <span class="wm-grow"></span>
           <span class="wm-mono wm-small">{{ ts.usd_cost | usd2 }} · {{ ts.total_tokens | tokens_short }} tok</span>
+          <button type="button" class="wm-btn-ghost wm-btn-sm" x-on:click="select('{{ ts_id }}')">Inspect →</button>
         </div>
         {% if ts.summary %}
         <div class="wm-attempt-summary wm-small">{{ ts.summary | compact(280) }}</div>
@@ -214,5 +216,39 @@
     </ul>
     {% endif %}
   </article>
+  {% for sr in st.sub_runs %}
+  {% set sr_tone = sr.status | tone %}
+  <article x-show="sel === '{{ sr.id }}'" x-cloak aria-label="{{ sr.role }} run for {{ sr.parent_label }}">
+    <div class="wm-wu-head">
+      <div class="wm-grow">
+        <div style="margin-block-end: 0.45rem;">
+          <button type="button" class="wm-btn-ghost wm-btn-sm" x-on:click="select('{{ st.id }}')">← {{ sr.parent_label }}</button>
+        </div>
+        <h2>{{ sr.role }} <span class="wm-faint" style="font-weight: 400;">· {{ sr.parent_label }}</span></h2>
+        <div class="wm-kv">
+          {{ ui.status(sr.status) }}
+          {% if sr.model %}<span>Model <strong class="wm-mono">{{ sr.model }}</strong></span>{% endif %}
+          {% if sr.thinking_level %}<span>Thinking <strong class="wm-mono">{{ sr.thinking_level }}</strong></span>{% endif %}
+          <span>Cost <strong>{{ sr.usd_cost | usd }}</strong></span>
+          <span>Tokens <strong>{{ sr.total_tokens | tokens_short }}</strong></span>
+          <span class="wm-chip wm-mono" title="Work unit ID">{{ sr.work_unit_id }}</span>
+          {{ ui.id_chip(sr.run_id) }}
+        </div>
+      </div>
+    </div>
+
+    {% if sr.summary %}
+    <p class="wm-section-label">{% if sr.status in ["ESCALATED", "FAILED"] %}Why it stopped{% else %}Summary{% endif %}</p>
+    <div class="wm-summary wm-md wm-tone-{{ sr_tone }}">{{ sr.summary | md }}</div>
+    {% endif %}
+
+    {% if sr.prompt %}
+    <details class="wm-subrun-prompt">
+      <summary class="wm-section-label">Prompt</summary>
+      <pre class="wm-mono wm-small">{{ sr.prompt }}</pre>
+    </details>
+    {% endif %}
+  </article>
+  {% endfor %}
   {% endfor %}
 </div>

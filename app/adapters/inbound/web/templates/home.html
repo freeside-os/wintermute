@@ -17,7 +17,7 @@
   <div class="wm-stat-inline" aria-label="Live system overview">
     <span>Repos <strong class="{% if dirty_repos %}wm-tone-warn{% else %}wm-tone-ok{% endif %}">{{ dirty_repos }} dirty</strong> / {{ total_repos }}</span>
     <span>Packages <strong class="wm-tone-ok">{{ pkg_summary.built }} built</strong> / {{ pkg_summary.total }}</span>
-    <span>Just targets <strong>{{ recipe_count }}</strong></span>
+    <span>Rig targets <strong>{{ recipe_count }}</strong></span>
     <span>Active runners <strong class="{% if shell.just_jobs %}wm-tone-run{% endif %}">{{ shell.just_jobs | length }}</strong></span>
     <span>Running sessions <strong class="{% if shell.running %}wm-tone-run{% endif %}">{{ shell.running | length }}</strong></span>
     <span>Inbox <strong class="{% if shell.attention %}wm-tone-warn{% else %}wm-tone-ok{% endif %}">{{ shell.attention | length }}</strong></span>
@@ -33,12 +33,12 @@
       <p class="wm-muted wm-small">
         Inspect uncommitted git changes across all Freeside sub-repositories, compare
         <code>package.manifest</code> versions against built <code>.tar.gz</code> artifacts,
-        and execute <code>just</code> targets directly with live output and <strong>zero LLM cost</strong>.
+        and execute <code>rig</code> targets directly with live output and <strong>zero LLM cost</strong>.
       </p>
       <div class="wm-chips">
         <a href="/workspace#repos" class="wm-chip">Repositories</a>
         <a href="/workspace#packages" class="wm-chip">Packages</a>
-        <a href="/workspace#just" class="wm-chip">Just runner</a>
+        <a href="/workspace#rig" class="wm-chip">Rig runner</a>
       </div>
     </article>
 
@@ -85,9 +85,9 @@
         Press <kbd>Ctrl</kbd>+<kbd>K</kbd> for the command palette, <kbd>?</kbd> for all shortcuts (<kbd>[</kbd> sidebar, <kbd>]</kbd> chat, <kbd>d</kbd> review), or drive Wintermute from the terminal:
       </p>
       <ul class="wm-mono wm-small wm-muted" style="margin: 0; padding-left: 1.1rem;">
-        <li><code>just wintermute::ui</code> — start Mission Control</li>
-        <li><code>just wintermute::chat</code> — interactive REPL</li>
-        <li><code>just wintermute::exec "…"</code> — single-shot run</li>
+        <li><code>wintermute ui</code> — start Mission Control</li>
+        <li><code>wintermute chat</code> — interactive REPL</li>
+        <li><code>wintermute exec "…"</code> — single-shot run</li>
       </ul>
     </article>
   </div>

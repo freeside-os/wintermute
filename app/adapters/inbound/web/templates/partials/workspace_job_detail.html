@@ -1,7 +1,7 @@
 {% import "partials/_ui.html" as ui %}
 <div id="workspace-job-detail"
      {% if job and job.status == 'running' %}
-     hx-get="/api/workspace/just/jobs/{{ job.id }}?partial=1"
+     hx-get="/api/workspace/rig/jobs/{{ job.id }}?partial=1"
      hx-trigger="every 1s[!document.hidden]"
      hx-swap="outerHTML"
      {% endif %}>
@@ -9,7 +9,7 @@
   <div class="wm-card">
     <div class="wm-empty" style="padding: 1.5rem 1rem;">
       {{ ui.icon("terminal", 20) }}
-      <span>Select a <code>just</code> target above and click <strong>Run target</strong> to execute it directly without an LLM.</span>
+      <span>Select a <code>rig</code> target above and click <strong>Run target</strong> to execute it directly without an LLM.</span>
     </div>
   </div>
   {% else %}
@@ -29,7 +29,7 @@
         {% if job.status == 'running' %}
         <button type="button"
                 class="wm-btn-danger wm-btn-sm"
-                hx-post="/api/workspace/just/jobs/{{ job.id }}/cancel"
+                hx-post="/api/workspace/rig/jobs/{{ job.id }}/cancel"
                 hx-target="#workspace-job-detail"
                 hx-swap="outerHTML">
           {{ ui.icon("x", 12) }} Cancel
@@ -37,7 +37,7 @@
         {% else %}
         <button type="button"
                 class="wm-btn-ghost wm-btn-sm"
-                hx-get="/api/workspace/just/jobs/{{ job.id }}?partial=1"
+                hx-get="/api/workspace/rig/jobs/{{ job.id }}?partial=1"
                 hx-target="#workspace-job-detail"
                 hx-swap="outerHTML">
           {{ ui.icon("refresh", 12) }} Refresh

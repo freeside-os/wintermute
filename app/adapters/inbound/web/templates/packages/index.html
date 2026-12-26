@@ -12,9 +12,9 @@
       {% if data.summary.build_stale > 0 %}
       <button type="button"
               class="wm-btn-primary wm-btn-sm"
-              title="Run just pkg::build-stale"
-              hx-post="/api/workspace/just/run"
-              hx-vals='{{ {"recipe": "pkg::build-stale"} | tojson }}'
+              title="Run rig build stale"
+              hx-post="/api/workspace/rig/run"
+              hx-vals='{{ {"recipe": "build", "param_target": "stale"} | tojson }}'
               hx-target="#workspace-job-detail"
               hx-swap="outerHTML">
         {{ ui.icon("play", 13) }} Rebuild stale ({{ data.summary.build_stale }})
@@ -62,9 +62,9 @@
 
   {% if data.build_artifacts %}
   <div class="wm-stat-inline" aria-label="Artifact freshness" style="margin-top: 0.5rem;">
-    {% for label, artifact, recipe, btn_label in [
-      ("Sandbox", data.build_artifacts.sandbox, "sandbox::build", "Build sandbox"),
-      ("Live ISO", data.build_artifacts.live, "live::build", "Build live ISO"),
+    {% for label, artifact, target, btn_label in [
+      ("Sandbox", data.build_artifacts.sandbox, "sandbox", "Build sandbox"),
+      ("Live ISO", data.build_artifacts.live, "live-iso", "Build live ISO"),
     ] %}
     {% if artifact %}
     <span style="display: inline-flex; align-items: center; gap: 0.45rem;">
@@ -78,9 +78,9 @@
       {% endif %}
       <button type="button"
               class="wm-btn-ghost wm-btn-sm"
-              title="Run just {{ recipe }}"
-              hx-post="/api/workspace/just/run"
-              hx-vals='{{ {"recipe": recipe} | tojson }}'
+              title="Run rig build {{ target }}"
+              hx-post="/api/workspace/rig/run"
+              hx-vals='{{ {"recipe": "build", "param_target": target} | tojson }}'
               hx-target="#workspace-job-detail"
               hx-swap="outerHTML">
         {{ ui.icon("play", 11) }} {{ btn_label }}

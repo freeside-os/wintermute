@@ -131,7 +131,9 @@ async def test_rig_synthesizer_mcp_mode_injects_worktree_hook(tmp_path: Path):
     recorded_calls: list[tuple[str, dict[str, Any]]] = []
 
     class _FakeMcpClient:
-        async def call_tool(self, name: str, arguments: dict[str, Any]) -> tuple[bool, str]:
+        async def call_tool(
+            self, name: str, arguments: dict[str, Any], *, timeout: float | None = None
+        ) -> tuple[bool, str]:
             recorded_calls.append((name, arguments))
             return True, "verified"
 
@@ -206,7 +208,9 @@ async def test_rig_synthesizer_direct_mcp_args_preserves_flags_and_values(tmp_pa
     recorded: list[tuple[str, dict[str, Any]]] = []
 
     class _FakeMcpClient:
-        async def call_tool(self, name: str, arguments: dict[str, Any]) -> tuple[bool, str]:
+        async def call_tool(
+            self, name: str, arguments: dict[str, Any], *, timeout: float | None = None
+        ) -> tuple[bool, str]:
             recorded.append((name, arguments))
             return True, "ok"
 
@@ -280,3 +284,171 @@ for line in sys.stdin:
         assert proc.returncode is not None
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_stdio_mcp_client_handles_large_response_over_64k(tmp_path: Path):
+    """Responses exceeding Python's default 64 KiB StreamReader limit must not crash the reader."""
+    server_script = tmp_path / "large_mcp.py"
+    server_script.write_text(
+        """
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}}}), flush=True)
+    elif m == "tools/call":
+        payload = "A" * 256_000
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": payload}], "isError": False}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    client = StdioMcpClient(command=[sys.executable, str(server_script)], cwd=tmp_path)
+    try:
+        ok, out = await asyncio.wait_for(client.call_tool("big_diff", {}), timeout=5.0)
+        assert ok is True
+        assert len(out) == 256_000
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_stdio_mcp_client_recovers_after_reader_dies(tmp_path: Path):
+    """If the reader task dies while the child process is still alive, the next call must reconnect instead of deadlocking."""
+    server_script = tmp_path / "echo_mcp.py"
+    server_script.write_text(
+        """
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}}}), flush=True)
+    elif m == "tools/call":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "pong"}], "isError": False}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    client = StdioMcpClient(command=[sys.executable, str(server_script)], cwd=tmp_path)
+    try:
+        ok, out = await asyncio.wait_for(client.call_tool("ping", {}), timeout=5.0)
+        assert ok is True and out == "pong"
+
+        # Simulate reader task dying while child process remains running
+        assert client._reader_task is not None
+        client._reader_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await client._reader_task
+        assert client._initialized is False
+
+        # Next call must cleanly reconnect and succeed (not hang on an orphaned Future)
+        ok2, out2 = await asyncio.wait_for(client.call_tool("ping", {}), timeout=5.0)
+        assert ok2 is True and out2 == "pong"
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_stdio_mcp_client_timeout_cancels_and_stays_usable(tmp_path: Path):
+    """A timed-out MCP call raises TimeoutError, sends notifications/cancelled, and keeps the client usable."""
+    server_script = tmp_path / "timeout_mcp.py"
+    cancelled_marker = tmp_path / "cancelled.txt"
+    server_script.write_text(
+        f"""
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": "2024-11-05", "capabilities": {{"tools": {{}}}}}}}}), flush=True)
+    elif m == "notifications/cancelled":
+        open({str(cancelled_marker)!r}, "w").write(str(msg["params"]["requestId"]))
+    elif m == "tools/call":
+        name = msg["params"]["name"]
+        if name == "hang":
+            continue
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"content": [{{"type": "text", "text": "fast"}}], "isError": False}}}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    client = StdioMcpClient(
+        command=[sys.executable, str(server_script)],
+        cwd=tmp_path,
+        default_timeout=0.2,
+    )
+    try:
+        with pytest.raises(TimeoutError, match="timed out after 0.2s"):
+            await client.call_tool("hang", {})
+        await asyncio.sleep(0.1)
+        assert cancelled_marker.is_file()
+
+        ok, out = await client.call_tool("fast", {}, timeout=2.0)
+        assert ok is True and out == "fast"
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_rig_synthesizer_timeout_returns_failed_and_scales_by_spec(tmp_path: Path):
+    default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
+    cfg = load_config(workspace_root=tmp_path, default_toml_path=default_toml)
+
+    seen_timeouts: list[float | None] = []
+
+    class _TimeoutMcpClient:
+        async def call_tool(
+            self, name: str, arguments: dict[str, Any], *, timeout: float | None = None
+        ) -> tuple[bool, str]:
+            seen_timeouts.append(timeout)
+            raise TimeoutError(f"MCP request 'tools/call' timed out after {timeout}s")
+
+    mcp_tools = [
+        {
+            "name": "rig_status",
+            "description": "Status",
+            "inputSchema": {"type": "object", "properties": {}, "required": []},
+            "annotations": {"readOnlyHint": True, "destructiveHint": False},
+            "_meta": {
+                "id": "status",
+                "cli_args": ["status"],
+                "affected_repos": [],
+                "lock_scope": None,
+                "agent_allowed": True,
+                "parameters": [],
+            },
+        },
+        {
+            "name": "rig_build",
+            "description": "Build",
+            "inputSchema": {"type": "object", "properties": {}, "required": []},
+            "annotations": {"readOnlyHint": False, "destructiveHint": True},
+            "_meta": {
+                "id": "build",
+                "cli_args": ["build"],
+                "affected_repos": [],
+                "lock_scope": "pkg",
+                "agent_allowed": True,
+                "parameters": [],
+            },
+        },
+    ]
+    specs = parse_mcp_tools_list(mcp_tools)
+    synth = RigToolSynthesizer(
+        config=cfg,
+        schema_provider=lambda _: {"commands": [], "tools": mcp_tools},
+        mcp_client=_TimeoutMcpClient(),  # type: ignore[arg-type]
+    )
+    synth._recipes = specs
+
+    ok_ro, out_ro = await synth._execute_spec(specs["status"], args=[], task_id=None)
+    assert ok_ro is False
+    assert "timed out after 120.0s" in out_ro
+
+    ok_build, out_build = await synth._execute_spec(specs["build"], args=[], task_id=None)
+    assert ok_build is False
+    assert "timed out after 3600.0s" in out_build
+    assert seen_timeouts == [120.0, 3600.0]

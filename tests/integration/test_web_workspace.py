@@ -1,4 +1,4 @@
-"""Integration tests for the Workspace view, git/package inspection, and direct `just` runner."""
+"""Integration tests for the Workspace view, git/package inspection, and direct `rig` runner."""
 
 from __future__ import annotations
 
@@ -139,13 +139,20 @@ async def test_workspace_view_repos_packages_and_direct_just(
         client = TestClient(app)
         csrf = await _csrf_header(client)
 
-        # 0. Landing page at / and brand link
+        # 0. Landing page at / and brand link / visual identity assets
         home = await client.get("/")
         assert home.status == 200
         home_html = await home.text()
         assert "Wintermute Mission Control" in home_html
         assert 'class="wm-brand" href="/"' in home_html
+        assert 'theme-color" content="#090c14"' in home_html
+        assert "favicon.svg" in home_html
+        assert "logo.svg" in home_html
+        assert "JetBrains+Mono" in home_html
         assert "CLI &amp; Shortcuts" in home_html
+
+        assert (await client.get("/static/assets/logo.svg")).status == 200
+        assert (await client.get("/static/assets/favicon.svg")).status == 200
 
         # 1. HTML page renders and puts Workspace above Sessions in nav
         page = await client.get("/workspace")
@@ -154,7 +161,9 @@ async def test_workspace_view_repos_packages_and_direct_just(
         nav_html = html[html.index('<nav aria-label="Main navigation">') :]
         assert nav_html.index('href="/workspace"') < nav_html.index('href="/sessions"')
         assert html.index('id="workspace-jobs"') < html.index('id="workspace-job-detail"')
-        assert html.index("Repositories") < html.index("Open PRs") < html.index("Just runner")
+        assert html.index("Repositories") < html.index("Open PRs") < html.index("Rig runner")
+        assert "Rig targets" in html
+        assert "rig build --pkg-group linux" in html
         assert 'id="workspace-packages"' not in html
         assert "pkg::build-group" in html
 
@@ -186,9 +195,9 @@ async def test_workspace_view_repos_packages_and_direct_just(
         outdated = (await outdated_r.json())["packages"]
         assert [p["name"] for p in outdated] == ["bash"]
 
-        # 4. Direct just target execution (no LLM)
+        # 4. Direct rig target execution (no LLM)
         run_r = await client.post(
-            "/api/workspace/just/run",
+            "/api/workspace/rig/run",
             content=JSONContent({"recipe": "pkg::build-group", "params": {"group_name": "linux"}}),
             headers=csrf,
         )
@@ -196,7 +205,7 @@ async def test_workspace_view_repos_packages_and_direct_just(
         job = (await run_r.json())["job"]
         await asyncio.sleep(0.05)
 
-        job_r = await client.get(f"/api/workspace/just/jobs/{job['id']}")
+        job_r = await client.get(f"/api/workspace/rig/jobs/{job['id']}")
         assert job_r.status == 200
         finished = (await job_r.json())["job"]
         assert finished["status"] == "completed"
@@ -206,14 +215,14 @@ async def test_workspace_view_repos_packages_and_direct_just(
 
         # Validation errors
         bad_r = await client.post(
-            "/api/workspace/just/run",
+            "/api/workspace/rig/run",
             content=JSONContent({"recipe": "pkg::build-group", "params": {}}),
             headers=csrf,
         )
         assert bad_r.status == 400
 
         missing_r = await client.post(
-            "/api/workspace/just/run",
+            "/api/workspace/rig/run",
             content=JSONContent({"recipe": "nonexistent::target"}),
             headers=csrf,
         )
@@ -222,7 +231,7 @@ async def test_workspace_view_repos_packages_and_direct_just(
         # HTMX form submission & cancellation
         htmx_headers = {**csrf, "HX-Request": "true"}
         slow_r = await client.post(
-            "/api/workspace/just/run",
+            "/api/workspace/rig/run",
             content=FormContent({"recipe": "pkg::build", "param_pkg_name": "curl"}),
             headers=htmx_headers,
         )
@@ -231,7 +240,7 @@ async def test_workspace_view_repos_packages_and_direct_just(
         slow_html = await slow_r.text()
         assert "pkg::build curl" in slow_html
 
-        jobs_partial = await client.get("/api/workspace/just/jobs?partial=1", headers=htmx_headers)
+        jobs_partial = await client.get("/api/workspace/rig/jobs?partial=1", headers=htmx_headers)
         assert jobs_partial.status == 200
         assert "every 2s[!document.hidden]" in (await jobs_partial.text())
 
@@ -239,19 +248,24 @@ async def test_workspace_view_repos_packages_and_direct_just(
         assert shell_r.status == 200
         shell_html = await shell_r.text()
         assert "pkg::build curl" in shell_html
-        assert "just runner" in shell_html
+        assert "rig runner" in shell_html
 
-        jobs_list = (await (await client.get("/api/workspace/just/jobs")).json())["jobs"]
+        jobs_list = (await (await client.get("/api/workspace/rig/jobs")).json())["jobs"]
+        # Backwards-compatible /api/workspace/just/jobs alias still works
+        legacy_jobs_r = await client.get("/api/workspace/just/jobs")
+        assert legacy_jobs_r.status == 200
+        assert len((await legacy_jobs_r.json())["jobs"]) == len(jobs_list)
+
         running_id = next(j["id"] for j in jobs_list if j["recipe"] == "pkg::build")
         cancel_r = await client.post(
-            f"/api/workspace/just/jobs/{running_id}/cancel",
+            f"/api/workspace/rig/jobs/{running_id}/cancel",
             headers=csrf,
         )
         assert cancel_r.status == 200
         assert (await cancel_r.json())["job"]["status"] == "cancelled"
 
         done_partial = await client.get(
-            f"/api/workspace/just/jobs/{running_id}?partial=1",
+            f"/api/workspace/rig/jobs/{running_id}?partial=1",
             headers=htmx_headers,
         )
         assert done_partial.status == 200
@@ -295,5 +309,108 @@ async def test_workspace_view_repos_packages_and_direct_just(
         prs_html = await prs_partial.text()
         assert "https://github.com/freeside-os/packages/pull/21" in prs_html
         assert "bash: upgrade to 5.3" in prs_html
+    finally:
+        await app.stop()
+
+
+@pytest.mark.asyncio
+async def test_workspace_rig_schema_option_and_flag_params(tmp_path: Path) -> None:
+    _seed_workspace(tmp_path)
+
+    rig_schema = {
+        "version": 1,
+        "workspace_root": str(tmp_path),
+        "repos": {"packages": {"kind": "packages"}},
+        "commands": [
+            {
+                "id": "build",
+                "tool_name": "rig_build",
+                "cli_args": ["build"],
+                "description": "Build any target",
+                "parameters": [
+                    {"name": "target", "kind": "argument", "type": "string", "required": False, "default": None},
+                    {"name": "pkg_name", "kind": "option", "opts": ["--pkg"], "type": "string", "required": False, "default": None},
+                    {"name": "pkg_group", "kind": "option", "opts": ["--pkg-group"], "type": "string", "required": False, "default": None},
+                ],
+                "read_only": False,
+                "affected_repos": ["packages"],
+                "lock_scope": "pkg",
+                "agent_allowed": True,
+            },
+            {
+                "id": "utils pkg verify",
+                "tool_name": "rig_utils_pkg_verify",
+                "cli_args": ["utils", "pkg", "verify"],
+                "description": "Verify packages",
+                "parameters": [
+                    {"name": "pkg_name", "kind": "argument", "type": "string", "required": False, "default": None},
+                    {"name": "verify_all", "kind": "option", "opts": ["--all"], "type": "boolean", "required": False, "default": False},
+                ],
+                "read_only": True,
+                "affected_repos": ["packages"],
+                "lock_scope": None,
+                "agent_allowed": True,
+            },
+        ],
+    }
+
+    recorded_cmds: list[list[str]] = []
+
+    async def _fake_runner(
+        cmd: list[str], _cwd: Path, _env: dict[str, str]
+    ) -> tuple[int, str, str]:
+        recorded_cmds.append(list(cmd))
+        return 0, "ok\n", ""
+
+    default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
+    cfg = load_config(workspace_root=tmp_path, default_toml_path=default_toml)
+    container = build_container(
+        config=cfg,
+        dump_provider=lambda _ws: rig_schema,
+        command_runner=_fake_runner,
+    )
+    app = create_app(
+        container=container,
+        sync_pricing=False,
+        enable_telemetry_middleware=False,
+        start_scheduler=False,
+    )
+    await app.start()
+    try:
+        client = TestClient(app)
+        csrf = await _csrf_header(client)
+
+        recipes_r = await client.get("/api/workspace/rig/recipes")
+        assert recipes_r.status == 200
+        recipes = (await recipes_r.json())["recipes"]
+        by_name = {r["name"]: r for r in recipes}
+        assert by_name["build"]["parameters"][1]["flag"] == "--pkg"
+        assert by_name["utils pkg verify"]["parameters"][1]["param_type"] == "boolean"
+
+        r1 = await client.post(
+            "/api/workspace/rig/run",
+            content=JSONContent({"recipe": "build", "params": {"pkg_name": "zlib"}}),
+            headers=csrf,
+        )
+        assert r1.status == 202
+
+        r2 = await client.post(
+            "/api/workspace/rig/run",
+            content=JSONContent({"recipe": "build", "params": {"target": "stale"}}),
+            headers=csrf,
+        )
+        assert r2.status == 202
+
+        r3 = await client.post(
+            "/api/workspace/rig/run",
+            content=JSONContent({"recipe": "utils pkg verify", "params": {"verify_all": "true"}}),
+            headers=csrf,
+        )
+        assert r3.status == 202
+        await asyncio.sleep(0.05)
+
+        assert any(cmd[-3:] == ["build", "--pkg", "zlib"] for cmd in recorded_cmds)
+        assert any(cmd[-2:] == ["build", "stale"] for cmd in recorded_cmds)
+        assert any(cmd[-4:] == ["utils", "pkg", "verify", "--all"] for cmd in recorded_cmds)
     finally:
         await app.stop()

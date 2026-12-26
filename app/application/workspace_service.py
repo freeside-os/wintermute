@@ -1,4 +1,4 @@
-"""Workspace introspection (git status, package build state) and direct `just` target runner."""
+"""Workspace introspection (git status, package build state) and direct `rig` target runner."""
 
 from __future__ import annotations
 
@@ -284,7 +284,7 @@ async def _inspect_repo(name: str, rel_path: str, repo_dir: Path, *, is_root: bo
 
 @dataclass(slots=True)
 class WorkspaceJob:
-    """Tracked direct `just` execution job with live-buffered output."""
+    """Tracked direct `rig` execution job with live-buffered output."""
 
     id: str
     recipe: str
@@ -330,18 +330,21 @@ def resolve_recipe_args(
     params: dict[str, str] | None = None,
     args: list[str] | None = None,
 ) -> list[str]:
-    """Validate and resolve positional CLI arguments for a `JustRecipeSpec`."""
+    """Validate and resolve CLI arguments for a `JustRecipeSpec`."""
+    pos_params = [p for p in spec.parameters if p.kind not in ("option", "flag")]
+    opt_params = [p for p in spec.parameters if p.kind in ("option", "flag")]
+
     if args is not None and not params:
         cleaned = [str(a) for a in args if str(a) != ""]
-        required_count = sum(1 for p in spec.parameters if not p.has_default)
+        required_count = sum(1 for p in pos_params if not p.has_default)
         if len(cleaned) < required_count:
-            missing = [p.name for p in spec.parameters[len(cleaned) :] if not p.has_default]
+            missing = [p.name for p in pos_params[len(cleaned) :] if not p.has_default]
             raise ValueError(f"Missing required parameter(s): {', '.join(missing)}")
         return cleaned
 
     provided = params or {}
     raw_values: list[str | None] = []
-    for p in spec.parameters:
+    for p in pos_params:
         val = provided.get(p.name)
         if val is not None:
             val = str(val).strip()
@@ -350,31 +353,47 @@ def resolve_recipe_args(
         elif p.has_default:
             raw_values.append(None)
         else:
-            raise ValueError(f"Missing required parameter '{p.name}' for `just {spec.name}`")
+            raise ValueError(f"Missing required parameter '{p.name}' for `rig {spec.name}`")
 
     # Trim trailing omitted defaulted parameters; fill earlier omitted defaults if a later param is set.
     last_set = -1
     for idx, val in enumerate(raw_values):
         if val is not None:
             last_set = idx
-    if last_set < 0:
-        return []
 
-    resolved: list[str] = []
-    for idx in range(last_set + 1):
-        p = spec.parameters[idx]
-        val = raw_values[idx]
-        if val is None:
-            resolved.append(p.default if p.default is not None else "")
-        elif p.kind in ("plus", "star"):
-            resolved.extend(shlex.split(val))
-        else:
-            resolved.append(val)
-    return resolved
+    positional_resolved: list[str] = []
+    if last_set >= 0:
+        for idx in range(last_set + 1):
+            p = pos_params[idx]
+            val = raw_values[idx]
+            if val is None:
+                positional_resolved.append(str(p.default) if p.default is not None else "")
+            elif p.kind in ("plus", "star"):
+                positional_resolved.extend(shlex.split(val))
+            else:
+                positional_resolved.append(val)
+
+    option_resolved: list[str] = []
+    for p in opt_params:
+        flag = p.flag or f"--{p.name.replace('_', '-')}"
+        val = provided.get(p.name)
+        if p.param_type == "boolean":
+            if val is True or (
+                val is not None and str(val).strip().lower() in {"1", "true", "yes", "on"}
+            ):
+                option_resolved.append(flag)
+            continue
+        sval = str(val).strip() if val is not None else ""
+        if sval:
+            option_resolved.extend([flag, sval])
+        elif not p.has_default:
+            raise ValueError(f"Missing required parameter '{p.name}' for `rig {spec.name}`")
+
+    return [*positional_resolved, *option_resolved]
 
 
 class WorkspaceService:
-    """Service for inspecting workspace git repos, packages, and running `just` targets directly."""
+    """Service for inspecting workspace git repos, packages, and running `rig` targets directly."""
 
     def __init__(
         self,
@@ -524,7 +543,7 @@ class WorkspaceService:
         reload: bool = False,
         module: str = "",
     ) -> dict[str, Any]:
-        """Discover all `just` recipes in the workspace."""
+        """Discover all `rig` targets in the workspace."""
         recipes_map = self.just_tools.discover_recipes(reload=reload)
         mod_filter = module.strip()
         modules_set: set[str] = set()
@@ -548,6 +567,8 @@ class WorkspaceService:
                             "default": p.default,
                             "has_default": p.has_default,
                             "kind": p.kind,
+                            "flag": p.flag,
+                            "param_type": p.param_type,
                         }
                         for p in spec.parameters
                     ],
@@ -561,7 +582,7 @@ class WorkspaceService:
         }
 
     def list_jobs(self) -> list[dict[str, Any]]:
-        """Return recent direct `just` jobs, newest first."""
+        """Return recent direct `rig` jobs, newest first."""
         return [
             self._jobs[jid].to_dict(include_output=False)
             for jid in reversed(self._job_order)
@@ -591,11 +612,11 @@ class WorkspaceService:
         params: dict[str, str] | None = None,
         args: list[str] | None = None,
     ) -> WorkspaceJob:
-        """Start a `just` recipe directly as a background job (no LLM involved)."""
+        """Start a `rig` target directly as a background job (no LLM involved)."""
         recipes = self.just_tools.discover_recipes(reload=False)
         spec = recipes.get(recipe_name.strip())
         if spec is None:
-            raise KeyError(f"Unknown just recipe: {recipe_name}")
+            raise KeyError(f"Unknown rig target: {recipe_name}")
 
         resolved_args = resolve_recipe_args(spec, params=params, args=args)
         cmd_display = " ".join(["rig", spec.name, *(shlex.quote(a) for a in resolved_args)])
