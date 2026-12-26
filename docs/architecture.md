@@ -42,7 +42,7 @@ graph TD
 
     subgraph Outbound ["Outbound Adapters"]
         HARNESS["AntigravityHarnessAdapter (SDK Agent, Policies, Stop/Write/Interaction Hooks)"]
-        JUST["JustToolSynthesizer (just --dump JSON AST + Build Semaphores)"]
+        RIG["RigToolSynthesizer (rig MCP Schema + Build Semaphores)"]
         SQLITE["SQLiteStorageAdapter (WAL + FTS5 + sqlite-vec vec0)"]
         WORKTREE["WorktreeManagerAdapter (Lazy Git Worktrees / Direct Mode)"]
         PRICING["PricingCatalogAdapter (models.dev / LiteLLM / Tier Fallback)"]
@@ -60,7 +60,7 @@ graph TD
     SAS --> KNOW
     PIPE --> PORTS
     PORTS -.-> HARNESS
-    PORTS -.-> JUST
+    PORTS -.-> RIG
     PORTS -.-> SQLITE
     PORTS -.-> WORKTREE
     PORTS -.-> PRICING
@@ -79,21 +79,21 @@ graph TD
 | [app/domain/work_unit_state_machine.py](../app/domain/work_unit_state_machine.py) | Domain | Strictly separated 8-state `WorkUnit` execution machine (`PENDING`, `RUNNING`, `PAUSED`, `ESCALATED`, `COMPLETED`, `SKIPPED`, `FAILED`, `CANCELLED`), typed upward `WorkUnitOutcomeKind`, and live derived DAG readiness (`compute_work_unit_readiness`) with zero stored `BLOCKED` drift. |
 | [app/domain/cost.py](../app/domain/cost.py) | Domain | `TokenUsage` math, `ModelPricing.calculate_usd()`, `CostLedgerEntry`, `BudgetPolicy`, `BudgetVerdict`, and offline `compute_deterministic_embedding()`. |
 | [app/domain/text_compaction.py](../app/domain/text_compaction.py) | Domain | `compact_command_output()` and `compact_diff_output()` — trims noisy logs/diffs while preserving headers, compiler/test error lines, and tails. |
-| [app/application/ports.py](../app/application/ports.py) | Application | `@runtime_checkable` `Protocol` interfaces (`AgentHarnessPort`, `StoragePort` with field-scoped `patch_task`/`patch_work_unit` and atomic `retry_work_unit_in_place`, `PricingCatalogPort`, `WorktreePort`, `JustToolProviderPort`) and callback types. |
+| [app/application/ports.py](../app/application/ports.py) | Application | `@runtime_checkable` `Protocol` interfaces (`AgentHarnessPort`, `StoragePort` with field-scoped `patch_task`/`patch_work_unit` and atomic `retry_work_unit_in_place`, `PricingCatalogPort`, `WorktreePort`, `WorkspaceToolProviderPort` / alias `JustToolProviderPort`) and callback types. |
 | [app/application/session_reconciler.py](../app/application/session_reconciler.py) | Application | Pure, idempotent `reconcile_session()` + canonical `SessionSnapshot` projection shared identically by the Orchestrator ledger, Scheduler, and Web Mission Control, plus pre-turn `.git/index.lock` hygiene and guidance question synthesis. |
 | [app/application/work_unit_executor.py](../app/application/work_unit_executor.py) | Application | Unified DAG-aware `WorkUnit` topological scheduler and bounded parallel batch executor with scope exclusivity locks. |
 | [app/application/plan_mode.py](../app/application/plan_mode.py) | Application | Plan Mode approval detection, Q&A prefix routing, and structured approval prompt builders. |
-| [app/application/session_runner_service.py](../app/application/session_runner_service.py) | Application | Thin turn coordinator driving Live In-Turn Orchestration (`dispatch_work_unit`, `submit_work_unit_dag`, in-place `retry_work_unit`/`replace_work_unit`, `skip_work_unit`, `cancel_work_unit`, `resolve_work_unit`, `commit_verified_work_unit`, `complete_session`), expired `conversation_id` rotation, and idempotent per-repo `approve_session`. |
+| [app/application/session_runner_service.py](../app/application/session_runner_service.py) | Application | Thin turn runner driving Live In-Turn Orchestration (`dispatch_work_unit`, `submit_work_unit_dag`, in-place `retry_work_unit`/`replace_work_unit`, `skip_work_unit`, `cancel_work_unit`, `resolve_work_unit`, `commit_verified_work_unit`, `complete_session`), expired `conversation_id` rotation, and idempotent per-repo `approve_session`. |
 | [app/application/scheduler.py](../app/application/scheduler.py) | Application | `SessionScheduler` enforcing `max_concurrent_tasks`, per-session `asyncio.Lock` serialization, SQLite-persisted `task_options`/`pending_interaction`/`queued_followups`, startup reconciliation, and a periodic drift + stall watchdog (`STAGE_STALLED`). |
 | [app/application/event_bus.py](../app/application/event_bus.py) | Application | Bounded-queue in-process pub/sub `EventBus` bridging SQLite-persisted `TaskEvent` sequence IDs and live SSE frames, emitting `STATE_RESYNC` on subscriber queue overflow. |
 | [app/application/pipeline.py](../app/application/pipeline.py) | Application | `WorkUnitPipelineEngine` state machine executing `agent`, `gate`, and `commit` stages with `@hooks.stop` edit verification and pre-commit guards. |
 | [app/application/cost_service.py](../app/application/cost_service.py) | Application | `CostController` pre/post-turn budget checks, `PAUSED_BUDGET` state transitions, forward-looking task top-ups, daily limit persistence, and monthly budget/expense resets. |
 | [app/application/knowledge_service.py](../app/application/knowledge_service.py) | Application | `KnowledgeService` context priming (`prime_context`), note recording (`record_note`), automatic target consolidation (`consolidate_target`), and `search_memory` / `save_memory_note` tools. |
 | [app/bootstrap/config.py](../app/bootstrap/config.py) | Bootstrap | Loads and merges [wintermute.toml](../wintermute.toml) + `.wintermute/config.toml` (including `[workspace]` `app_data_dir`/`tool_output_max_tokens`, `[retry]`, `[network]` egress policy), `.env` files, `agents/<role>.md` YAML frontmatter, and `skills/*/SKILL.md`. |
-| [app/bootstrap/telemetry.py](../app/bootstrap/telemetry.py) | Bootstrap | Configures OpenTelemetry (`TracerProvider`, `MeterProvider`, `LoggerProvider`), OTLP gRPC/HTTP export (default `otlp.duck-hamlet.ts.net`), `SystemMetricsInstrumentor`, `SQLite3Instrumentor`, `HTTPXClientInstrumentor`, `LoggingInstrumentor`, ASGI middleware helper, and Wintermute domain metrics. |
+| [app/bootstrap/telemetry.py](../app/bootstrap/telemetry.py) | Bootstrap | Configures OpenTelemetry (`TracerProvider`, `MeterProvider`, `LoggerProvider`), OTLP gRPC/HTTP export (code default `otlp.duck-hamlet.ts.net`, configured to `groundcontrol.duck-hamlet.ts.net` in `wintermute.toml`), `SystemMetricsInstrumentor`, `SQLite3Instrumentor`, `HTTPXClientInstrumentor`, `LoggingInstrumentor`, ASGI middleware helper, and Wintermute domain metrics. |
 | [app/bootstrap/container.py](../app/bootstrap/container.py) | Bootstrap | `AppContainer` and `build_container()` wiring all ports, adapters, and OpenTelemetry lifecycle (`initialize` / `shutdown`). |
 | [app/adapters/outbound/antigravity_harness.py](../app/adapters/outbound/antigravity_harness.py) | Outbound | Translates role configs into Antigravity SDK `LocalAgentConfig` (upfront `ModelTarget`, `TemplatedSystemInstructions`, `RetryConfig`, `ToolOutputTruncationConfig`, `.wintermute/appdata` isolation) / `LocalOpenAIAgentConfig` / `LiteRTAgentConfig`, builds exact allowlist/deny policies and scoped `SubagentConfig`s, wires runtime hooks (`stop`, `pre_tool_call_decide`, `post_tool_call`, `on_tool_error`, `on_interaction`, `on_compaction`), verifies `sandbox_status`, and streams telemetry chunks. |
-| [app/adapters/outbound/just_synthesizer.py](../app/adapters/outbound/just_synthesizer.py) | Outbound | Parses `just --dump --dump-format json` into typed async `just_*` Python tools (excluding `bootstrap::*` and `sandbox::*`), exposes host-side `http_fetch`, normalizes `packages/<pkg>` targets, and enforces `asyncio.Semaphore` build locks. |
+| [app/adapters/outbound/rig_synthesizer.py](../app/adapters/outbound/rig_synthesizer.py) | Outbound | Introspects `rig`'s MCP/command schema into typed async `rig_*` Python tools (excluding `rig_bootstrap_*`, `rig_sandbox_*`, and `rig_shell`), exposes host-side `http_fetch`, normalizes `packages/<pkg>` targets, and enforces `asyncio.Semaphore` build locks. |
 | [app/adapters/outbound/network_client.py](../app/adapters/outbound/network_client.py) | Outbound | Audited host-side `httpx` client (`NetworkEgressClient`) enforcing `[network]` domain allowlists/denylists and logging peer `ip:port`, status, and bytes to OpenTelemetry and SQLite `task_events` (`NETWORK_EGRESS`). |
 | [app/adapters/outbound/sqlite_storage.py](../app/adapters/outbound/sqlite_storage.py) | Outbound | Unified `aiosqlite` persistence (WAL mode) + hybrid `FTS5` BM25 and `sqlite-vec` (`vec0` / cosine) Reciprocal Rank Fusion (`k = 60`) search. |
 | [app/adapters/outbound/worktree_manager.py](../app/adapters/outbound/worktree_manager.py) | Outbound | Per-task workspace isolation under `.wintermute/worktrees/<task_id>` with lazy `git worktree add` per sub-repo, symlinked shared host tools (`sandbox-root.tgz`, `straylight`, `fstools`), and hardlinked pre-built `build/packages/*.tar.gz` for container-safe copy-on-write builds. |
@@ -157,12 +157,12 @@ Every `WorkUnit` executes a declarative `PipelineTemplate` defined in [wintermut
    * Checks task and daily USD budgets via `CostController.check_budget()`.
    * Resolves the concrete `AgentRole` (e.g., `role = "coder"` maps to `doc_writer` when `domain == "docs"`, `senior_coder` when `complexity == "complex"`, or `junior_coder` when `complexity == "simple"`).
    * Builds an isolated stage prompt (`conversation_id = None`) combining stage instructions, explicit `WorkUnit.skills`, hybrid memory lessons (`KnowledgeService.prime_context`), optional `git diff` (`pass_git_diff = true`), failure output, and extracted package build logs (`attach_build_logs = true`).
-   * Enforces `@hooks.stop` when `require_file_edits = true`: the agent cannot finish its turn unless files were modified in the worktree (either in the current turn or already present uncommitted in the worktree for that target) or it explicitly called `escalate_to_tech_lead`. During `write_tests`, `@hooks.pre_tool_call_decide` restricts edits to test files (`tests/`, `*_test.*`).
+   * Enforces `@hooks.stop` when `require_file_edits = true`: the agent cannot finish its turn unless files were modified in the worktree (either in the current turn or already present uncommitted in the worktree for that target) or it explicitly called `escalate_to_orchestrator`. During `write_tests`, `@hooks.pre_tool_call_decide` restricts edits to test files (`tests/`, `*_test.*`).
    * Evaluates structured `ReviewVerdict` (`approved`, `summary`, `issues`) on `reviewer` stages: when `approved = false`, emits `REVIEW_CHANGES_REQUESTED` and jumps to `on_fail_goto` (e.g. `implement` or `scaffold_or_edit`) with the reviewer's comments injected into the stage prompt so the original agent addresses them and re-runs validation; when `approved = true`, emits `REVIEW_APPROVED` and advances to `commit` (also retains `skip_next_gate_if_unmodified` for custom templates).
 2. **`GATE` stage:**
-   * Expands `@domain_test` (using `[pipeline.domain_test_targets]`) or explicit recipes (`pkg::verify`, `pkg::resolve`, `pkg::build`) and runs them deterministically via `JustToolSynthesizer.run_validator()`.
+   * Expands `@domain_test` (using `[pipeline.domain_test_targets]`) or explicit targets (`utils pkg verify`, `utils pkg resolve`, `build`; legacy `mod::target` mapped transparently) and runs them deterministically via `RigToolSynthesizer.run_validator()`.
    * On pass: updates `work_unit.last_gate_passed_at = time.time()` and advances.
-   * On fail: increments `gate_attempts[stage.name]`. If attempts reach `max_retries_per_gate`, escalates to `tech_lead`; otherwise jumps to `on_fail_goto` (e.g., `troubleshoot_build`, which has `run_only_on_failure = true`).
+   * On fail: increments `gate_attempts[stage.name]`. If attempts reach `max_retries_per_gate`, escalates to `orchestrator`; otherwise jumps to `on_fail_goto` (e.g., `troubleshoot_build`, which has `run_only_on_failure = true`).
 3. **`COMMIT` stage:**
    * **Hard verification guard:** Refuses to commit and escalates if `work_unit.last_file_modified_at > work_unit.last_gate_passed_at`.
    * Commits changes in materialized sub-repositories with `git commit --no-gpg-sign -m "wintermute(<domain>): <title>"`.
@@ -345,7 +345,7 @@ erDiagram
 | **`work_units`** | `id` (`wu_<12hex>`) | `task_id -> tasks(id) ON DELETE CASCADE` | `WorkUnit` | Unified DAG execution unit (`key`, `depends_on_json`, `file_scopes_json`, `domain`, `target`, `pipeline_template`, `pause_reason`, `attempt`). Retries update in place while archiving prior attempts into `work_unit_attempts`. |
 | **`work_unit_attempts`** | `id` (`att_<12hex>`) | `task_id -> tasks(id) ON DELETE CASCADE` | `WorkUnitAttempt` | Append-only, read-only history of previous `WorkUnit` attempts (status, stage, prompt, summary, commit SHA) so retried work never leaves stale executable rows. |
 | **`queued_followups`** | `id` (`fup_<12hex>`) | `task_id -> tasks(id) ON DELETE CASCADE` | `QueuedFollowup` | Persisted follow-up prompts and PR-watch CI jobs queued while a session is busy, surviving server restarts. |
-| **`subagent_runs`** | `id` (`run_<12hex>`) | `task_id -> tasks(id) ON DELETE CASCADE` | `SubagentRun` | Per-turn execution record for an `AgentRole` (linked to `work_unit_id` for pipeline stages or `NULL` for `coordinator`/`tech_lead` orchestration turns) with token and USD metrics. |
+| **`subagent_runs`** | `id` (`run_<12hex>`) | `task_id -> tasks(id) ON DELETE CASCADE` | `SubagentRun` | Per-turn execution record for an `AgentRole` (linked to `work_unit_id` for pipeline stages or `NULL` for `orchestrator` turns) with token and USD metrics. |
 | **`task_events`** | `id` (`evt_<12hex>`) | `task_id -> tasks(id) ON DELETE CASCADE` | `TaskEvent` | Structured audit log (`STAGE_STARTED`, `GATE_PASSED`, `GATE_FAILED`, `PAUSED_BUDGET`, `BUDGET_GRANTED`, `WORK_UNIT_COMMITTED`, etc.). |
 | **`task_messages`** | `id` (`msg_<12hex>`) | `task_id -> tasks(id) ON DELETE CASCADE` | `TaskMessage` | User and assistant transcript messages for session resumption (`sessions show`, `chat --resume`). |
 | **`cost_ledger`** | `id` (`cost_<12hex>`) | `task_id -> tasks(id) ON DELETE CASCADE` | `CostLedgerEntry` | Granular per-turn token and USD cost ledger used to compute session (`get_task_usd_spent`) and daily (`get_daily_usd_spent`) spend. |
@@ -367,8 +367,7 @@ Adding a new specialized agent role (for example, `security_auditor`) takes 4 st
 1. **Register the Role Enum in [app/domain/models.py](../app/domain/models.py):**
    ```python
    class AgentRole(StrEnum):
-       COORDINATOR = "coordinator"
-       TECH_LEAD = "tech_lead"
+       ORCHESTRATOR = "orchestrator"
        SENIOR_CODER = "senior_coder"
        JUNIOR_CODER = "junior_coder"
        TROUBLESHOOTER = "troubleshooter"
@@ -390,7 +389,7 @@ Adding a new specialized agent role (for example, `security_auditor`) takes 4 st
      - cve-remediation
    allowed_tools:
      - "@read_only"
-     - escalate_to_tech_lead
+     - escalate_to_orchestrator
      - search_memory
      - view_file
      - list_directory
@@ -407,9 +406,9 @@ Adding a new specialized agent role (for example, `security_auditor`) takes 4 st
    You are Wintermute's **Security Auditor**...
    ```
    * **Tool Selector Reference:**
-     * `"@domain"`: Grants all synthesized `just_*` tools matching the active `WorkUnit.domain` (plus `just_git_*`).
-     * `"@read_only"`: Grants all read-only `just_*` tools (`info`, `resolve`, `list`, `logs`, `audit`, `verify`, `verify-all`, `status`, `diff`, `checksum`).
-     * Glob patterns: e.g., `"just_pkg_*"`.
+     * `"@domain"`: Grants all synthesized `rig_*` tools matching the active `WorkUnit.domain`.
+     * `"@read_only"`: Grants all read-only `rig_*` tools (annotated `readOnlyHint`, plus legacy read-only targets such as `info`, `resolve`, `list`, `logs`, `audit`, `verify`, `verify-all`, `status`, `diff`, `checksum`).
+     * Glob patterns: e.g., `"rig_utils_pkg_*"`.
      * `denied_tools` **always outranks** `allowed_tools`.
    * **Local Overrides:** You can override any role locally without touching git-tracked files by placing `.wintermute/agents/<role>.md` in the workspace.
 
@@ -425,7 +424,7 @@ Adding a new specialized agent role (for example, `security_auditor`) takes 4 st
 
 4. **Wire into Pipelines or Subagent Delegation:**
    * **As a Pipeline Stage:** Reference `role = "security_auditor"` in any stage inside `[pipeline.templates.<name>]` in [wintermute.toml](../wintermute.toml).
-   * **As an Invokable Subagent:** Add `security_auditor` to `allowed_subagents: [researcher, security_auditor]` in [agents/coordinator.md](../agents/coordinator.md) (or another parent agent). `AntigravityHarnessAdapter` automatically builds a `types.SubagentConfig` for it.
+   * **As an Invokable Subagent:** Add `security_auditor` to `allowed_subagents: [researcher, security_auditor]` in [agents/orchestrator.md](../agents/orchestrator.md) (or another parent agent). `AntigravityHarnessAdapter` automatically builds a `types.SubagentConfig` for it.
 
 ---
 
@@ -445,7 +444,7 @@ Wintermute follows the open **[agentskills.io](https://agentskills.io)** specifi
    # Freeside Kernel Configuration Workflow
 
    1. Inspect `packages/linux/package.manifest`...
-   2. Verify via `just_pkg_verify(pkg_name="linux")`...
+   2. Verify via `rig_utils_pkg_verify(pkg_name="linux")`...
    ```
 
 2. **Expose the Skill to Agent Roles:**
@@ -456,24 +455,24 @@ Wintermute follows the open **[agentskills.io](https://agentskills.io)** specifi
 
 ---
 
-### 4.3 How to Add New Tools (`just_*` vs. Hexagonal Ports)
+### 4.3 How to Add New Tools (`rig_*` vs. Hexagonal Ports)
 
 Wintermute uses a two-tier tool architecture:
 
-#### Tier 1: Synthesized `just_*` Tools (Preferred for OS / CLI / Build Workflows)
-Agents are blocked from running raw `cargo`, `pytest`, `straylight`, or `fstools` shell commands (`should_block_raw_command`). Instead, `JustToolSynthesizer` automatically turns documented `just` recipes into typed Python tools:
-1. Add a recipe with a `# comment` above it in `just/<module>.just` (e.g., `just/pkg.just`).
-2. If the recipe is read-only (safe for `researcher`, `coordinator`, and `tech_lead`), add its target name to `_READ_ONLY_TARGETS` in [app/adapters/outbound/just_synthesizer.py](../app/adapters/outbound/just_synthesizer.py).
-3. If the recipe needs concurrency throttling (like heavy sandbox builds), add `"<module>::<recipe>" = 1` under `[concurrency.build_locks]` in [wintermute.toml](../wintermute.toml).
+#### Tier 1: Synthesized `rig_*` Tools (Preferred for OS / CLI / Build Workflows)
+Agents are blocked from running raw `cargo`, `pytest`, `straylight`, or `fstools` shell commands (`should_block_raw_command`). Instead, `RigToolSynthesizer` automatically turns `rig` MCP commands into typed Python tools:
+1. Add a command/subcommand with `@tool_meta` annotations in `rig`.
+2. Mark read-only commands with `read_only=True` (surfaced as `readOnlyHint` for `researcher` and `orchestrator`; legacy fallback targets live in `_LEGACY_READ_ONLY` in [app/adapters/outbound/rig_synthesizer.py](../app/adapters/outbound/rig_synthesizer.py)).
+3. If the command needs concurrency throttling (like heavy sandbox builds), assign its `lock_scope` and configure the scope under `[concurrency.build_locks]` in [wintermute.toml](../wintermute.toml).
 4. Verify tool discovery with:
    ```bash
    just wintermute tools --role senior_coder --domain packages
    ```
 
 #### Tier 2: Native Python / Hexagonal Tools
-For tools backed by Wintermute's internal services (like `search_memory`, `save_memory_note`, `dispatch_work_unit`, `escalate_to_tech_lead`):
+For tools backed by Wintermute's internal services (like `search_memory`, `save_memory_note`, `dispatch_work_unit`, `escalate_to_orchestrator`):
 1. Define any required external I/O contract on a `Protocol` in [app/application/ports.py](../app/application/ports.py).
-2. Implement the tool builder in the application service or `JustToolSynthesizer.get_tools_for()`.
+2. Implement the tool builder in the application service or `RigToolSynthesizer.get_tools_for()`.
 3. Add the tool's exact name to `allowed_tools` in the appropriate `wintermute/agents/<role>.md` file (because `AntigravityHarnessAdapter` builds an exact allowlist policy ending with `policy.deny("*", name="deny_all")`).
 
 ---
