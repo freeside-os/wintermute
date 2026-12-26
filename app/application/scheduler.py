@@ -26,6 +26,7 @@ from app.application.session_runner_service import (
     PLAN_QA_INSTRUCTION_PREFIX,
     PLAN_QA_PREFIX,
     SessionRunnerService,
+    _is_explicit_plan_approval,
     _is_plan_approval_questions,
 )
 from app.bootstrap.config import WintermuteConfig
@@ -579,11 +580,11 @@ class SessionScheduler:
         if not answers:
             return False
         joined = " ".join(str(a).strip() for a in answers if str(a).strip())
+        if _is_explicit_plan_approval(joined):
+            return True
         norm = " ".join(joined.lower().split())
         if not norm or "revise" in norm or norm.startswith(PLAN_QA_PREFIX.lower()):
             return False
-        if norm.startswith("approve"):
-            return True
         for q in questions:
             if not isinstance(q, dict):
                 continue

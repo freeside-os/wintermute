@@ -22,6 +22,7 @@ from app.application.ports import (
     JustToolProviderPort,
     StoragePort,
     WorktreePort,
+    is_transient_connection_error,
 )
 from app.bootstrap.config import WintermuteConfig
 from app.bootstrap.telemetry import (
@@ -79,8 +80,14 @@ PLAN_QA_INSTRUCTION_PREFIX = (
 )
 
 
+_PLAN_OPTION_PREFIX_RE = re.compile(
+    r"^(?:\(\s*recommended\s*\)\s*|\[recommended\]\s*)+", re.IGNORECASE
+)
+
+
 def _is_explicit_plan_approval(text: str) -> bool:
     norm = " ".join((text or "").strip().lower().split())
+    norm = _PLAN_OPTION_PREFIX_RE.sub("", norm).strip()
     if not norm or "revise" in norm or norm.startswith(PLAN_QA_PREFIX.lower()):
         return False
     if norm.startswith("approve"):
@@ -340,29 +347,61 @@ def _dirty_files_for_work_unit(diff_text: str, work_unit: WorkUnit) -> list[str]
     return repo_paths
 
 
-def _unresolved_work_units(work_units: Sequence[WorkUnit]) -> list[WorkUnit]:
-    """Return non-COMPLETED WorkUnits not superseded by a COMPLETED unit for the same DAG node or (domain, target)."""
+def _superseded_work_unit_ids(work_units: Sequence[WorkUnit]) -> set[str]:
+    """Return IDs of non-COMPLETED WorkUnits superseded by a COMPLETED WorkUnit."""
     completed_dag_node_ids = {
         w.dag_node_id
         for w in work_units
         if w.dag_node_id and w.status == "COMPLETED"
+    }
+    replaced_by_completed_ids = {
+        w.replaces_work_unit_id
+        for w in work_units
+        if w.replaces_work_unit_id and w.status == "COMPLETED"
     }
     completed_keys = {
         (w.domain, normalize_work_unit_target(w.domain, w.target))
         for w in work_units
         if w.status == "COMPLETED"
     }
-    unresolved: list[WorkUnit] = []
+    superseded: set[str] = set()
     for wu in work_units:
         if wu.status == "COMPLETED":
             continue
+        if wu.id in replaced_by_completed_ids:
+            superseded.add(wu.id)
+            continue
         if wu.dag_node_id and wu.dag_node_id in completed_dag_node_ids:
+            superseded.add(wu.id)
             continue
         key = (wu.domain, normalize_work_unit_target(wu.domain, wu.target))
         if wu.status == "ESCALATED" and key in completed_keys:
-            continue
-        unresolved.append(wu)
-    return unresolved
+            superseded.add(wu.id)
+    return superseded
+
+
+def _unresolved_work_units(work_units: Sequence[WorkUnit]) -> list[WorkUnit]:
+    """Return non-COMPLETED WorkUnits not superseded by a COMPLETED unit for the same DAG node or (domain, target)."""
+    superseded = _superseded_work_unit_ids(work_units)
+    return [
+        wu
+        for wu in work_units
+        if wu.status != "COMPLETED" and wu.id not in superseded
+    ]
+
+
+def _effective_work_unit_outcomes(work_units: Sequence[WorkUnit]) -> list[PipelineRunResult]:
+    """Build PipelineRunResult entries excluding non-COMPLETED units already superseded by COMPLETED work."""
+    superseded = _superseded_work_unit_ids(work_units)
+    return [
+        PipelineRunResult(
+            completed=(w.status == "COMPLETED"),
+            work_unit=w,
+            escalated_to_tech_lead=(w.status == "ESCALATED"),
+        )
+        for w in work_units
+        if w.status == "COMPLETED" or w.id not in superseded
+    ]
 
 
 def _incomplete_dag_nodes(
@@ -486,7 +525,7 @@ def _collect_incomplete_blockers(
     for wu in _unresolved_work_units(all_work_units):
         if wu.dag_node_id and wu.dag_node_id in incomplete_node_ids:
             continue
-        if require_non_completed_wu and wu.status == WorkUnitStatus.COMPLETED:
+        if require_non_completed_wu and wu.status == "COMPLETED":
             continue
         blockers.append(
             f"WorkUnit {wu.id} ({wu.domain}/{wu.target or 'general'}) is {wu.status}"
@@ -611,14 +650,16 @@ class SessionRunnerService:
                     ),
                     None,
                 )
-        if target_wu is None:
+            if target_wu is None:
+                return None, f"WorkUnit '{clean_id}' not found."
+        else:
             target_wu = default_work_unit
-        if target_wu is None:
-            all_wus = await self._storage.list_work_units(task_id)
-            target_wu = next(
-                (w for w in reversed(all_wus) if w.status != "COMPLETED"),
-                all_wus[-1] if all_wus else None,
-            )
+            if target_wu is None:
+                all_wus = await self._storage.list_work_units(task_id)
+                target_wu = next(
+                    (w for w in reversed(all_wus) if w.status != "COMPLETED"),
+                    all_wus[-1] if all_wus else None,
+                )
         if target_wu is None:
             return None, empty_message
         if (
@@ -898,6 +939,50 @@ class SessionRunnerService:
                 span.set_attribute("wintermute.task.status", task.status.value)
                 raise
             except Exception as exc:
+                if (
+                    task.status == TaskStatus.WAITING_FOR_INPUT
+                    and is_transient_connection_error(exc)
+                ):
+                    # Preserve WAITING_FOR_INPUT & pending_question across idle WebSocket drops
+                    # so scheduler.answer_interaction() resumes seamlessly when the user replies.
+                    task.error_message = None
+                    task.updated_at = utcnow_iso()
+                    await self._storage.upsert_task(task)
+                    await self._storage.append_event(
+                        TaskEvent(
+                            id=new_id("evt"),
+                            task_id=task.id,
+                            source="session_runner",
+                            event_type="CONNECTION_INTERRUPTED",
+                            content=(
+                                "Stream connection closed while waiting for user input; "
+                                "session remains WAITING_FOR_INPUT and will resume on reply."
+                            ),
+                            metadata={"error_type": type(exc).__name__},
+                        )
+                    )
+                    if event_callback is not None:
+                        event_callback(
+                            "CONNECTION_INTERRUPTED",
+                            {"waiting_for_input": True, "error_type": type(exc).__name__},
+                        )
+                    work_units_now = await self._storage.list_work_units(task.id)
+                    res = await self._build_run_result(
+                        task,
+                        route=route,
+                        work_units=work_units_now,
+                        stage_history=[],
+                        completed=True,
+                        summary="Waiting for user input (stream interrupted; reply to resume).",
+                    )
+                    span.set_attribute("wintermute.task.status", res.task.status.value)
+                    wintermute_metrics.record_task(
+                        status=res.task.status.value,
+                        mode=mode_label,
+                        domain=route.domain,
+                        duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                    return res
                 record_span_exception(span, exc)
                 res = await self._handle_execution_failure(
                     task, route, exc, event_callback=event_callback
@@ -1153,6 +1238,50 @@ class SessionRunnerService:
                 span.set_attribute("wintermute.task.status", task.status.value)
                 raise
             except Exception as exc:
+                if (
+                    task.status == TaskStatus.WAITING_FOR_INPUT
+                    and is_transient_connection_error(exc)
+                ):
+                    # Preserve WAITING_FOR_INPUT & pending_question across idle WebSocket drops
+                    # so scheduler.answer_interaction() resumes seamlessly when the user replies.
+                    task.error_message = None
+                    task.updated_at = utcnow_iso()
+                    await self._storage.upsert_task(task)
+                    await self._storage.append_event(
+                        TaskEvent(
+                            id=new_id("evt"),
+                            task_id=task.id,
+                            source="session_runner",
+                            event_type="CONNECTION_INTERRUPTED",
+                            content=(
+                                "Stream connection closed while waiting for user input; "
+                                "session remains WAITING_FOR_INPUT and will resume on reply."
+                            ),
+                            metadata={"error_type": type(exc).__name__},
+                        )
+                    )
+                    if event_callback is not None:
+                        event_callback(
+                            "CONNECTION_INTERRUPTED",
+                            {"waiting_for_input": True, "error_type": type(exc).__name__},
+                        )
+                    work_units_now = await self._storage.list_work_units(task.id)
+                    res = await self._build_run_result(
+                        task,
+                        route=route,
+                        work_units=work_units_now,
+                        stage_history=[],
+                        completed=True,
+                        summary="Waiting for user input (stream interrupted; reply to resume).",
+                    )
+                    span.set_attribute("wintermute.task.status", res.task.status.value)
+                    wintermute_metrics.record_task(
+                        status=res.task.status.value,
+                        mode=mode_label,
+                        domain=route.domain,
+                        duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                    return res
                 record_span_exception(span, exc)
                 res = await self._handle_execution_failure(
                     task, route, exc, event_callback=event_callback
@@ -1338,18 +1467,10 @@ class SessionRunnerService:
 
         all_completed = bool(final_outcomes) and all(o.completed for o in final_outcomes)
         if work_unit.dag_node_id:
-            dag_node = await self._storage.get_dag_node(work_unit.dag_node_id)
-            if dag_node is not None:
-                latest_wu = work_units[-1]
-                dag_node.active_work_unit_id = latest_wu.id
-                if all_completed:
-                    dag_node.status = "COMPLETED"
-                elif latest_wu.status in {"FAILED", "ESCALATED"}:
-                    dag_node.status = latest_wu.status
-                else:
-                    dag_node.status = "FAILED"
-                dag_node.updated_at = utcnow_iso()
-                await self._storage.upsert_dag_node(dag_node)
+            await self._sync_dag_node_for_work_unit(
+                work_units[-1],
+                completed=all_completed,
+            )
         if finalize:
             await self._finalize_task_status(task, final_outcomes, summary)
         return work_units, stage_history, all_completed, summary
@@ -1768,6 +1889,7 @@ class SessionRunnerService:
                     allow_escalation=False,
                 )
             final_wu = wus[-1]
+            await self._sync_dag_node_for_work_unit(final_wu, completed=ok)
             if executed_in_turn_ids is not None:
                 executed_in_turn_ids.update(w.id for w in wus)
             if stage_history is not None:
@@ -1861,21 +1983,9 @@ class SessionRunnerService:
             if in_turn_outcomes is not None:
                 in_turn_outcomes.extend(outcomes)
             for out in outcomes:
-                if out.work_unit.dag_node_id:
-                    node = await self._storage.get_dag_node(out.work_unit.dag_node_id)
-                    if node is not None:
-                        node.active_work_unit_id = out.work_unit.id
-                        node.status = (
-                            DagNodeStatus.COMPLETED
-                            if out.completed
-                            else (
-                                out.work_unit.status
-                                if out.work_unit.status in {"FAILED", "ESCALATED"}
-                                else DagNodeStatus.FAILED
-                            )
-                        )
-                        node.updated_at = utcnow_iso()
-                        await self._storage.upsert_dag_node(node)
+                await self._sync_dag_node_for_work_unit(
+                    out.work_unit, completed=out.completed
+                )
 
             wt_status = await self._get_worktree_dirty_summary(task.id)
             ledger = format_work_unit_ledger(
@@ -2687,6 +2797,54 @@ class SessionRunnerService:
             "total_tokens": usage.total_tokens,
         }
 
+    async def _unblock_satisfied_downstream_nodes(self, task_id: str) -> None:
+        """Reset BLOCKED downstream DAG nodes to PENDING once all upstream dependencies complete."""
+        all_nodes = await self._storage.list_dag_nodes(task_id)
+        if not all_nodes:
+            return
+        all_wus = await self._storage.list_work_units(task_id)
+        completed_node_ids = {
+            w.dag_node_id
+            for w in all_wus
+            if w.dag_node_id and w.status == "COMPLETED"
+        }
+        completed_keys = {
+            n.node_key
+            for n in all_nodes
+            if n.id in completed_node_ids or n.status == DagNodeStatus.COMPLETED
+        }
+        for node in all_nodes:
+            if node.status != DagNodeStatus.BLOCKED:
+                continue
+            if all(dep in completed_keys for dep in node.depends_on):
+                node.status = DagNodeStatus.PENDING
+                node.updated_at = utcnow_iso()
+                await self._storage.upsert_dag_node(node)
+
+    async def _sync_dag_node_for_work_unit(
+        self,
+        wu: WorkUnit,
+        *,
+        completed: bool,
+    ) -> None:
+        """Synchronize the DagNode owning `wu` and unblock any satisfied downstream nodes."""
+        if not wu.dag_node_id:
+            return
+        node = await self._storage.get_dag_node(wu.dag_node_id)
+        if node is None:
+            return
+        node.active_work_unit_id = wu.id
+        if completed:
+            node.status = DagNodeStatus.COMPLETED
+        elif wu.status in {"FAILED", "ESCALATED"}:
+            node.status = wu.status
+        else:
+            node.status = DagNodeStatus.FAILED
+        node.updated_at = utcnow_iso()
+        await self._storage.upsert_dag_node(node)
+        if completed:
+            await self._unblock_satisfied_downstream_nodes(wu.task_id)
+
     def _make_resolve_callback(
         self,
         task: Task,
@@ -2702,20 +2860,113 @@ class SessionRunnerService:
             work_unit_id: str = "",
         ) -> str:
             clean_summary = summary.strip() or "Verified up-to-date; no changes required."
+            clean_id = work_unit_id.strip()
             target_wu, err_msg = await self._resolve_target_work_unit(
                 task.id,
-                work_unit_id,
+                clean_id,
                 default_work_unit=default_work_unit,
                 restrict_to_default=restrict_to_default,
                 action_label="resolve",
                 empty_message="No matching WorkUnit found to resolve.",
             )
+            if (err_msg is not None or target_wu is None) and clean_id and not restrict_to_default:
+                # Allow resolving a BLOCKED/PENDING DAG node (by node_key or id) whose work was
+                # completed out-of-band or via another node and has no uncommitted edits.
+                dag_nodes = await self._storage.list_dag_nodes(task.id)
+                matched_node = next(
+                    (
+                        n
+                        for n in dag_nodes
+                        if n.node_key == clean_id or n.id == clean_id
+                    ),
+                    None,
+                )
+                if matched_node is not None and matched_node.status in {
+                    DagNodeStatus.BLOCKED,
+                    DagNodeStatus.PENDING,
+                }:
+                    if matched_node.domain in self._config.workspace.sub_repos:
+                        try:
+                            diff_text = await self._worktree.get_git_diff(
+                                task.id, sub_repos=[matched_node.domain]
+                            )
+                        except Exception:
+                            diff_text = ""
+                        probe_wu = WorkUnit(
+                            id=matched_node.id,
+                            task_id=task.id,
+                            title=matched_node.title,
+                            domain=matched_node.domain,
+                            target=matched_node.target,
+                        )
+                        dirty = _dirty_files_for_work_unit(diff_text, probe_wu)
+                        if dirty:
+                            return (
+                                f"Refusing to resolve DAG node '{matched_node.node_key}' as no-op: "
+                                f"uncommitted changes exist in the worktree ({', '.join(dirty[:5])}). "
+                                "Run validation and commit instead."
+                            )
+                    resolved_wu = WorkUnit(
+                        id=new_id("wu"),
+                        task_id=task.id,
+                        title=matched_node.title,
+                        domain=matched_node.domain,
+                        target=matched_node.target,
+                        pipeline_template=matched_node.pipeline_template
+                        or self._config.resolve_template_for_domain(matched_node.domain).name,
+                        complexity=matched_node.complexity or "simple",
+                        skills=list(matched_node.skills),
+                        prompt=matched_node.prompt or task.prompt,
+                        current_stage_name="resolve",
+                        status="COMPLETED",
+                        summary=clean_summary[:1000],
+                        dag_node_id=matched_node.id,
+                    )
+                    await self._storage.upsert_work_unit(resolved_wu)
+                    await self._sync_dag_node_for_work_unit(resolved_wu, completed=True)
+                    if resolved_units is not None:
+                        resolved_units.append(resolved_wu)
+                    await self._storage.append_event(
+                        TaskEvent(
+                            id=new_id("evt"),
+                            task_id=task.id,
+                            source="session_runner",
+                            event_type="WORK_UNIT_RESOLVED",
+                            content=f"[{resolved_wu.id}] Resolved DAG node '{matched_node.node_key}' as COMPLETED: {clean_summary}",
+                            metadata={
+                                "work_unit_id": resolved_wu.id,
+                                "dag_node_id": matched_node.id,
+                                "node_key": matched_node.node_key,
+                                "target": matched_node.target or "",
+                                "summary": clean_summary[:500],
+                            },
+                        )
+                    )
+                    if event_callback is not None:
+                        event_callback(
+                            "WORK_UNIT_RESOLVED",
+                            {
+                                "work_unit_id": resolved_wu.id,
+                                "dag_node_id": matched_node.id,
+                                "target": matched_node.target or "",
+                                "content": clean_summary,
+                            },
+                        )
+                    return (
+                        f"Resolved DAG node '{matched_node.node_key}' ({resolved_wu.id}) as COMPLETED."
+                    )
             if err_msg is not None or target_wu is None:
                 return err_msg or "No matching WorkUnit found to resolve."
 
-            # Guard 2: Never bypass a failed build or validation gate as a no-op.
-            if target_wu.current_stage_name in _BLOCKED_NOOP_STAGES and (
-                target_wu.gate_attempts or target_wu.status == "ESCALATED"
+            all_wus_now = await self._storage.list_work_units(task.id)
+            is_superseded = target_wu.id in _superseded_work_unit_ids(all_wus_now)
+
+            # Guard 2: Never bypass an active failed build/validation gate as a no-op,
+            # unless a replacement WorkUnit has already superseded and completed it.
+            if (
+                not is_superseded
+                and target_wu.current_stage_name in _BLOCKED_NOOP_STAGES
+                and (target_wu.gate_attempts or target_wu.status == "ESCALATED")
             ):
                 return (
                     f"Refusing to resolve '{target_wu.id}' as no-op: escalated from "
@@ -2742,6 +2993,7 @@ class SessionRunnerService:
             target_wu.status = "COMPLETED"
             target_wu.summary = clean_summary[:1000]
             await self._storage.upsert_work_unit(target_wu)
+            await self._sync_dag_node_for_work_unit(target_wu, completed=True)
             if resolved_units is not None and all(u.id != target_wu.id for u in resolved_units):
                 resolved_units.append(target_wu)
             await self._storage.append_event(
@@ -2855,6 +3107,7 @@ class SessionRunnerService:
             )
             target_wu.summary = clean_summary[:1000]
             await self._storage.upsert_work_unit(target_wu)
+            await self._sync_dag_node_for_work_unit(target_wu, completed=True)
 
             # Also mark earlier escalated sibling WorkUnits targeting the exact same dirty repo/target
             # as COMPLETED when the repo is now clean so stale blockers do not linger.
@@ -2870,6 +3123,7 @@ class SessionRunnerService:
                     sib.status = "COMPLETED"
                     sib.summary = f"Committed via {target_wu.id} ({sha[:7]})."
                     await self._storage.upsert_work_unit(sib)
+                    await self._sync_dag_node_for_work_unit(sib, completed=True)
 
             if resolved_units is not None and all(u.id != target_wu.id for u in resolved_units):
                 resolved_units.append(target_wu)
@@ -3314,8 +3568,14 @@ class SessionRunnerService:
                         plan_state["saw_qa"] = True
                     elif (
                         answers
-                        and any(_is_explicit_plan_approval(str(a)) for a in answers)
                         and not any("revise" in str(a).lower() for a in answers)
+                        and (
+                            any(_is_explicit_plan_approval(str(a)) for a in answers)
+                            or (
+                                _is_plan_approval_questions(questions)
+                                and any("approve" in str(a).lower() for a in answers)
+                            )
+                        )
                     ):
                         plan_state["approved"] = True
                         plan_state["saw_qa"] = False
@@ -3475,14 +3735,7 @@ class SessionRunnerService:
                     wt_status = await self._get_worktree_dirty_summary(task.id)
                     ledger = format_work_unit_ledger(refreshed, worktree_status=wt_status)
                     summary = f"{summary}\n\n{ledger}"
-                    synth_outcomes = [
-                        PipelineRunResult(
-                            completed=(w.status == "COMPLETED"),
-                            work_unit=w,
-                            escalated_to_tech_lead=(w.status == "ESCALATED"),
-                        )
-                        for w in refreshed
-                    ]
+                    synth_outcomes = _effective_work_unit_outcomes(refreshed)
                     all_ok = all(o.completed for o in synth_outcomes)
                     await self._finalize_task_status(
                         task,
@@ -3563,11 +3816,25 @@ class SessionRunnerService:
         else:
             stage_history.append("orchestrator_turn")
 
+        all_wus_after_turn = await self._storage.list_work_units(task.id)
+        terminal_wu_ids = {
+            w.id
+            for w in all_wus_after_turn
+            if w.status in {"COMPLETED", "FAILED", "ESCALATED"}
+        }
+        queued_units = [w for w in queued_units if w.id not in terminal_wu_ids]
+        completed_node_ids = {
+            w.dag_node_id
+            for w in all_wus_after_turn
+            if w.dag_node_id and w.status == "COMPLETED"
+        }
         all_dag_nodes = await self._storage.list_dag_nodes(task.id)
         pending_dag_nodes = [
             n
             for n in all_dag_nodes
-            if n.id not in in_turn_dag_node_ids and n.status in {"PENDING", "RUNNING"}
+            if n.id not in in_turn_dag_node_ids
+            and n.id not in completed_node_ids
+            and n.status in {"PENDING", "RUNNING"}
         ]
         if (
             in_turn
@@ -3575,7 +3842,7 @@ class SessionRunnerService:
             and not pending_dag_nodes
             and (in_turn_outcomes or resolved_this_turn)
         ):
-            outcomes = list(in_turn_outcomes)
+            outcomes = list(in_turn_outcomes) or _effective_work_unit_outcomes(all_wus_after_turn)
             base_summary_batch = lead_text.strip()
         elif all_dag_nodes and (
             (not in_turn and submitted_dag_nodes)

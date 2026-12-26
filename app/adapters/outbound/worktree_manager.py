@@ -254,6 +254,8 @@ class WorktreeManagerAdapter(WorktreePort):
                 "sandbox-root.tgz",
                 "sandbox",
                 "straylight",
+                "straylightd",
+                "straylight-registry",
                 "fstools",
                 "freeside-install",
             ):
@@ -266,6 +268,28 @@ class WorktreeManagerAdapter(WorktreePort):
                         os.symlink(src.resolve(), dst)
                     except OSError:
                         pass
+
+            host_meta = host_build / "meta"
+            dst_meta = build_root / "meta"
+            if host_meta.is_dir():
+                try:
+                    dst_meta.mkdir(parents=True, exist_ok=True)
+                    for meta_file in host_meta.glob("*.toml"):
+                        if not meta_file.is_file():
+                            continue
+                        dst_meta_file = dst_meta / meta_file.name
+                        if dst_meta_file.is_symlink():
+                            dst_meta_file.unlink(missing_ok=True)
+                        if not dst_meta_file.exists():
+                            try:
+                                shutil.copy2(meta_file, dst_meta_file)
+                            except OSError:
+                                try:
+                                    shutil.copyfile(meta_file, dst_meta_file)
+                                except OSError:
+                                    pass
+                except OSError:
+                    pass
 
             host_pkgs = host_build / "packages"
             dst_pkgs = build_root / "packages"

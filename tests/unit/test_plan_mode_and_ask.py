@@ -740,3 +740,106 @@ async def test_plan_revision_updates_plan_and_approval_dispatches_work_unit(tmp_
         await container.scheduler.shutdown()
 
 
+@pytest.mark.asyncio
+async def test_plan_approval_accepts_recommended_prefix_and_survives_connection_drop(
+    tmp_path: Path,
+) -> None:
+    """'(Recommended) Approve ...' unlocks Plan Mode, and WS drop during ask_question keeps WAITING_FOR_INPUT."""
+    from app.application.session_runner_service import _is_explicit_plan_approval
+
+    assert _is_explicit_plan_approval(
+        "(Recommended) Approve plan and start implementation (move zsh to extra)"
+    )
+    assert not _is_explicit_plan_approval("(Recommended) Revise plan")
+
+    class ConnectionClosedError(RuntimeError):
+        pass
+
+    turn_num = 0
+
+    async def turn_runner(ctx: dict[str, Any]) -> StageTurnResult:
+        nonlocal turn_num
+        role: AgentRole = ctx["role"]
+        usage = TokenUsage(prompt_tokens=20, candidate_tokens=10, total_tokens=30)
+        if role == AgentRole.ORCHESTRATOR:
+            turn_num += 1
+            tools = {t.__name__: t for t in ctx.get("tools", ())}
+            icb = ctx["interaction_callback"]
+            if turn_num == 1:
+                await icb(
+                    [
+                        {
+                            "question": "## Plan\n1. Update docs\n\nApprove?",
+                            "options": [
+                                {"id": "approve", "text": "(Recommended) Approve plan and start implementation"},
+                                {"id": "revise", "text": "Revise plan"},
+                            ],
+                        }
+                    ]
+                )
+            msg = await tools["dispatch_work_unit"](
+                domain="docs", target="", prompt="Update docs"
+            )
+            assert not msg.startswith("PLAN MODE:"), msg
+            return StageTurnResult(response_text="Dispatched.", usage=usage)
+        if role in {AgentRole.JUNIOR_CODER, AgentRole.SENIOR_CODER, AgentRole.DOC_WRITER}:
+            target_md = Path(ctx["worktree_path"]) / "docs" / "README.md"
+            target_md.parent.mkdir(parents=True, exist_ok=True)
+            target_md.write_text("# Updated\n", encoding="utf-8")
+            return StageTurnResult(response_text="Updated README.", usage=usage, files_modified=True)
+        return StageTurnResult(response_text="LGTM", usage=usage, files_modified=False)
+
+    async def cmd_runner(_cmd: list[str], _cwd: Path, _env: dict[str, str]) -> tuple[int, str, str]:
+        return 0, "ok", ""
+
+    (tmp_path / "docs").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".wintermute").mkdir(parents=True, exist_ok=True)
+    default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
+    cfg = load_config(workspace_root=tmp_path, default_toml_path=default_toml)
+    container = build_container(
+        cfg,
+        turn_runner=turn_runner,
+        command_runner=cmd_runner,
+        dump_provider=lambda _ws: {
+            "recipes": {"lint": {"name": "lint", "doc": "lint", "parameters": []}},
+            "modules": {"docs": {"recipes": {}}},
+        },
+    )
+    await container.storage.initialize()
+    await container.scheduler.start(enqueue_existing_queued=False)
+    try:
+        # Simulate idle WebSocket drop while ask_question is suspended
+        async def _drop_interact(_questions: list[dict[str, Any]]) -> list[str]:
+            raise ConnectionClosedError("no close frame received or sent")
+
+        res1 = await container.session_runner.execute_prompt(
+            "Update docs",
+            domain="docs",
+            mode="multi",
+            plan_mode=True,
+            use_worktree=False,
+            interaction_callback=_drop_interact,
+        )
+        assert res1.task.status == TaskStatus.WAITING_FOR_INPUT
+        assert res1.task.pending_question is not None
+        assert res1.task.error_message is None
+
+        # User clicks "(Recommended) Approve ..." after the connection drop -> resumes & dispatches cleanly
+        await container.scheduler.answer_interaction(
+            res1.task.id,
+            ["(Recommended) Approve plan and start implementation"],
+        )
+        for _ in range(100):
+            t = await container.storage.get_task(res1.task.id)
+            if t and t.status == TaskStatus.COMPLETED:
+                break
+            await asyncio.sleep(0.02)
+
+        final_task = await container.storage.get_task(res1.task.id)
+        assert final_task is not None
+        assert final_task.status == TaskStatus.COMPLETED
+        assert final_task.plan_approved is True
+    finally:
+        await container.scheduler.shutdown()
+
+

@@ -518,3 +518,98 @@ def test_validate_dag_edge_cases_and_helpers() -> None:
 
     blocked = compute_blocked_downstream(chain, failed_keys={"n1"})
     assert blocked == {"n2", "n3"}
+
+
+@pytest.mark.asyncio
+async def test_dag_resolves_superseded_escalated_wu_and_blocked_downstream_nodes(
+    tmp_path: Path,
+) -> None:
+    """Session completes cleanly after replacing a failed/escalated unit and resolving superseded/blocked nodes."""
+    ws = tmp_path / "ws"
+    _init_repo(ws, "docs", "README.md", "# Docs\n")
+    _init_repo(ws, "wintermute", "app.py", "print('hi')\n")
+
+    default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
+    cfg = load_config(workspace_root=ws, default_toml_path=default_toml)
+
+    turn_idx = 0
+
+    async def turn_runner(ctx: dict[str, Any]) -> StageTurnResult:
+        nonlocal turn_idx
+        role: AgentRole = ctx["role"]
+        wu: WorkUnit | None = ctx.get("work_unit")
+        tools = {getattr(t, "__name__", ""): t for t in ctx["tools"]}
+        usage = TokenUsage(prompt_tokens=20, candidate_tokens=10, total_tokens=30)
+
+        if role == AgentRole.ORCHESTRATOR and wu is None:
+            turn_idx += 1
+            if turn_idx == 1:
+                await tools["submit_work_unit_dag"](
+                    dag_json=json.dumps(
+                        [
+                            {
+                                "node_key": "n_up",
+                                "domain": "docs",
+                                "pipeline_template": "investigation_audit",
+                                "prompt": "Fail upstream first",
+                            },
+                            {
+                                "node_key": "n_down",
+                                "domain": "wintermute",
+                                "pipeline_template": "investigation_audit",
+                                "depends_on": ["n_up"],
+                                "prompt": "Blocked downstream",
+                            },
+                        ]
+                    )
+                )
+                # Replace the escalated n_up WorkUnit so n_up completes and n_down unblocks
+                rep_msg = await tools["replace_work_unit"](
+                    work_unit_id="n_up" if False else "",
+                    prompt="Pass upstream now",
+                )
+                assert "COMPLETED" in rep_msg
+                # Resolve the remaining blocked/unblocked downstream node by node_key,
+                # and also verify resolving the superseded escalated WorkUnit is allowed.
+                wus_now = await container.storage.list_work_units(ctx["task"].id)
+                esc_wu = next(w for w in wus_now if w.status == "ESCALATED")
+                res_sup = await tools["resolve_work_unit"](
+                    work_unit_id=esc_wu.id,
+                    summary="Superseded by completed replacement.",
+                )
+                assert res_sup.startswith("Resolved ")
+                res_down = await tools["resolve_work_unit"](
+                    work_unit_id="n_down",
+                    summary="Already covered.",
+                )
+                assert res_down.startswith("Resolved DAG node 'n_down'")
+                await tools["complete_session"](summary="All work completed cleanly.")
+                return StageTurnResult(response_text="Done.", usage=usage)
+        if wu is not None and wu.domain == "docs" and wu.attempt == 1:
+            await tools["escalate_to_orchestrator"](brief="Upstream transient blocker")
+            return StageTurnResult(response_text="Escalated.", usage=usage)
+        return StageTurnResult(response_text="ok", usage=usage, files_modified=False)
+
+    async def cmd_runner(_cmd: list[str], _cwd: Path, _env: dict[str, str]) -> tuple[int, str, str]:
+        return 0, "ok", ""
+
+    container = build_container(
+        config=cfg,
+        turn_runner=turn_runner,
+        command_runner=cmd_runner,
+        dump_provider=lambda _: {"recipes": {}, "modules": {}},
+    )
+    await container.initialize(sync_pricing=False)
+
+    res = await container.session_runner.execute_prompt(
+        "Run DAG with escalation recovery and node resolution",
+        mode="multi",
+        use_worktree=False,
+    )
+    assert res.completed is True
+    assert res.task.status == TaskStatus.COMPLETED
+    nodes = await container.storage.list_dag_nodes(res.task.id)
+    assert {n.node_key: n.status for n in nodes} == {
+        "n_up": "COMPLETED",
+        "n_down": "COMPLETED",
+    }

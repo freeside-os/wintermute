@@ -144,3 +144,36 @@ async def test_worktree_provisions_shared_sandbox_and_build_symlinks(tmp_path: P
     assert (host_build / "packages" / "musl-1.2.5.tar.gz").read_bytes() == b"musl-pkg"
 
 
+@pytest.mark.asyncio
+async def test_worktree_provisions_daemons_and_copies_meta_tomls(tmp_path: Path):
+    ws = tmp_path / "ws"
+    _init_git_repo(ws / "packages", "README.md", "packages\n")
+    host_build = ws / "build"
+    (host_build / "meta").mkdir(parents=True, exist_ok=True)
+    (host_build / "straylightd").write_text("#!/bin/sh\n", encoding="utf-8")
+    (host_build / "straylight-registry").write_text("#!/bin/sh\n", encoding="utf-8")
+    (host_build / "meta" / "host-tools-info.toml").write_text("[tools.straylight]\n", encoding="utf-8")
+    (host_build / "meta" / "packages-info.toml").write_text("[packages.zsh]\n", encoding="utf-8")
+
+    default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
+    cfg = load_config(workspace_root=ws, default_toml_path=default_toml)
+    wt = WorktreeManagerAdapter(config=cfg)
+
+    info = await wt.ensure_worktree("task_meta")
+    build_root = Path(info.build_root)
+
+    assert (build_root / "straylightd").is_symlink()
+    assert (build_root / "straylight-registry").is_symlink()
+    meta_dst = build_root / "meta" / "packages-info.toml"
+    assert meta_dst.is_file() and not meta_dst.is_symlink()
+    assert (build_root / "meta" / "host-tools-info.toml").read_text(encoding="utf-8") == "[tools.straylight]\n"
+
+    # Worktree-local metadata edits must not mutate host build/meta or get overwritten on re-ensure
+    meta_dst.write_text("[packages.zsh]\nlocal = true\n", encoding="utf-8")
+    await wt.ensure_worktree("task_meta")
+    assert meta_dst.read_text(encoding="utf-8") == "[packages.zsh]\nlocal = true\n"
+    assert (host_build / "meta" / "packages-info.toml").read_text(encoding="utf-8") == "[packages.zsh]\n"
+
+    await wt.cleanup_worktree("task_meta")
+
+

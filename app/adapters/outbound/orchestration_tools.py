@@ -321,7 +321,7 @@ def _build_resolve_tool(
     cb: Callable[..., Awaitable[str]] | None,
 ) -> Callable[..., Awaitable[str]]:
     async def resolve_work_unit(summary: str, work_unit_id: str = "") -> str:
-        """Confirm a WorkUnit is already satisfied and mark it COMPLETED."""
+        """Confirm a WorkUnit (or blocked/pending DAG node_key) is already satisfied and mark it COMPLETED."""
         if cb is not None:
             return await cb(summary=summary, work_unit_id=work_unit_id)
         return (

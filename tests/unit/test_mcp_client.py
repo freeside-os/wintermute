@@ -381,7 +381,7 @@ for line in sys.stdin:
         default_timeout=0.2,
     )
     try:
-        with pytest.raises(TimeoutError, match="timed out after 0.2s"):
+        with pytest.raises(TimeoutError, match=r"timed out after 0\.2s"):
             await client.call_tool("hang", {})
         await asyncio.sleep(0.1)
         assert cancelled_marker.is_file()

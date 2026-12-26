@@ -377,3 +377,25 @@ class JustToolProviderPort(Protocol):
 
 WorkspaceToolProviderPort = JustToolProviderPort
 
+
+def is_transient_connection_error(exc: Exception) -> bool:
+    """Return True for WebSocket or stream drop errors safe to suspend or retry."""
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        cls_name = type(cur).__name__.lower()
+        msg = str(cur).lower()
+        if "connectionclosed" in cls_name or isinstance(
+            cur, (BrokenPipeError, ConnectionResetError)
+        ):
+            return True
+        if (
+            "no close frame received or sent" in msg
+            or ("connection closed" in msg and ("websocket" in msg or "close frame" in msg))
+            or "unexpected eof" in msg
+        ):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+

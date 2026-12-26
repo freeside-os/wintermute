@@ -1068,3 +1068,39 @@ async def test_approve_session_edge_and_failure_branches(
         assert completed.status == TaskStatus.COMPLETED
     finally:
         container.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_actions_job_url_parsing_and_log_excerpt() -> None:
+    from app.adapters.outbound.github_pr import (
+        fetch_github_actions_job_log_excerpt,
+        parse_github_actions_job_url,
+    )
+
+    assert parse_github_actions_job_url(
+        "https://github.com/freeside-os/docs/actions/runs/51985900732/job/160732779326"
+    ) == ("freeside-os", "docs", 160732779326)
+    assert parse_github_actions_job_url("https://github.com/freeside-os/docs/pull/3") is None
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/actions/jobs/160732779326/logs"):
+            return httpx.Response(
+                200,
+                text=(
+                    "2026-12-26T17:56:00.123Z Step 1 ok\n"
+                    "2026-12-26T17:56:01.456Z ##[error]Link check failed\n"
+                ),
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(_handler)
+    excerpt = await fetch_github_actions_job_log_excerpt(
+        "freeside-os", "docs", 160732779326, token="ghp-test", transport=transport
+    )
+    assert "##[error]Link check failed" in excerpt
+    assert "2026-12-26T" not in excerpt
+
+    missing = await fetch_github_actions_job_log_excerpt(
+        "freeside-os", "docs", 9999, token="ghp-test", transport=transport
+    )
+    assert missing == ""

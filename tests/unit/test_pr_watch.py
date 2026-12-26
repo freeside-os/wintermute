@@ -479,3 +479,101 @@ async def test_delete_session_blocked_while_pr_open_and_succeeds_after_merged_or
     assert not sdk_db.exists()
     assert await container.storage.get_task(task.id) is None
 
+
+@pytest.mark.asyncio
+async def test_pr_watch_embeds_actions_job_log_excerpt_and_routing_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp-test")
+    cfg = load_config(workspace_root=tmp_path, default_toml_path=DEFAULT_TOML_PATH)
+    container = build_container(cfg)
+    await container.storage.initialize()
+
+    task = Task(
+        id="task-pr-logs",
+        title="PR watch logs",
+        prompt="docs work",
+        domain="docs",
+        target="docs",
+    )
+    await container.storage.upsert_task(task)
+    task.status = TaskStatus.COMPLETED
+    await container.storage.upsert_task(task)
+    await container.storage.upsert_session_pull_request(
+        SessionPullRequest(
+            id="pr-logs-3",
+            task_id=task.id,
+            repo="docs",
+            owner="freeside-os",
+            gh_repo="docs",
+            number=3,
+            url="https://github.com/freeside-os/docs/pull/3",
+            title="docs: extra group",
+            state="open",
+            branch="wintermute/session_1",
+            base="main",
+            head_sha="sha-docs",
+        )
+    )
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/pulls/3"):
+            return httpx.Response(
+                200,
+                json={
+                    "number": 3,
+                    "html_url": "https://github.com/freeside-os/docs/pull/3",
+                    "title": "docs: extra group",
+                    "state": "open",
+                    "merged": False,
+                    "head": {"sha": "sha-docs"},
+                },
+            )
+        if path.endswith("/commits/sha-docs/check-runs"):
+            return httpx.Response(
+                200,
+                json={
+                    "check_runs": [
+                        {
+                            "id": 99,
+                            "name": "validate",
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "html_url": "https://github.com/freeside-os/docs/actions/runs/51985/job/160732",
+                            "output": {"title": "", "summary": ""},
+                        }
+                    ]
+                },
+            )
+        if path.endswith("/actions/jobs/160732/logs"):
+            return httpx.Response(
+                200,
+                text=(
+                    "2026-12-26T17:56:00Z Running lychee\n"
+                    "2026-12-26T17:56:01Z ##[error]Cannot resolve /docs/guide in _site\n"
+                    "2026-12-26T17:56:02Z Process completed with exit code 2.\n"
+                ),
+            )
+        if path.endswith("/commits/sha-docs/status"):
+            return httpx.Response(200, json={"state": "success", "statuses": []})
+        if path.endswith("/issues/3/comments") or path.endswith("/pulls/3/comments") or path.endswith("/pulls/3/reviews"):
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    mock_send = AsyncMock()
+    mock_scheduler = AsyncMock()
+    mock_scheduler.send_message = mock_send
+
+    service = PRWatchService(
+        storage=container.storage,
+        scheduler=mock_scheduler,
+        config=cfg,
+        transport=httpx.MockTransport(_handler),
+    )
+    await service.poll_once()
+    assert mock_send.await_count == 1
+    sent_msg = mock_send.await_args.args[1]
+    assert "Cannot resolve /docs/guide in _site" in sent_msg
+    assert "do not send shell-dependent CI debugging to `doc_writer`" in sent_msg
+

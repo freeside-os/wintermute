@@ -21,6 +21,10 @@ _GITHUB_REMOTE_RE = re.compile(
 _GITHUB_PR_URL_RE = re.compile(
     r"^https?://github\.com/([^/\s]+)/([^/\s]+)/pull/(\d+)(?:[/?#].*)?$"
 )
+_GITHUB_ACTIONS_JOB_URL_RE = re.compile(
+    r"^https?://github\.com/([^/\s]+)/([^/\s]+)/actions/runs/\d+/job/(\d+)(?:[/?#].*)?$"
+)
+_ACTIONS_TS_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s*")
 
 
 def _build_github_headers(token: str | None = None) -> dict[str, str]:
@@ -109,6 +113,76 @@ def parse_github_pr_url(url: str) -> tuple[str, str, int] | None:
     if not m:
         return None
     return m.group(1), m.group(2), int(m.group(3))
+
+
+def parse_github_actions_job_url(url: str) -> tuple[str, str, int] | None:
+    """Extract ``(owner, repo, job_id)`` from a GitHub Actions job URL, or ``None``."""
+    m = _GITHUB_ACTIONS_JOB_URL_RE.match((url or "").strip())
+    if not m:
+        return None
+    return m.group(1), m.group(2), int(m.group(3))
+
+
+def _extract_failing_log_excerpt(raw_log: str, *, max_chars: int = 1400, max_lines: int = 30) -> str:
+    """Return a concise excerpt focused around error lines or the tail of an Actions job log."""
+    lines = [_ACTIONS_TS_PREFIX_RE.sub("", ln).rstrip() for ln in (raw_log or "").splitlines()]
+    lines = [ln for ln in lines if ln.strip()]
+    if not lines:
+        return ""
+    marker_idx = next(
+        (
+            idx
+            for idx, ln in enumerate(lines)
+            if "##[error]" in ln
+            or "error:" in ln.lower()
+            or "failed" in ln.lower()
+            or "process completed with exit code" in ln.lower()
+        ),
+        None,
+    )
+    if marker_idx is not None:
+        start = max(0, marker_idx - 6)
+        end = min(len(lines), start + max_lines)
+        selected = lines[start:end]
+    else:
+        selected = lines[-max_lines:]
+    text = "\n".join(selected).strip()
+    if len(text) > max_chars:
+        text = text[-max_chars:]
+        if "\n" in text:
+            text = "...\n" + text.split("\n", 1)[1]
+    return text
+
+
+async def fetch_github_actions_job_log_excerpt(
+    owner: str,
+    repo: str,
+    job_id: int,
+    *,
+    token: str | None = None,
+    api_base: str = DEFAULT_GITHUB_API_BASE,
+    timeout_seconds: float = DEFAULT_GITHUB_TIMEOUT_S,
+    transport: httpx.AsyncBaseTransport | None = None,
+    max_chars: int = 1400,
+) -> str:
+    """Best-effort fetch of a failing GitHub Actions job log excerpt (returns '' on failure)."""
+    base_url = api_base.rstrip("/")
+    headers = _build_github_headers(token)
+    try:
+        async with httpx.AsyncClient(
+            timeout=timeout_seconds,
+            transport=transport,
+            follow_redirects=True,
+        ) as client:
+            resp = await client.get(
+                f"{base_url}/repos/{owner}/{repo}/actions/jobs/{int(job_id)}/logs",
+                headers=headers,
+            )
+        if resp.status_code != 200 or not resp.text:
+            return ""
+        return _extract_failing_log_excerpt(resp.text, max_chars=max_chars)
+    except Exception:
+        return ""
 
 
 async def create_github_pull_request(

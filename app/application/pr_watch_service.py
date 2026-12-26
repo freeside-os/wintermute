@@ -11,12 +11,14 @@ from typing import Any
 import httpx
 
 from app.adapters.outbound.github_pr import (
+    fetch_github_actions_job_log_excerpt,
     get_github_commit_status,
     get_github_pull_request,
     list_github_pr_check_runs,
     list_github_pr_issue_comments,
     list_github_pr_review_comments,
     list_github_pr_reviews,
+    parse_github_actions_job_url,
     resolve_github_token,
 )
 from app.application.event_bus import EventBus
@@ -134,6 +136,12 @@ def format_pr_watch_prompt(bundles: list[_PRUpdateBundle]) -> str:
                 if detail:
                     entry += f": {detail}"
                 lines.append(entry)
+                excerpt = str(cr.get("log_excerpt") or "").strip()
+                if excerpt:
+                    lines.append("  ```text")
+                    for log_ln in excerpt.splitlines():
+                        lines.append(f"  {log_ln}")
+                    lines.append("  ```")
             for st in bundle.failed_statuses:
                 ctx = st.get("context") or "status"
                 st_state = st.get("state") or "failure"
@@ -192,10 +200,20 @@ def format_pr_watch_prompt(bundles: list[_PRUpdateBundle]) -> str:
 
         lines.append("")
 
+    has_failing_checks = any(
+        b.failed_checks or b.failed_statuses for b in bundles
+    )
     lines.append(
         "Please investigate and address all failing checks and/or review feedback above, "
         "run the relevant tests/validations, commit your fixes, and push the updated branch."
     )
+    if has_failing_checks:
+        lines.append(
+            "Note: If debugging a CI/workflow failure requires shell commands (`gh run view`, "
+            "build tools, or linters), route the WorkUnit to a role with shell execution "
+            "(e.g. `coder`/`troubleshooter`, or use `pipeline_template=\"standard\"` / `domain` "
+            "appropriate for code changes — do not send shell-dependent CI debugging to `doc_writer`)."
+        )
     return "\n".join(lines).strip()
 
 
@@ -567,6 +585,24 @@ class PRWatchService:
                         )
 
                     if bundle.has_events:
+                        for cr in bundle.failed_checks[:3]:
+                            parsed_job = parse_github_actions_job_url(
+                                str(cr.get("html_url") or "")
+                            )
+                            if parsed_job is None:
+                                continue
+                            j_owner, j_repo, job_id = parsed_job
+                            excerpt = await fetch_github_actions_job_log_excerpt(
+                                j_owner,
+                                j_repo,
+                                job_id,
+                                token=token,
+                                api_base=api_base,
+                                timeout_seconds=timeout,
+                                transport=eff_transport,
+                            )
+                            if excerpt:
+                                cr["log_excerpt"] = excerpt
                         bundles_by_task.setdefault(current_pr.task_id, []).append(
                             bundle
                         )

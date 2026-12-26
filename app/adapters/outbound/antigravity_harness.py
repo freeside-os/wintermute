@@ -26,6 +26,7 @@ from app.application.ports import (
     PreWriteCallback,
     StageTurnResult,
     StopGateCallback,
+    is_transient_connection_error,
 )
 from app.bootstrap.config import AgentRoleConfig, ModelProfile, WintermuteConfig
 from app.bootstrap.telemetry import (
@@ -1563,138 +1564,207 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
 
                 from google.antigravity import Agent, types  # type: ignore[import-not-found]
 
-                annotated_prompt, media_items = build_attachment_prompt_and_media(
-                    prompt,
-                    attachments,
-                    self.config.workspace.app_data_dir,
-                    types_mod=types,
-                )
-                chat_payload: Any = (
-                    [annotated_prompt, *media_items] if media_items else annotated_prompt
-                )
+                cur_prompt = prompt
+                cur_conv_id = conversation_id
+                cur_save_dir = ephemeral_dir
+                for attempt in range(2):
+                    if attempt > 0:
+                        sdk_cfg = self.build_sdk_agent_config(
+                            role=role,
+                            tools=tools,
+                            worktree_path=worktree_path,
+                            read_only=read_only,
+                            stop_gate=stop_gate,
+                            budget_scope=budget_scope,
+                            model_override=model_override,
+                            thinking_level_override=thinking_level_override,
+                            conversation_id=cur_conv_id,
+                            pre_write_callback=pre_write_callback,
+                            interaction_callback=interaction_callback,
+                            event_callback=event_callback,
+                            subagent_tools=subagent_tools,
+                            extra_skills=extra_skills,
+                            exclude_skills=exclude_skills,
+                            env_overrides=env_overrides,
+                            response_schema=response_schema,
+                            is_budget_paused=lambda: task.status == TaskStatus.PAUSED_BUDGET,
+                            _pending_calls=pending_calls,
+                            _recorded_call_ids=recorded_call_ids,
+                            _ephemeral_save_dir=cur_save_dir,
+                        )
+                    annotated_prompt, media_items = build_attachment_prompt_and_media(
+                        cur_prompt,
+                        attachments if attempt == 0 else (),
+                        self.config.workspace.app_data_dir,
+                        types_mod=types,
+                    )
+                    chat_payload: Any = (
+                        [annotated_prompt, *media_items] if media_items else annotated_prompt
+                    )
+                    active_conv_id = cur_conv_id
+                    try:
+                        async with Agent(config=sdk_cfg) as agent:
+                            active_conv_id = (
+                                getattr(agent, "conversation_id", None) or cur_conv_id
+                            )
+                            sb_status = getattr(agent, "sandbox_status", None)
+                            if sb_status is not None:
+                                sb_avail = bool(getattr(sb_status, "available", True))
+                                span.set_attribute("wintermute.sandbox.available", sb_avail)
+                                if not sb_avail:
+                                    sb_reason = (
+                                        getattr(sb_status, "unavailable_reason", None)
+                                        or "unknown"
+                                    )
+                                    span.set_attribute(
+                                        "wintermute.sandbox.unavailable_reason", sb_reason
+                                    )
+                                    _logger.warning(
+                                        "OS command sandbox unavailable for role=%s: %s",
+                                        role.value,
+                                        sb_reason,
+                                    )
+                                    if event_callback is not None:
+                                        event_callback(
+                                            "SANDBOX_UNAVAILABLE",
+                                            {
+                                                "role": role.value,
+                                                "reason": sb_reason,
+                                            },
+                                        )
 
-                async with Agent(config=sdk_cfg) as agent:
-                    sb_status = getattr(agent, "sandbox_status", None)
-                    if sb_status is not None:
-                        sb_avail = bool(getattr(sb_status, "available", True))
-                        span.set_attribute("wintermute.sandbox.available", sb_avail)
-                        if not sb_avail:
-                            sb_reason = (
-                                getattr(sb_status, "unavailable_reason", None)
-                                or "unknown"
+                            response = await agent.chat(chat_payload)
+                            self._active_responses.setdefault(task.id, set()).add(response)
+                            try:
+                                text = await stream_chat_response(
+                                    response,
+                                    event_callback=event_callback,
+                                    role=role.value,
+                                    worktree_path=worktree_path,
+                                    model_id=model_profile.model,
+                                    model_alias=model_profile.alias,
+                                    work_unit_id=work_unit.id if work_unit else None,
+                                    turn_id=f"turn_{id(response)}",
+                                    pending_calls=pending_calls,
+                                    recorded_call_ids=recorded_call_ids,
+                                )
+                            finally:
+                                active_resps = self._active_responses.get(task.id)
+                                if active_resps is not None:
+                                    active_resps.discard(response)
+                                    if not active_resps:
+                                        self._active_responses.pop(task.id, None)
+
+                            structured_data = None
+                            if response_schema is not None and hasattr(response, "structured_output"):
+                                structured_data = await response.structured_output()
+
+                            usage_meta = getattr(response, "usage_metadata", None)
+                            if usage_meta is None:
+                                usage_meta = getattr(agent.conversation, "total_usage", None)
+                            usage = TokenUsage(
+                                prompt_tokens=int(getattr(usage_meta, "prompt_token_count", 0) or 0),
+                                cached_tokens=int(
+                                    getattr(usage_meta, "cached_content_token_count", 0) or 0
+                                ),
+                                candidate_tokens=int(
+                                    getattr(usage_meta, "candidates_token_count", 0) or 0
+                                ),
+                                thoughts_tokens=int(
+                                    getattr(usage_meta, "thoughts_token_count", 0) or 0
+                                ),
+                                total_tokens=int(getattr(usage_meta, "total_token_count", 0) or 0),
+                            )
+                            raw_stop = getattr(response, "stop_reason", "UNSPECIFIED")
+                            stop_reason = (
+                                raw_stop.value
+                                if hasattr(raw_stop, "value")
+                                else str(raw_stop)
+                            )
+                            resolved_conv_id = (
+                                getattr(agent, "conversation_id", None)
+                                or cur_conv_id
+                            )
+                            compaction_indices = getattr(
+                                agent.conversation, "compaction_indices", ()
+                            )
+                            sdk_turns = int(getattr(agent.conversation, "turn_count", 0) or 0)
+                            traj_usages = getattr(
+                                agent.conversation, "trajectory_usages", None
+                            ) or {}
+                            turn_ms = (time.perf_counter() - turn_t0) * 1000.0
+                            _record_turn_telemetry(
+                                span,
+                                usage=usage,
+                                stop_reason=stop_reason,
+                                role=role.value,
+                                model_id=model_profile.model,
+                                duration_ms=turn_ms,
                             )
                             span.set_attribute(
-                                "wintermute.sandbox.unavailable_reason", sb_reason
+                                "wintermute.turn.compaction_count", len(compaction_indices)
                             )
-                            _logger.warning(
-                                "OS command sandbox unavailable for role=%s: %s",
-                                role.value,
-                                sb_reason,
-                            )
-                            if event_callback is not None:
-                                event_callback(
-                                    "SANDBOX_UNAVAILABLE",
-                                    {
-                                        "role": role.value,
-                                        "reason": sb_reason,
-                                    },
+                            span.set_attribute("wintermute.turn.sdk_turns", sdk_turns)
+                            if len(traj_usages) > 1:
+                                span.set_attribute(
+                                    "wintermute.turn.trajectory_count", len(traj_usages)
                                 )
-
-                    response = await agent.chat(chat_payload)
-                    self._active_responses.setdefault(task.id, set()).add(response)
-                    try:
-                        text = await stream_chat_response(
-                            response,
-                            event_callback=event_callback,
-                            role=role.value,
-                            worktree_path=worktree_path,
-                            model_id=model_profile.model,
-                            model_alias=model_profile.alias,
-                            work_unit_id=work_unit.id if work_unit else None,
-                            turn_id=f"turn_{id(response)}",
-                            pending_calls=pending_calls,
-                            recorded_call_ids=recorded_call_ids,
+                                for traj_id, t_usage in traj_usages.items():
+                                    span.add_event(
+                                        "subagent.trajectory_usage",
+                                        {
+                                            "trajectory_id": str(traj_id),
+                                            "total_tokens": int(
+                                                getattr(t_usage, "total_token_count", 0) or 0
+                                            ),
+                                        },
+                                    )
+                            return StageTurnResult(
+                                response_text=text,
+                                usage=usage,
+                                stop_reason=stop_reason,
+                                model_alias=model_profile.alias,
+                                model_id=model_profile.model,
+                                conversation_id=resolved_conv_id,
+                                structured_output=structured_data,
+                            )
+                    except Exception as exc:
+                        can_retry = (
+                            attempt == 0
+                            and task.id not in self._cancelled_tasks
+                            and task.status != TaskStatus.WAITING_FOR_INPUT
+                            and is_transient_connection_error(exc)
+                            and bool(
+                                active_conv_id
+                                and len(active_conv_id) >= 32
+                                and _CONVERSATION_ID_RE.match(active_conv_id)
+                            )
                         )
-                    finally:
-                        active_resps = self._active_responses.get(task.id)
-                        if active_resps is not None:
-                            active_resps.discard(response)
-                            if not active_resps:
-                                self._active_responses.pop(task.id, None)
-
-                    structured_data = None
-                    if response_schema is not None and hasattr(response, "structured_output"):
-                        structured_data = await response.structured_output()
-
-                    usage_meta = getattr(response, "usage_metadata", None)
-                    if usage_meta is None:
-                        usage_meta = getattr(agent.conversation, "total_usage", None)
-                    usage = TokenUsage(
-                        prompt_tokens=int(getattr(usage_meta, "prompt_token_count", 0) or 0),
-                        cached_tokens=int(
-                            getattr(usage_meta, "cached_content_token_count", 0) or 0
-                        ),
-                        candidate_tokens=int(
-                            getattr(usage_meta, "candidates_token_count", 0) or 0
-                        ),
-                        thoughts_tokens=int(
-                            getattr(usage_meta, "thoughts_token_count", 0) or 0
-                        ),
-                        total_tokens=int(getattr(usage_meta, "total_token_count", 0) or 0),
-                    )
-                    raw_stop = getattr(response, "stop_reason", "UNSPECIFIED")
-                    stop_reason = (
-                        raw_stop.value
-                        if hasattr(raw_stop, "value")
-                        else str(raw_stop)
-                    )
-                    resolved_conv_id = (
-                        getattr(agent, "conversation_id", None)
-                        or conversation_id
-                    )
-                    compaction_indices = getattr(
-                        agent.conversation, "compaction_indices", ()
-                    )
-                    sdk_turns = int(getattr(agent.conversation, "turn_count", 0) or 0)
-                    traj_usages = getattr(
-                        agent.conversation, "trajectory_usages", None
-                    ) or {}
-                    turn_ms = (time.perf_counter() - turn_t0) * 1000.0
-                    _record_turn_telemetry(
-                        span,
-                        usage=usage,
-                        stop_reason=stop_reason,
-                        role=role.value,
-                        model_id=model_profile.model,
-                        duration_ms=turn_ms,
-                    )
-                    span.set_attribute(
-                        "wintermute.turn.compaction_count", len(compaction_indices)
-                    )
-                    span.set_attribute("wintermute.turn.sdk_turns", sdk_turns)
-                    if len(traj_usages) > 1:
-                        span.set_attribute(
-                            "wintermute.turn.trajectory_count", len(traj_usages)
+                        if not can_retry:
+                            raise
+                        _logger.warning(
+                            "Transient connection drop for task=%s role=%s conv=%s; retrying turn: %s",
+                            task.id,
+                            role.value,
+                            active_conv_id,
+                            exc,
                         )
-                        for traj_id, t_usage in traj_usages.items():
-                            span.add_event(
-                                "subagent.trajectory_usage",
+                        if event_callback is not None:
+                            event_callback(
+                                "CONNECTION_RETRYING",
                                 {
-                                    "trajectory_id": str(traj_id),
-                                    "total_tokens": int(
-                                        getattr(t_usage, "total_token_count", 0) or 0
-                                    ),
+                                    "role": role.value,
+                                    "work_unit_id": work_unit.id if work_unit else None,
+                                    "reason": str(exc)[:200],
                                 },
                             )
-                    return StageTurnResult(
-                        response_text=text,
-                        usage=usage,
-                        stop_reason=stop_reason,
-                        model_alias=model_profile.alias,
-                        model_id=model_profile.model,
-                        conversation_id=resolved_conv_id,
-                        structured_output=structured_data,
-                    )
+                        cur_conv_id = active_conv_id
+                        cur_save_dir = None
+                        cur_prompt = (
+                            "Connection dropped mid-turn; continue and finish from where you left off."
+                        )
+                        await asyncio.sleep(1.0)
+                raise RuntimeError("Unreachable retry loop exit")
             except Exception as exc:
                 record_span_exception(span, exc)
                 raise
