@@ -193,7 +193,7 @@ model = "gemini-4-neon"
 
 [models.hydrogen]
 provider = "gemini"
-model = "gemini-4-helium"
+model = "gemini-helium"
 
 [agents.orchestrator]
 model = "neon"
