@@ -4211,9 +4211,11 @@ class SessionRunnerService:
                     )
             prompt = (
                 f"User follow-up in this session:\n{msg}{ledger_context}{plan_followup_block}\n\n"
-                f"Respond directly if this is Q&A/clarification or status reporting, call "
-                f"`resolve_work_unit(summary=..., work_unit_id=...)` if confirming an escalated WorkUnit requires no changes, "
-                f"call `retry_work_unit(work_unit_id=..., from_start=False, guidance=...)` to pass operator instructions back to an escalated WorkUnit (including when valid uncommitted edits already exist in the worktree), "
+                f"Respond directly if this is Q&A/clarification or status reporting. "
+                f"When resuming a session or acting on operator guidance for a paused/escalated WorkUnit, you may do brief read-only checks, "
+                f"unblock the repo/environment if needed, or refine instructions — then ALWAYS hand execution back to the owning WorkUnit via "
+                f"`retry_work_unit(work_unit_id=..., from_start=False, guidance=...)` or `replace_work_unit(...)` (including when valid uncommitted edits already exist in the worktree). "
+                f"Call `resolve_work_unit(summary=..., work_unit_id=...)` only if confirming an escalated WorkUnit requires no changes, "
                 f"call `complete_session(summary=..., highlights=..., follow_ups=...)` when wrapping up the session (do NOT push or call `create_pull_request` before user approval in the Review drawer), "
                 f"or call `dispatch_work_units(units_json=...)` / `dispatch_work_unit(..., fast_path=True|False)` when ready to execute work."
             )
