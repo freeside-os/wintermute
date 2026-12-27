@@ -632,11 +632,7 @@ class SessionScheduler:
         resolved_mode = (
             mode if mode in {"single", "multi", "ask"} else ("single" if route.is_fast_path else "multi")
         )
-        effective_review_gate = (
-            bool(review_gate)
-            if review_gate is not None
-            else (self.config.pipeline.review_gate if use_worktree else False)
-        )
+        effective_review_gate = bool(review_gate) if review_gate is not None else False
         first_line = clean_prompt.splitlines()[0] if clean_prompt else ""
         default_title = "Screenshot attachment" if attachments else "Wintermute Session"
         task = Task(

@@ -251,13 +251,11 @@ class RetrySettings:
 
 @dataclass(frozen=True, slots=True)
 class PipelineConfig:
-    enable_fast_path: bool
     default_template: str
     domain_defaults: dict[str, str]
     domain_test_targets: dict[str, tuple[str, ...]]
     templates: dict[str, PipelineTemplate]
     domain_verification_validators: dict[str, tuple[str, ...]] = field(default_factory=dict)
-    review_gate: bool = True
     in_turn_orchestration: bool = True
 
     def verification_validators_for(self, domain: str) -> list[str]:
@@ -862,7 +860,6 @@ def load_config(
             stages=tuple(_parse_stage(s) for s in tpl_dict.get("stages", [])),
         )
     pipeline = PipelineConfig(
-        enable_fast_path=bool(pipe_raw.get("enable_fast_path", False)),
         default_template=str(pipe_raw.get("default_template", "standard_change")),
         domain_defaults=dict(pipe_raw.get("domain_defaults", {})),
         domain_test_targets={k: tuple(v) for k, v in pipe_raw.get("domain_test_targets", {}).items()},
@@ -870,7 +867,6 @@ def load_config(
             k: tuple(v) for k, v in pipe_raw.get("domain_verification_validators", {}).items()
         },
         templates=templates,
-        review_gate=bool(pipe_raw.get("review_gate", True)),
         in_turn_orchestration=bool(pipe_raw.get("in_turn_orchestration", True)),
     )
 

@@ -69,7 +69,13 @@ denied_domains = []
 [package_watch]
 enabled = true
 interval_hours = 24
-ignored_packages = ["base-files", "base-initramfs", "fstools", "fspack.py", "straylight"]
+ignored_packages = [
+    "base-files",
+    "base-initramfs",
+    "fstools",
+    "fspack.py",
+    "straylight",
+]
 
 [package_watch.upgrade]
 enabled = true
@@ -96,8 +102,6 @@ api_jitter_range = 0.2
 model_output_max_retries = 4
 
 [pipeline]
-enable_fast_path = false
-review_gate = false
 in_turn_orchestration = true
 default_template = "standard_change"
 
@@ -191,7 +195,7 @@ stages = [
 provider = "gemini"
 model = "gemini-4-neon"
 
-[models.hydrogen]
+[models.helium]
 provider = "gemini"
 model = "gemini-helium"
 
@@ -204,42 +208,42 @@ max_tool_calls = 200
 max_total_tokens = 2_000_000
 
 [agents.senior_coder]
-model = "hydrogen"
+model = "helium"
 thinking_level = "high"
 max_model_calls = 50
 max_tool_calls = 100
 max_total_tokens = 500_000
 
 [agents.junior_coder]
-model = "hydrogen"
+model = "helium"
 thinking_level = "low"
 max_model_calls = 20
 max_tool_calls = 40
 max_total_tokens = 150_000
 
 [agents.troubleshooter]
-model = "hydrogen"
+model = "helium"
 thinking_level = "medium"
 max_model_calls = 25
 max_tool_calls = 50
 max_total_tokens = 250_000
 
 [agents.researcher]
-model = "hydrogen"
+model = "helium"
 thinking_level = "low"
 max_model_calls = 20
 max_tool_calls = 40
 max_total_tokens = 150_000
 
 [agents.reviewer]
-model = "hydrogen"
+model = "helium"
 thinking_level = "high"
 max_model_calls = 20
 max_tool_calls = 50
 max_total_tokens = 500_000
 
 [agents.doc_writer]
-model = "hydrogen"
+model = "helium"
 thinking_level = "low"
 max_model_calls = 15
 max_tool_calls = 30
