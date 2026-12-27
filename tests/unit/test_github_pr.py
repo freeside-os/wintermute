@@ -534,7 +534,7 @@ async def test_complete_session_blocks_on_uncommitted_changes(
     on_complete = container.session_runner._make_complete_session_callback(task, report_holder=holder)
     out = await on_complete(summary="Attempted completion")
     assert "blockers:" in out
-    assert "commit_verified_work_unit" in out
+    assert "retry_work_unit" in out
 
 
 @pytest.mark.asyncio

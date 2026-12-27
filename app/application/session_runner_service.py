@@ -2194,7 +2194,7 @@ class SessionRunnerService:
                 action_hint = (
                     "Uncommitted changes detected in worktree "
                     f"({', '.join(str(r) for r in dirty_repos)}). "
-                    "Verify and commit all changes first (e.g. via `commit_verified_work_unit` "
+                    "Verify and commit all changes first (e.g. via `retry_work_unit(from_start=False, ...)` "
                     "or a recovery WorkUnit) before calling `complete_session`."
                 )
                 if action_hint not in blockers:
@@ -4213,8 +4213,7 @@ class SessionRunnerService:
                 f"User follow-up in this session:\n{msg}{ledger_context}{plan_followup_block}\n\n"
                 f"Respond directly if this is Q&A/clarification or status reporting, call "
                 f"`resolve_work_unit(summary=..., work_unit_id=...)` if confirming an escalated WorkUnit requires no changes, "
-                f"call `commit_verified_work_unit(summary=..., work_unit_id=..., commit_message=...)` if valid uncommitted edits "
-                f"already exist in the worktree and need validation + commit, "
+                f"call `retry_work_unit(work_unit_id=..., from_start=False, guidance=...)` to pass operator instructions back to an escalated WorkUnit (including when valid uncommitted edits already exist in the worktree), "
                 f"call `complete_session(summary=..., highlights=..., follow_ups=...)` when wrapping up the session (do NOT push or call `create_pull_request` before user approval in the Review drawer), "
                 f"or call `dispatch_work_units(units_json=...)` / `dispatch_work_unit(..., fast_path=True|False)` when ready to execute work."
             )
@@ -4478,7 +4477,13 @@ class SessionRunnerService:
                         "content": ts_result[:240],
                     },
                 )
-            return ts_result
+            return (
+                f"{ts_result}\n\n"
+                f"[Next Step] Hand execution back to `{target_wu.id}` "
+                f"({target_wu.domain}/{target_wu.target or 'general'}) via "
+                f"`retry_work_unit(work_unit_id=\"{target_wu.id}\", from_start=False, guidance=...)` "
+                "so the WorkUnit runs its remaining validation gates, compliance review, and commit."
+            )
 
         return _on_troubleshoot
 
@@ -4720,17 +4725,17 @@ class SessionRunnerService:
             f"escalated from stage '{work_unit.current_stage_name}'.\n"
             f"Reason: {reason}\n\n"
             f"Decide the next step:\n"
-            f"1. If you need deeper diagnosis or want to inspect partial `git diff` / logs, call "
-            f"`dispatch_troubleshooter(focus=..., include_git_diff=True)` (out-of-DAG).\n"
-            f"2. For retriable/environmental errors, call `retry_work_unit(guidance=..., from_start=...)` "
-            f"to retry on the same DAG node.\n"
+            f"1. If you need deeper diagnosis or repo/environment-level unblocking (e.g. rebase, lock cleanup), call "
+            f"`dispatch_troubleshooter(focus=..., include_git_diff=True)` (out-of-DAG), then ALWAYS hand execution back "
+            f"via `retry_work_unit(from_start=False, guidance=...)`.\n"
+            f"2. For retriable/environmental errors or when valid uncommitted edits already exist in the worktree, "
+            f"call `retry_work_unit(guidance=..., from_start=False)` to resume the WorkUnit through its remaining gates, "
+            f"compliance review, and commit.\n"
             f"3. To finish remaining work with an updated prompt while preserving the DAG and downstream "
             f"dependencies, call `replace_work_unit(prompt=...)`.\n"
             f"4. If the WorkUnit escalated because **no file changes are required** (and the worktree is clean), "
             f"confirm and call `resolve_work_unit(summary=...)` to mark it `COMPLETED`.\n"
-            f"5. If valid uncommitted edits **already exist in the worktree** for this WorkUnit, call "
-            f"`commit_verified_work_unit(summary=..., commit_message=...)` to run domain validation and commit them.\n"
-            f"6. If user clarification or manual intervention is genuinely required, do not dispatch "
+            f"5. If user clarification or manual intervention is genuinely required, do not dispatch "
             f"and instead provide a clear diagnosis and concrete recovery plan."
         )
         text = await self._invoke_orchestrator_turn(

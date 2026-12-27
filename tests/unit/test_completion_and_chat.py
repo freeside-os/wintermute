@@ -447,17 +447,20 @@ async def test_commit_verified_work_unit_and_worktree_justfile_copy_and_rebase_f
         usage = TokenUsage(prompt_tokens=40, candidate_tokens=10, total_tokens=50)
         if role == AgentRole.ORCHESTRATOR:
             tools_by_name = {getattr(t, "__name__", ""): t for t in ctx["tools"]}
-            assert "commit_verified_work_unit" in tools_by_name
-            commit_out = await tools_by_name["commit_verified_work_unit"](
-                summary="Validated and committed dirty fstools fix.",
+            assert "commit_verified_work_unit" not in tools_by_name
+            retry_out = await tools_by_name["retry_work_unit"](
+                guidance="Validate, review, and commit existing dirty fstools fix.",
+                from_start=False,
                 work_unit_id="wu_dirty",
-                commit_message="fix(pkg): skip only base musl",
             )
-            assert "Validated" in commit_out
+            await tools_by_name["skip_work_unit"](
+                reason="Superseded by wu_dirty",
+                work_unit_id="wu_sib",
+            )
             await tools_by_name["complete_session"](
                 summary="Committed and pushed all changes.",
             )
-            return StageTurnResult(response_text=commit_out, usage=usage)
+            return StageTurnResult(response_text=retry_out, usage=usage)
         return StageTurnResult(response_text="ok", usage=usage)
 
     async def cmd_runner(cmd: list[str], cwd: Path, env: dict[str, str]) -> tuple[int, str, str]:
@@ -554,7 +557,7 @@ async def test_commit_verified_work_unit_and_worktree_justfile_copy_and_rebase_f
 
     wus = {w.id: w for w in await container.storage.list_work_units(task_id)}
     assert wus["wu_dirty"].status == "COMPLETED"
-    assert wus["wu_sib"].status == "COMPLETED"
+    assert wus["wu_sib"].status == "SKIPPED"
 
     git_after, _ = await container.session_runner._verify_and_push_worktree(
         task_id, auto_push=True
@@ -569,7 +572,7 @@ async def test_commit_verified_work_unit_and_worktree_justfile_copy_and_rebase_f
         capture_output=True,
         text=True,
     ).stdout
-    assert "fix(pkg): skip only base musl" in origin_log
+    assert "wintermute(fstools): fstools: pkg.py" in origin_log
 
 
 @pytest.mark.asyncio
