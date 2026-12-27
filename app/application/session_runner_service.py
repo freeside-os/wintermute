@@ -34,6 +34,8 @@ from app.application.ports import (
     is_transient_connection_error,
 )
 from app.application.session_reconciler import (
+    BlockerKind,
+    SessionBlocker,
     build_guidance_question,
     clean_stale_git_locks,
     format_snapshot_ledger,
@@ -56,6 +58,9 @@ from app.domain.dag import (
     normalize_file_scope,
     normalize_package_target,
     parse_dirty_paths_from_diff,
+    scope_for_work_unit,
+    scope_matches_path,
+    scopes_equal,
     validate_dag,
     work_unit_key,
 )
@@ -366,6 +371,87 @@ def _effective_work_unit_outcomes(work_units: Sequence[WorkUnit]) -> list[Pipeli
             )
         )
     return results
+
+
+def _collect_typed_blockers(
+    git_check: dict[str, Any],
+    work_units: Sequence[WorkUnit],
+) -> list[SessionBlocker]:
+    """Build typed `SessionBlocker` records from git check state and WorkUnits."""
+    typed: list[SessionBlocker] = []
+    dirty_repo_names: set[str] = set()
+    for r in git_check.get("repos") or []:
+        if not isinstance(r, dict) or not r.get("dirty"):
+            continue
+        repo_name = str(r.get("repo") or "").strip()
+        if repo_name in dirty_repo_names:
+            continue
+        if repo_name:
+            dirty_repo_names.add(repo_name)
+        raw_paths = [
+            str(p).strip()
+            for p in (r.get("dirty_paths") or r.get("files") or ())
+            if str(p).strip()
+        ]
+        msg = (
+            f"Repository '{repo_name}' has uncommitted changes"
+            if repo_name
+            else "Worktree has uncommitted changes"
+        )
+        if raw_paths:
+            msg = f"{msg}: {', '.join(raw_paths[:5])}"
+        typed.append(
+            SessionBlocker(
+                kind=BlockerKind.DIRTY_WORKTREE,
+                message=msg,
+                repo=repo_name or None,
+                paths=tuple(raw_paths),
+            )
+        )
+    for b in git_check.get("blockers") or []:
+        b_str = str(b).strip()
+        if not b_str or "not pushed" in b_str.lower():
+            continue
+        if "uncommitted" in b_str.lower():
+            already_covered = any(
+                repo_name and repo_name in b_str for repo_name in dirty_repo_names
+            )
+            if not already_covered:
+                typed.append(SessionBlocker(kind=BlockerKind.DIRTY_WORKTREE, message=b_str))
+        else:
+            typed.append(SessionBlocker(kind=BlockerKind.OTHER, message=b_str))
+    for wu in work_units:
+        status = normalize_work_unit_status(wu.status)
+        if status in TERMINAL_WORK_UNIT_STATUSES:
+            continue
+        label = f"`{wu.key or wu.id}` ({wu.domain}/{wu.target or 'general'})"
+        if status == WorkUnitStatus.ESCALATED:
+            reason = (wu.summary or "escalated").strip()[:160]
+            typed.append(
+                SessionBlocker(
+                    kind=BlockerKind.WORK_UNIT_ESCALATED,
+                    message=f"WorkUnit {label} escalated: {reason}",
+                    work_unit_id=wu.id,
+                )
+            )
+        elif status == WorkUnitStatus.FAILED:
+            reason = (wu.summary or "failed").strip()[:160]
+            typed.append(
+                SessionBlocker(
+                    kind=BlockerKind.WORK_UNIT_FAILED,
+                    message=f"WorkUnit {label} failed: {reason}",
+                    work_unit_id=wu.id,
+                )
+            )
+        elif status in {WorkUnitStatus.PENDING, WorkUnitStatus.PAUSED}:
+            typed.append(
+                SessionBlocker(
+                    kind=BlockerKind.WORK_UNIT_INCOMPLETE,
+                    message=f"WorkUnit {label} is still {status.value}",
+                    work_unit_id=wu.id,
+                )
+            )
+    return typed
 
 
 def _non_push_git_blockers(git_check: dict[str, Any]) -> list[str]:
@@ -2880,11 +2966,7 @@ class SessionRunnerService:
                     "Use `resolve_work_unit` if no file changes are needed."
                 )
 
-            validators = list(
-                self._config.pipeline.domain_test_targets.get(target_wu.domain, ())
-            )
-            if target_wu.domain == "packages" and target_wu.target:
-                validators = ["pkg::verify", "pkg::resolve", "pkg::build"]
+            validators = self._config.pipeline.verification_validators_for(target_wu.domain)
 
             for validator in validators:
                 ok, out = await self._just_tools.run_validator(
@@ -2934,13 +3016,18 @@ class SessionRunnerService:
                 summary=target_wu.summary,
             )
 
-            # Also mark earlier escalated sibling WorkUnits targeting the exact same dirty repo/target
-            # as COMPLETED when the repo is now clean so stale blockers do not linger.
+            # Also mark earlier escalated sibling WorkUnits targeting the exact same dirty scope
+            # as COMPLETED only when they actually had dirty files before this commit and are now clean.
+            target_scope = scope_for_work_unit(target_wu)
             remaining_diff = await self._worktree.get_git_diff(
                 task.id, sub_repos=[target_wu.domain]
             )
             for sib in await self._storage.list_work_units(task.id):
-                if sib.id == target_wu.id or sib.status != "ESCALATED" or sib.domain != target_wu.domain:
+                if sib.id == target_wu.id or sib.status != "ESCALATED":
+                    continue
+                if not scopes_equal(scope_for_work_unit(sib), target_scope):
+                    continue
+                if not _dirty_files_for_work_unit(diff_text, sib):
                     continue
                 if not _dirty_files_for_work_unit(remaining_diff, sib):
                     sib.commit_sha = sha
@@ -2979,6 +3066,79 @@ class SessionRunnerService:
             )
 
         return _on_commit_verified
+
+    def _make_discard_worktree_paths_callback(
+        self,
+        task: Task,
+        *,
+        event_callback: EventCallback | None = None,
+    ) -> Any:
+        """Build a scoped callback that discards out-of-scope dirty paths in a session worktree."""
+
+        async def _on_discard_paths(
+            repo: str,
+            paths: list[str],
+            reason: str = "",
+        ) -> str:
+            clean_repo = str(repo or "").strip()
+            if not clean_repo:
+                return "Refused to discard paths: repository name is required."
+            if not paths:
+                return "No paths provided to discard."
+
+            normalized_paths: list[str] = []
+            for raw_path in paths:
+                try:
+                    norm_p = normalize_file_scope(str(raw_path), clean_repo)
+                except ValueError as exc:
+                    return f"Refused to discard paths: {exc}"
+                if norm_p:
+                    normalized_paths.append(norm_p)
+            if not normalized_paths:
+                return "No valid relative paths provided to discard."
+
+            work_units = await self._storage.list_work_units(task.id)
+            for wu in work_units:
+                if normalize_work_unit_status(wu.status) in TERMINAL_WORK_UNIT_STATUSES:
+                    continue
+                scope = scope_for_work_unit(wu)
+                if scope.repo != clean_repo:
+                    continue
+                for norm_p in normalized_paths:
+                    if scope_matches_path(scope, norm_p):
+                        return (
+                            f"Refused to discard '{clean_repo}/{norm_p}': overlaps active "
+                            f"WorkUnit '{wu.id}' ({wu.domain}/{wu.target or 'general'}, "
+                            f"status={wu.status})."
+                        )
+
+            cleaned = await self._worktree.discard_paths(
+                task.id, clean_repo, normalized_paths
+            )
+            payload = {"repo": clean_repo, "paths": cleaned, "reason": reason}
+            await self._storage.append_event(
+                TaskEvent(
+                    id=new_id("evt"),
+                    task_id=task.id,
+                    source="session_runner",
+                    event_type="WORKTREE_PATHS_DISCARDED",
+                    content=(
+                        f"Discarded {len(cleaned)} path(s) in '{clean_repo}'"
+                        + (f": {reason}" if reason else "")
+                    ),
+                    metadata=payload,
+                )
+            )
+            if event_callback is not None:
+                event_callback("WORKTREE_PATHS_DISCARDED", payload)
+            if not cleaned:
+                return f"No matching dirty paths were discarded in '{clean_repo}'."
+            return (
+                f"Discarded {len(cleaned)} path(s) in '{clean_repo}': "
+                + ", ".join(cleaned)
+            )
+
+        return _on_discard_paths
 
     async def _execute_ask_path(
         self,
@@ -3151,6 +3311,10 @@ class SessionRunnerService:
         on_commit_verified = self._make_commit_verified_callback(
             task,
             resolved_units=resolved_this_turn,
+            event_callback=event_callback,
+        )
+        on_discard_paths = self._make_discard_worktree_paths_callback(
+            task,
             event_callback=event_callback,
         )
         on_create_pr = self._make_create_pr_callback(
@@ -3421,6 +3585,7 @@ class SessionRunnerService:
                 skip_work_unit_callback=on_skip_wu,
                 cancel_work_unit_callback=on_cancel_wu,
                 commit_verified_callback=on_commit_verified,
+                discard_worktree_paths_callback=on_discard_paths,
                 status_callback=on_status,
                 complete_session_callback=on_complete_session,
                 create_pr_callback=on_create_pr,
@@ -3651,6 +3816,7 @@ class SessionRunnerService:
                 existing_work_units=all_work_units,
                 resolve_callback=on_resolve,
                 commit_verified_callback=on_commit_verified,
+                discard_worktree_paths_callback=on_discard_paths,
                 status_callback=on_status,
                 complete_session_callback=on_complete_session,
                 create_pr_callback=on_create_pr,
@@ -3701,6 +3867,7 @@ class SessionRunnerService:
         skip_work_unit_callback: Any = None,
         cancel_work_unit_callback: Any = None,
         commit_verified_callback: Any = None,
+        discard_worktree_paths_callback: Any = None,
         status_callback: Any = None,
         complete_session_callback: Any = None,
         create_pr_callback: Any = None,
@@ -3753,6 +3920,7 @@ class SessionRunnerService:
                 skip_work_unit_callback=skip_work_unit_callback,
                 cancel_work_unit_callback=cancel_work_unit_callback,
                 commit_verified_callback=commit_verified_callback,
+                discard_worktree_paths_callback=discard_worktree_paths_callback,
                 status_callback=status_callback,
                 complete_session_callback=complete_session_callback,
                 create_pr_callback=create_pr_callback,
@@ -3982,6 +4150,7 @@ class SessionRunnerService:
         skip_work_unit_callback: Any = None,
         cancel_work_unit_callback: Any = None,
         commit_verified_callback: Any = None,
+        discard_worktree_paths_callback: Any = None,
         status_callback: Any = None,
         complete_session_callback: Any = None,
         create_pr_callback: Any = None,
@@ -4097,6 +4266,7 @@ class SessionRunnerService:
             skip_work_unit_callback=skip_work_unit_callback,
             cancel_work_unit_callback=cancel_work_unit_callback,
             commit_verified_callback=commit_verified_callback,
+            discard_worktree_paths_callback=discard_worktree_paths_callback,
             status_callback=status_callback,
             complete_session_callback=complete_session_callback,
             create_pr_callback=create_pr_callback,
@@ -4514,6 +4684,10 @@ class SessionRunnerService:
             resolved_units=resolved_units,
             event_callback=event_callback,
         )
+        on_discard_paths = self._make_discard_worktree_paths_callback(
+            task,
+            event_callback=event_callback,
+        )
         on_status = self._make_status_callback(task.id)
         _on_troubleshoot = self._make_troubleshoot_callback(
             task,
@@ -4572,6 +4746,7 @@ class SessionRunnerService:
             replace_work_unit_callback=_on_replace_work_unit,
             resolve_callback=on_resolve,
             commit_verified_callback=on_commit_verified,
+            discard_worktree_paths_callback=on_discard_paths,
             status_callback=on_status,
             model_override=model_override,
             thinking_level_override="high" if model_override is None else None,
@@ -4679,8 +4854,11 @@ class SessionRunnerService:
                     for w in all_work_units
                     if normalize_work_unit_status(w.status) == WorkUnitStatus.ESCALATED
                 ]
+                typed_blockers = _collect_typed_blockers(git_check, all_work_units)
                 q_text, q_payload = build_guidance_question(
-                    blockers, escalated_units=escalated
+                    blockers,
+                    escalated_units=escalated,
+                    typed_blockers=typed_blockers,
                 )
                 task.status = TaskStatus.WAITING_FOR_INPUT
                 task.pending_question = q_text
@@ -4756,8 +4934,11 @@ class SessionRunnerService:
                 normalize_work_unit_status(o.work_unit.status) == WorkUnitStatus.FAILED
                 for o in outcomes
             ):
+                typed_blockers = _collect_typed_blockers(git_check, all_work_units)
                 q_text, q_payload = build_guidance_question(
-                    blockers or [summary[:300]], escalated_units=escalated
+                    blockers or [summary[:300]],
+                    escalated_units=escalated,
+                    typed_blockers=typed_blockers,
                 )
                 task.status = TaskStatus.WAITING_FOR_INPUT
                 task.pending_question = q_text

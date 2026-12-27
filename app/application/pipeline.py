@@ -29,7 +29,11 @@ from app.bootstrap.telemetry import (
     telemetry_context,
     wintermute_metrics,
 )
-from app.domain.dag import has_dirty_files_in_diff
+from app.domain.dag import (
+    has_dirty_files_in_diff,
+    scope_for_work_unit,
+    scope_matches_path,
+)
 from app.domain.models import (
     HALT_STOP_REASONS,
     AgentRole,
@@ -41,8 +45,10 @@ from app.domain.models import (
     Task,
     TaskEvent,
     TaskStatus,
+    TurnDisposition,
     WorkUnit,
     WorkUnitStatus,
+    classify_stop_reason,
     new_id,
     utcnow_iso,
 )
@@ -194,6 +200,10 @@ class WorkUnitPipelineEngine:
                     work_unit.domain, ()
                 )
                 resolved.extend(targets)
+            elif v == "@domain_verify":
+                resolved.extend(
+                    self.config.pipeline.verification_validators_for(work_unit.domain)
+                )
             else:
                 resolved.append(v)
         return resolved
@@ -248,6 +258,69 @@ class WorkUnitPipelineEngine:
         return _has_dirty_files_in_diff(
             diff_text, domain=work_unit.domain, target=work_unit.target
         )
+
+    async def _get_git_diff_scoped(self, task_id: str, work_unit: WorkUnit) -> str:
+        """Fetch git diff scoped to the WorkUnit's repository and pathspecs when supported."""
+        scope = scope_for_work_unit(work_unit)
+        sub_repos = (
+            [scope.repo]
+            if scope.repo in self.config.workspace.sub_repos
+            else None
+        )
+        params = inspect.signature(self.worktree.get_git_diff).parameters
+        kwargs: dict[str, Any] = {"sub_repos": sub_repos}
+        if "target" in params:
+            kwargs["target"] = work_unit.target
+        if "pathspecs" in params:
+            kwargs["pathspecs"] = scope.pathspecs
+        return await self.worktree.get_git_diff(task_id, **kwargs)
+
+    async def _get_scoped_fingerprint(self, task_id: str, work_unit: WorkUnit) -> str:
+        """Return the scoped worktree content fingerprint, or '' if unsupported."""
+        if not hasattr(self.worktree, "get_scoped_fingerprint"):
+            return ""
+        scope = scope_for_work_unit(work_unit)
+        return await self.worktree.get_scoped_fingerprint(
+            task_id,
+            work_unit.domain,
+            target=work_unit.target,
+            pathspecs=scope.pathspecs,
+        )
+
+    def _compute_resume_stage_idx(
+        self,
+        template: PipelineTemplate,
+        work_unit: WorkUnit,
+        current_fp: str,
+    ) -> int:
+        """Compute the safe stage index to resume from, respecting failure-only stages and gate attestations."""
+        idx = max(0, min(work_unit.current_stage_idx, len(template.stages) - 1))
+        if template.stages[idx].run_only_on_failure:
+            target_name = template.stages[idx].name
+            matched_gate: int | None = None
+            nearest_gate: int | None = None
+            for g_idx in range(idx - 1, -1, -1):
+                st = template.stages[g_idx]
+                if st.kind == StageKind.GATE:
+                    if nearest_gate is None:
+                        nearest_gate = g_idx
+                    if st.on_fail_goto == target_name:
+                        matched_gate = g_idx
+                        break
+            if matched_gate is not None:
+                idx = matched_gate
+            elif nearest_gate is not None:
+                idx = nearest_gate
+            else:
+                idx = 0
+        if current_fp:
+            for g_idx in range(idx):
+                st = template.stages[g_idx]
+                if st.kind == StageKind.GATE:
+                    if work_unit.gate_attestations.get(st.name) != current_fp:
+                        idx = g_idx
+                        break
+        return idx
 
     async def _commit_changes(
         self,
@@ -313,12 +386,7 @@ class WorkUnitPipelineEngine:
                 sections.append(primed)
 
         if stage.pass_git_diff:
-            sub_repos = (
-                [work_unit.domain]
-                if work_unit.domain in self.config.workspace.sub_repos
-                else None
-            )
-            diff_text = await self.worktree.get_git_diff(task.id, sub_repos=sub_repos)
+            diff_text = await self._get_git_diff_scoped(task.id, work_unit)
             compacted_diff = compact_diff_output(diff_text, max_chars=24_000)
             sections.append(
                 f"Git Diff to Review:\n```diff\n{compacted_diff or '(no diff)'}\n```"
@@ -541,8 +609,10 @@ class WorkUnitPipelineEngine:
         last_review_feedback = ""
         last_recovered_failure = ""
         last_fix_summary = ""
-        idx = max(0, min(work_unit.current_stage_idx, len(template.stages) - 1))
+        initial_fp = await self._get_scoped_fingerprint(task.id, work_unit)
+        idx = self._compute_resume_stage_idx(template, work_unit, initial_fp)
         forced_jump_idx: int | None = None
+        rewound_for_commit: set[str] = set()
         max_steps = max(25, len(template.stages) * (template.max_retries_per_gate + 3))
         steps = 0
 
@@ -888,7 +958,82 @@ class WorkUnitPipelineEngine:
                 normalized_stop = (turn.stop_reason or "UNSPECIFIED").removeprefix(
                     "StopReason."
                 )
-                if normalized_stop in _HALT_STOP_REASONS:
+                turn_disp = getattr(turn, "disposition", None)
+                disposition = (
+                    turn_disp
+                    if turn_disp is not None and turn_disp != TurnDisposition.COMPLETED
+                    else classify_stop_reason(turn.stop_reason)
+                )
+                if disposition == TurnDisposition.INTERRUPTED:
+                    is_cancelled = task.status == TaskStatus.CANCELLED
+                    work_unit.status = (
+                        WorkUnitStatus.CANCELLED.value
+                        if is_cancelled
+                        else WorkUnitStatus.PAUSED.value
+                    )
+                    work_unit.pause_reason = "" if is_cancelled else "operator"
+                    await self.storage.patch_work_unit(
+                        work_unit.id,
+                        status=work_unit.status,
+                        pause_reason=work_unit.pause_reason,
+                    )
+                    ev_type = (
+                        "WORK_UNIT_CANCELLED" if is_cancelled else "WORK_UNIT_PAUSED"
+                    )
+                    await self._emit(
+                        task.id,
+                        ev_type,
+                        f"[{work_unit.id}] Stage '{stage.name}' interrupted ({normalized_stop}).",
+                        {
+                            "work_unit_id": work_unit.id,
+                            "stage": stage.name,
+                            "stop_reason": normalized_stop,
+                            "status": work_unit.status,
+                            "pause_reason": work_unit.pause_reason,
+                        },
+                        event_callback=event_callback,
+                    )
+                    return PipelineRunResult(
+                        completed=False,
+                        work_unit=work_unit,
+                        escalated_to_tech_lead=False,
+                        stage_history=stage_history,
+                        outcome=(
+                            WorkUnitOutcomeKind.CANCELLED
+                            if is_cancelled
+                            else WorkUnitOutcomeKind.PAUSED
+                        ),
+                    )
+                if disposition == TurnDisposition.RESOURCE_PAUSED:
+                    work_unit.status = WorkUnitStatus.PAUSED.value
+                    work_unit.pause_reason = "quota"
+                    await self.storage.patch_work_unit(
+                        work_unit.id,
+                        status=work_unit.status,
+                        pause_reason=work_unit.pause_reason,
+                    )
+                    await self._emit(
+                        task.id,
+                        "WORK_UNIT_PAUSED",
+                        f"[{work_unit.id}] Stage '{stage.name}' paused due to resource/quota limit ({normalized_stop}).",
+                        {
+                            "work_unit_id": work_unit.id,
+                            "stage": stage.name,
+                            "stop_reason": normalized_stop,
+                            "status": work_unit.status,
+                            "pause_reason": work_unit.pause_reason,
+                        },
+                        event_callback=event_callback,
+                    )
+                    return PipelineRunResult(
+                        completed=False,
+                        work_unit=work_unit,
+                        escalated_to_tech_lead=False,
+                        escalation_reason=f"Stage '{stage.name}' paused due to resource/quota limit.",
+                        stage_history=stage_history,
+                        outcome=WorkUnitOutcomeKind.PAUSED,
+                    )
+                if disposition == TurnDisposition.LIMIT_EXCEEDED:
                     await self._emit(
                         task.id,
                         "STAGE_HALTED",
@@ -914,10 +1059,7 @@ class WorkUnitPipelineEngine:
                     attempts = work_unit.gate_attempts.get(stage.name, 0) + 1
                     work_unit.gate_attempts[stage.name] = attempts
                     await self.storage.upsert_work_unit(work_unit)
-                    if (
-                        normalized_stop in {"QUOTA_EXHAUSTED", "CANCELLED"}
-                        or attempts >= template.max_retries_per_gate
-                    ):
+                    if attempts >= template.max_retries_per_gate:
                         return await self._escalate(
                             task,
                             work_unit,
@@ -1112,36 +1254,72 @@ class WorkUnitPipelineEngine:
                 validators = self.resolve_validators(stage, work_unit)
                 all_passed = True
                 combined_outputs: list[str] = []
-                with tracer.start_as_current_span("wintermute.stage") as gate_span:
-                    self._set_stage_span_attributes(gate_span, task.id, work_unit, stage)
-                    gate_span.set_attribute("wintermute.validators", ",".join(validators))
-                    gate_t0 = time.perf_counter()
-                    for validator in validators:
-                        ok, output = await self.just_tools.run_validator(
-                            validator,
-                            task_id=task.id,
+                before_dirty: dict[str, set[str]] | None = (
+                    await self.worktree.snapshot_dirty_paths(task.id)
+                    if hasattr(self.worktree, "snapshot_dirty_paths")
+                    else None
+                )
+                try:
+                    with tracer.start_as_current_span("wintermute.stage") as gate_span:
+                        self._set_stage_span_attributes(gate_span, task.id, work_unit, stage)
+                        gate_span.set_attribute("wintermute.validators", ",".join(validators))
+                        gate_t0 = time.perf_counter()
+                        for validator in validators:
+                            ok, output = await self.just_tools.run_validator(
+                                validator,
+                                task_id=task.id,
+                                domain=work_unit.domain,
+                                target=work_unit.target,
+                                work_unit_id=work_unit.id,
+                            )
+                            wintermute_metrics.record_gate(
+                                stage=stage.name, validator=validator, passed=ok
+                            )
+                            combined_outputs.append(f"$ rig {validator}\n{output}".strip())
+                            if not ok:
+                                all_passed = False
+                                break
+                        gate_span.set_attribute("wintermute.gate.passed", all_passed)
+                        wintermute_metrics.record_stage(
+                            stage=stage.name,
+                            kind=stage.kind.value,
                             domain=work_unit.domain,
-                            target=work_unit.target,
-                            work_unit_id=work_unit.id,
+                            outcome="passed" if all_passed else "failed",
+                            duration_ms=(time.perf_counter() - gate_t0) * 1000.0,
                         )
-                        wintermute_metrics.record_gate(
-                            stage=stage.name, validator=validator, passed=ok
-                        )
-                        combined_outputs.append(f"$ rig {validator}\n{output}".strip())
-                        if not ok:
-                            all_passed = False
-                            break
-                    gate_span.set_attribute("wintermute.gate.passed", all_passed)
-                    wintermute_metrics.record_stage(
-                        stage=stage.name,
-                        kind=stage.kind.value,
-                        domain=work_unit.domain,
-                        outcome="passed" if all_passed else "failed",
-                        duration_ms=(time.perf_counter() - gate_t0) * 1000.0,
-                    )
+                finally:
+                    if before_dirty is not None and hasattr(self.worktree, "discard_paths"):
+                        after_dirty = await self.worktree.snapshot_dirty_paths(task.id)
+                        scope = scope_for_work_unit(work_unit)
+                        for repo, paths in after_dirty.items():
+                            new_paths = paths - before_dirty.get(repo, set())
+                            out_of_scope = sorted(
+                                p
+                                for p in new_paths
+                                if repo != scope.repo or not scope_matches_path(scope, p)
+                            )
+                            if out_of_scope:
+                                cleaned = await self.worktree.discard_paths(
+                                    task.id, repo, out_of_scope
+                                )
+                                if cleaned:
+                                    await self._emit(
+                                        task.id,
+                                        "WORKTREE_SIDE_EFFECT_CLEANED",
+                                        f"[{work_unit.id}] Cleaned {len(cleaned)} out-of-scope file(s) created by gate '{stage.name}' in '{repo}'.",
+                                        {
+                                            "work_unit_id": work_unit.id,
+                                            "stage": stage.name,
+                                            "repo": repo,
+                                            "paths": cleaned,
+                                        },
+                                        event_callback=event_callback,
+                                    )
 
                 gate_report = "\n\n".join(combined_outputs)
+                fp = await self._get_scoped_fingerprint(task.id, work_unit)
                 if all_passed:
+                    work_unit.gate_attestations[stage.name] = fp or f"ts:{time.time()}"
                     work_unit.last_gate_passed_at = time.time()
                     last_failure_output = ""
                     await self.storage.upsert_work_unit(work_unit)
@@ -1159,6 +1337,7 @@ class WorkUnitPipelineEngine:
                     idx += 1
                     continue
 
+                work_unit.gate_attestations.pop(stage.name, None)
                 attempts = work_unit.gate_attempts.get(stage.name, 0) + 1
                 work_unit.gate_attempts[stage.name] = attempts
                 last_failure_output = gate_report
@@ -1200,7 +1379,59 @@ class WorkUnitPipelineEngine:
                 with tracer.start_as_current_span("wintermute.stage") as commit_span:
                     self._set_stage_span_attributes(commit_span, task.id, work_unit, stage)
                     commit_t0 = time.perf_counter()
-                    if work_unit.last_file_modified_at > work_unit.last_gate_passed_at:
+                    preceding_gates = [
+                        (g_idx, g)
+                        for g_idx, g in enumerate(template.stages[:idx])
+                        if g.kind == StageKind.GATE
+                    ]
+                    fp = await self._get_scoped_fingerprint(task.id, work_unit)
+                    unattested_gate: tuple[int, StageSpec] | None = None
+                    if fp:
+                        for g_idx, g in preceding_gates:
+                            if work_unit.gate_attestations.get(g.name) != fp:
+                                unattested_gate = (g_idx, g)
+                                break
+                    else:
+                        if work_unit.last_file_modified_at > work_unit.last_gate_passed_at:
+                            wintermute_metrics.record_stage(
+                                stage=stage.name,
+                                kind=stage.kind.value,
+                                domain=work_unit.domain,
+                                outcome="rejected",
+                                duration_ms=(time.perf_counter() - commit_t0) * 1000.0,
+                            )
+                            return await self._escalate(
+                                task,
+                                work_unit,
+                                stage_history,
+                                (
+                                    f"Refusing to commit '{work_unit.id}': files were modified after "
+                                    "the last passing validation gate."
+                                ),
+                                event_callback=event_callback,
+                            )
+                        for g_idx, g in preceding_gates:
+                            if g.name not in work_unit.gate_attestations:
+                                unattested_gate = (g_idx, g)
+                                break
+                    if unattested_gate is not None:
+                        g_idx, g = unattested_gate
+                        if g.name not in rewound_for_commit:
+                            rewound_for_commit.add(g.name)
+                            await self._emit(
+                                task.id,
+                                "COMMIT_GATE_ATTESTATION_MISSING",
+                                f"[{work_unit.id}] Gate '{g.name}' lacks a current attestation before commit; rewinding.",
+                                {
+                                    "work_unit_id": work_unit.id,
+                                    "stage": stage.name,
+                                    "gate": g.name,
+                                    "fingerprint": fp,
+                                },
+                                event_callback=event_callback,
+                            )
+                            idx = g_idx
+                            continue
                         wintermute_metrics.record_stage(
                             stage=stage.name,
                             kind=stage.kind.value,
@@ -1213,8 +1444,8 @@ class WorkUnitPipelineEngine:
                             work_unit,
                             stage_history,
                             (
-                                f"Refusing to commit '{work_unit.id}': files were modified after "
-                                "the last passing validation gate."
+                                f"Refusing to commit '{work_unit.id}': gate '{g.name}' "
+                                "remains unattested for current worktree state."
                             ),
                             event_callback=event_callback,
                         )

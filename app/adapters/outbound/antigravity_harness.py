@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import tempfile
 import time
@@ -36,7 +37,15 @@ from app.bootstrap.telemetry import (
     wintermute_metrics,
 )
 from app.domain.cost import TokenUsage
-from app.domain.models import AgentRole, Attachment, Task, TaskStatus, WorkUnit
+from app.domain.models import (
+    AgentRole,
+    Attachment,
+    Task,
+    TaskStatus,
+    WorkUnit,
+    TurnDisposition,
+    classify_stop_reason,
+)
 
 TurnRunner = Callable[[dict[str, Any]], Awaitable[StageTurnResult]]
 _logger = logging.getLogger(__name__)
@@ -199,17 +208,21 @@ def build_attachment_prompt_and_media(
         annotated_prompt = block
     return annotated_prompt, media_items
 
-_BLOCKED_RAW_COMMANDS = (
-    "cargo ",
-    "pytest",
-    "straylight",
-    "fstools",
-    "bootstrap",
-    "build-sandbox",
-    "sandbox::build",
-    "sandbox build",
-    "docker build",
+_BLOCKED_RAW_COMMANDS = frozenset(
+    {
+        "cargo",
+        "pytest",
+        "straylight",
+        "fstools",
+        "bootstrap",
+        "build-sandbox",
+        "sandbox::build",
+        "sandbox build",
+        "docker build",
+    }
 )
+_SHELL_WRAPPERS = frozenset({"env", "sudo", "nohup", "time", "command", "nice"})
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _CONVERSATION_ID_RE = re.compile(r"^[a-zA-Z0-9-]+$")
 _WORKFLOW_ISOLATION_RE = re.compile(r"""workspace\s*=\s*["'](branch|share)["']""")
 _LOOP_EXEMPT_TOOLS = frozenset({"get_work_unit_status", "list_directory"})
@@ -513,13 +526,89 @@ def _build_model_target(
     )
 
 
+def _split_shell_segments(cmd: str) -> list[str]:
+    """Split a shell command on `&&`, `||`, `;`, `|`, and newlines while respecting quotes."""
+    segments: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if quote is not None:
+            buf.append(ch)
+            if ch == "\\" and quote == '"' and i + 1 < n:
+                i += 1
+                buf.append(cmd[i])
+            elif ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(ch)
+            i += 1
+            buf.append(cmd[i])
+            i += 1
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in {";", "\n"}:
+            segments.append("".join(buf))
+            buf.clear()
+            i += 1
+            continue
+        if ch == "&" and i + 1 < n and cmd[i + 1] == "&":
+            segments.append("".join(buf))
+            buf.clear()
+            i += 2
+            continue
+        if ch == "|":
+            segments.append("".join(buf))
+            buf.clear()
+            i += 2 if i + 1 < n and cmd[i + 1] == "|" else 1
+            continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        segments.append("".join(buf))
+    return segments
+
+
 def should_block_raw_command(args: dict[str, Any]) -> bool:
     """Policy predicate blocking raw cargo/pytest/straylight/fstools and bootstrap/sandbox build shell calls."""
-    cmd = str(args.get("CommandLine") or args.get("command") or "").strip().lower()
+    cmd = str(args.get("CommandLine") or args.get("command") or "").strip()
     if not cmd:
         return False
-    for token in _BLOCKED_RAW_COMMANDS:
-        if cmd.startswith(token) or f" {token}" in cmd or f"/{token.strip()}" in cmd:
+    try:
+        segments = _split_shell_segments(cmd)
+    except Exception:
+        segments = [cmd]
+    for segment in segments:
+        seg = segment.strip()
+        if not seg:
+            continue
+        try:
+            tokens = shlex.split(seg)
+        except ValueError:
+            tokens = seg.split()
+        while tokens:
+            head = tokens[0]
+            if _ENV_ASSIGN_RE.match(head):
+                tokens.pop(0)
+                continue
+            if os.path.basename(head).lower() in _SHELL_WRAPPERS:
+                tokens.pop(0)
+                continue
+            break
+        if not tokens:
+            continue
+        exe = os.path.basename(tokens[0]).lower()
+        if exe in _BLOCKED_RAW_COMMANDS:
+            return True
+        if len(tokens) >= 2 and f"{exe} {tokens[1].lower()}" in _BLOCKED_RAW_COMMANDS:
             return True
     return False
 
@@ -1458,6 +1547,7 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                 response_text="Task cancelled.",
                 usage=TokenUsage(),
                 stop_reason="CANCELLED",
+                disposition=classify_stop_reason("CANCELLED"),
             )
 
         role_cfg = self.config.agents[role.value]
@@ -1551,6 +1641,8 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                     )
                     if not result.conversation_id:
                         result.conversation_id = conversation_id
+                    if result.disposition == TurnDisposition.COMPLETED and result.stop_reason:
+                        result.disposition = classify_stop_reason(result.stop_reason)
                     turn_ms = (time.perf_counter() - turn_t0) * 1000.0
                     _record_turn_telemetry(
                         span,
@@ -1727,6 +1819,7 @@ class AntigravityHarnessAdapter(AgentHarnessPort):
                                 model_id=model_profile.model,
                                 conversation_id=resolved_conv_id,
                                 structured_output=structured_data,
+                                disposition=classify_stop_reason(stop_reason),
                             )
                     except Exception as exc:
                         can_retry = (

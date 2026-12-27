@@ -376,6 +376,24 @@ def _build_commit_verified_tool(
     return commit_verified_work_unit
 
 
+def _build_discard_worktree_paths_tool(
+    callback: Callable[..., Awaitable[str]],
+) -> Callable[..., Awaitable[str]]:
+    async def discard_worktree_paths(
+        repo: str,
+        paths: list[str],
+        reason: str = "",
+    ) -> str:
+        """Discard specific uncommitted file paths in a session repository worktree.
+
+        Use only to clean up out-of-scope build side effects or when explicitly
+        instructed by the operator.
+        """
+        return await callback(repo=repo, paths=paths, reason=reason)
+
+    return discard_worktree_paths
+
+
 def _build_status_tool(
     cb: Callable[..., Awaitable[str]] | None,
 ) -> Callable[..., Awaitable[str]]:
@@ -525,6 +543,7 @@ def collect_orchestration_tools(
     skip_work_unit_callback: Callable[..., Awaitable[str]] | None = None,
     cancel_work_unit_callback: Callable[..., Awaitable[str]] | None = None,
     commit_verified_callback: Callable[..., Awaitable[str]] | None = None,
+    discard_worktree_paths_callback: Callable[..., Awaitable[str]] | None = None,
     status_callback: Callable[..., Awaitable[str]] | None = None,
     complete_session_callback: Callable[..., Awaitable[str]] | None = None,
     create_pr_callback: Callable[..., Awaitable[str]] | None = None,
@@ -536,7 +555,7 @@ def collect_orchestration_tools(
     if role_cfg is None or not role_cfg.allowed_tools:
         return []
 
-    builders: tuple[tuple[str, Callable[[], Callable[..., Any]]], ...] = (
+    builders: list[tuple[str, Callable[[], Callable[..., Any]]]] = [
         ("reload_rig_tools", lambda: reload_tools_fn),
         ("reload_wintermute_config", lambda: reload_config_fn),
         ("dispatch_work_unit", lambda: _build_dispatch_tool(dispatch_callback)),
@@ -573,5 +592,12 @@ def collect_orchestration_tools(
                 config, network_client, task_id=task_id, event_callback=event_callback
             ),
         ),
-    )
+    ]
+    if discard_worktree_paths_callback is not None:
+        builders.append(
+            (
+                "discard_worktree_paths",
+                lambda: _build_discard_worktree_paths_tool(discard_worktree_paths_callback),
+            )
+        )
     return [builder() for tool_name, builder in builders if role_cfg.is_tool_allowed(tool_name)]

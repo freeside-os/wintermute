@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import re
 import shutil
@@ -20,9 +21,35 @@ from app.bootstrap.telemetry import (
     record_span_exception,
     wintermute_metrics,
 )
-from app.domain.dag import normalize_package_target
+from app.domain.dag import normalize_file_scope, normalize_package_target
 from app.domain.models import WorktreeInfo, default_branch_name
 from app.domain.text_compaction import compact_diff_output
+
+
+def _resolve_pathspecs(
+    repo: str,
+    target: str | None = None,
+    pathspecs: Sequence[str] | None = None,
+) -> list[str]:
+    """Resolve optional git pathspecs for a repo and target."""
+    if pathspecs:
+        return [p for p in pathspecs if p]
+    if repo == "packages" and target:
+        clean_target = normalize_package_target(target)
+        if clean_target:
+            return [clean_target]
+    return []
+
+
+def _parse_porcelain_line_path(raw_line: str) -> str:
+    """Extract the relative path from a `git status --porcelain` line."""
+    if len(raw_line) <= 3:
+        return ""
+    rel_path = raw_line[3:].strip()
+    if " -> " in rel_path:
+        rel_path = rel_path.split(" -> ", 1)[1].strip()
+    return rel_path.strip('"')
+
 
 _DIFF_MAX_CHARS = 24_000
 
@@ -537,18 +564,185 @@ class WorktreeManagerAdapter(WorktreePort):
         return dirs
 
     async def get_git_diff(
-        self, task_id: str, sub_repos: Sequence[str] | None = None
+        self,
+        task_id: str,
+        sub_repos: Sequence[str] | None = None,
+        *,
+        target: str | None = None,
+        pathspecs: Sequence[str] | None = None,
     ) -> str:
+        """Return combined `git status --short` and `git diff`, optionally scoped by pathspecs."""
         info = await self.ensure_worktree(task_id)
         chunks: list[str] = []
         for repo, repo_dir in self._target_repo_dirs(info, sub_repos):
+            resolved = _resolve_pathspecs(repo, target=target, pathspecs=pathspecs)
+            ps_args = ["--", *resolved] if resolved else []
             _, status_out, _ = await _run_cmd(
-                ["git", "-C", str(repo_dir), "status", "--short"]
+                ["git", "-C", str(repo_dir), "status", "--short", *ps_args]
             )
-            _, diff_out, _ = await _run_cmd(["git", "-C", str(repo_dir), "diff"])
+            _, diff_out, _ = await _run_cmd(
+                ["git", "-C", str(repo_dir), "diff", *ps_args]
+            )
             if status_out.strip() or diff_out.strip():
                 chunks.append(f"=== {repo} ===\n{status_out}{diff_out}".strip())
         return "\n\n".join(chunks)
+
+    async def get_scoped_fingerprint(
+        self,
+        task_id: str,
+        domain: str,
+        *,
+        target: str | None = None,
+        pathspecs: Sequence[str] | None = None,
+    ) -> str:
+        """Compute a deterministic SHA-256 fingerprint for a scoped repo/target state."""
+        info = await self.ensure_worktree(task_id)
+        sub_repos = [domain] if domain in self.config.workspace.sub_repos else None
+        matched_dir: Path | None = None
+        matched_repo = domain
+        for repo, repo_dir in self._target_repo_dirs(info, sub_repos):
+            if repo == domain:
+                matched_repo = repo
+                matched_dir = repo_dir
+                break
+        if matched_dir is None:
+            return ""
+
+        resolved = _resolve_pathspecs(matched_repo, target=target, pathspecs=pathspecs)
+        ps_args = ["--", *resolved] if resolved else []
+
+        _, head_out, _ = await _run_cmd(
+            ["git", "-C", str(matched_dir), "rev-parse", "HEAD"]
+        )
+        _, status_out, _ = await _run_cmd(
+            ["git", "-C", str(matched_dir), "status", "--porcelain", "-uall", *ps_args]
+        )
+        _, diff_out, _ = await _run_cmd(
+            ["git", "-C", str(matched_dir), "diff", *ps_args]
+        )
+
+        hasher = hashlib.sha256()
+        hasher.update(b"HEAD\0")
+        hasher.update(head_out.strip().encode("utf-8", errors="replace"))
+        hasher.update(b"\0STATUS\0")
+        hasher.update(status_out.encode("utf-8", errors="replace"))
+        hasher.update(b"\0DIFF\0")
+        hasher.update(diff_out.encode("utf-8", errors="replace"))
+
+        untracked_paths: list[str] = []
+        for raw_line in status_out.splitlines():
+            if raw_line.startswith("?? "):
+                rel = _parse_porcelain_line_path(raw_line)
+                if rel:
+                    untracked_paths.append(rel)
+
+        for rel in sorted(set(untracked_paths)):
+            fpath = matched_dir / rel
+            if fpath.is_file():
+                file_digest = hashlib.sha256(fpath.read_bytes()).hexdigest()
+                hasher.update(b"\0UNTRACKED\0")
+                hasher.update(rel.encode("utf-8", errors="replace"))
+                hasher.update(b"\0")
+                hasher.update(file_digest.encode("ascii"))
+
+        return hasher.hexdigest()
+
+    async def snapshot_dirty_paths(
+        self, task_id: str, sub_repos: Sequence[str] | None = None
+    ) -> dict[str, set[str]]:
+        """Snapshot uncommitted/untracked relative paths per repo using `git status --porcelain -uall`."""
+        info = await self.ensure_worktree(task_id)
+        snapshot: dict[str, set[str]] = {}
+        for repo, repo_dir in self._target_repo_dirs(info, sub_repos):
+            _, status_out, _ = await _run_cmd(
+                ["git", "-C", str(repo_dir), "status", "--porcelain", "-uall"]
+            )
+            paths_set: set[str] = set()
+            for raw_line in status_out.splitlines():
+                rel = _parse_porcelain_line_path(raw_line)
+                if rel:
+                    paths_set.add(rel)
+            snapshot[repo] = paths_set
+        return snapshot
+
+    async def discard_paths(
+        self, task_id: str, repo: str, paths: Sequence[str]
+    ) -> list[str]:
+        """Restore tracked paths and delete untracked paths inside a single worktree repo."""
+        info = await self.ensure_worktree(task_id)
+        sub_repos = [repo] if repo in self.config.workspace.sub_repos else None
+        repo_dir: Path | None = None
+        for rname, rdir in self._target_repo_dirs(info, sub_repos):
+            if rname == repo:
+                repo_dir = rdir
+                break
+        if repo_dir is None:
+            return []
+
+        async with self._get_repo_lock(task_id, repo):
+            valid_paths: list[str] = []
+            seen_valid: set[str] = set()
+            for raw_path in paths:
+                normalized = normalize_file_scope(raw_path, repo)
+                if normalized and normalized not in seen_valid:
+                    seen_valid.add(normalized)
+                    valid_paths.append(normalized)
+            if not valid_paths:
+                return []
+
+            _, status_out, _ = await _run_cmd(
+                [
+                    "git",
+                    "-C",
+                    str(repo_dir),
+                    "status",
+                    "--porcelain",
+                    "-uall",
+                    "--",
+                    *valid_paths,
+                ]
+            )
+            tracked_paths: list[str] = []
+            untracked_paths: list[str] = []
+            seen_tracked: set[str] = set()
+            seen_untracked: set[str] = set()
+            for raw_line in status_out.splitlines():
+                if len(raw_line) <= 3:
+                    continue
+                rel = _parse_porcelain_line_path(raw_line)
+                if not rel:
+                    continue
+                if raw_line.startswith("?? "):
+                    if rel not in seen_untracked:
+                        seen_untracked.add(rel)
+                        untracked_paths.append(rel)
+                elif rel not in seen_tracked:
+                    seen_tracked.add(rel)
+                    tracked_paths.append(rel)
+
+            cleaned: list[str] = []
+            if tracked_paths:
+                rc_co, _, _ = await _run_cmd(
+                    ["git", "-C", str(repo_dir), "checkout", "--", *tracked_paths]
+                )
+                if rc_co == 0:
+                    cleaned.extend(tracked_paths)
+
+            repo_root_resolved = repo_dir.resolve()
+            for rel in untracked_paths:
+                candidate = (repo_dir / rel).resolve()
+                if not candidate.is_relative_to(repo_root_resolved):
+                    raise ValueError(
+                        f"Refusing to discard path outside repo root: '{rel}'"
+                    )
+                if candidate.is_file() or candidate.is_symlink():
+                    candidate.unlink(missing_ok=True)
+                    cleaned.append(rel)
+                elif candidate.is_dir():
+                    shutil.rmtree(candidate)
+                    cleaned.append(rel)
+
+            return cleaned
 
     async def get_structured_diff(
         self, task_id: str, sub_repos: Sequence[str] | None = None

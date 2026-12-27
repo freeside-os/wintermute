@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Any
 
 from app.adapters.outbound._subprocess import run_subprocess
-from app.domain.dag import normalize_package_target as _dag_normalize_package_target
 from app.adapters.outbound.mcp_client import StdioMcpClient, list_tools_sync
 from app.adapters.outbound.orchestration_tools import collect_orchestration_tools
 from app.application.ports import EventCallback, WorkspaceToolProviderPort, WorktreePort
@@ -24,6 +23,7 @@ from app.bootstrap.telemetry import (
     record_span_exception,
     wintermute_metrics,
 )
+from app.domain.dag import normalize_package_target as _dag_normalize_package_target
 from app.domain.models import (
     AgentRole,
     WorkspaceToolParamSpec,
@@ -713,6 +713,7 @@ class RigToolSynthesizer(WorkspaceToolProviderPort):
         skip_work_unit_callback: Callable[..., Awaitable[str]] | None = None,
         cancel_work_unit_callback: Callable[..., Awaitable[str]] | None = None,
         commit_verified_callback: Callable[..., Awaitable[str]] | None = None,
+        discard_worktree_paths_callback: Callable[..., Awaitable[str]] | None = None,
         status_callback: Callable[..., Awaitable[str]] | None = None,
         complete_session_callback: Callable[..., Awaitable[str]] | None = None,
         create_pr_callback: Callable[..., Awaitable[str]] | None = None,
@@ -755,6 +756,7 @@ class RigToolSynthesizer(WorkspaceToolProviderPort):
                 skip_work_unit_callback=skip_work_unit_callback,
                 cancel_work_unit_callback=cancel_work_unit_callback,
                 commit_verified_callback=commit_verified_callback,
+                discard_worktree_paths_callback=discard_worktree_paths_callback,
                 status_callback=status_callback,
                 complete_session_callback=complete_session_callback,
                 create_pr_callback=create_pr_callback,

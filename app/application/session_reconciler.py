@@ -12,6 +12,7 @@ import os
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,28 @@ from app.domain.work_unit_state_machine import (
     normalize_work_unit_status,
     work_unit_lookup_key,
 )
+
+
+class BlockerKind(StrEnum):
+    """Structured classification for session blockers."""
+
+    WORK_UNIT_ESCALATED = "work_unit_escalated"
+    WORK_UNIT_FAILED = "work_unit_failed"
+    WORK_UNIT_BLOCKED_BY_UPSTREAM = "work_unit_blocked_by_upstream"
+    WORK_UNIT_INCOMPLETE = "work_unit_incomplete"
+    DIRTY_WORKTREE = "dirty_worktree"
+    OTHER = "other"
+
+
+@dataclass(frozen=True, slots=True)
+class SessionBlocker:
+    """Typed session blocker record with optional WorkUnit/repository context."""
+
+    kind: BlockerKind
+    message: str
+    work_unit_id: str | None = None
+    repo: str | None = None
+    paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +97,7 @@ class SessionSnapshot:
     git_check: dict[str, Any] = field(default_factory=dict)
     pending_approval_repos: list[dict[str, Any]] = field(default_factory=list)
     blockers: list[str] = field(default_factory=list)
+    typed_blockers: list[SessionBlocker] = field(default_factory=list)
     reconciled_actions: list[str] = field(default_factory=list)
 
     @property
@@ -141,6 +165,30 @@ def _empty_git_check() -> dict[str, Any]:
         "repos": [],
         "blockers": [],
     }
+
+
+def _extract_dirty_paths(repo_info: dict[str, Any]) -> tuple[str, ...]:
+    """Extract dirty file paths reported in a git_check repo entry."""
+    for key in ("uncommitted_files", "dirty_files"):
+        raw = repo_info.get(key)
+        if isinstance(raw, (list, tuple)):
+            paths = [str(item).strip() for item in raw if str(item).strip()]
+            if paths:
+                return tuple(paths)
+    raw_status = repo_info.get("status_lines")
+    if isinstance(raw_status, (list, tuple)):
+        paths = []
+        for item in raw_status:
+            line = str(item).rstrip()
+            if not line.strip():
+                continue
+            if len(line) > 3 and line[2] == " ":
+                paths.append(line[3:].strip())
+            else:
+                paths.append(line.strip())
+        if paths:
+            return tuple(paths)
+    return ()
 
 
 def _find_pending_approval_repos(
@@ -292,6 +340,7 @@ def build_guidance_question(
     blockers: Sequence[str],
     *,
     escalated_units: Sequence[WorkUnit] = (),
+    typed_blockers: Sequence[SessionBlocker] = (),
 ) -> tuple[str, list[dict[str, Any]]]:
     """Synthesize a structured WAITING_FOR_INPUT prompt when a session needs operator guidance."""
     if escalated_units:
@@ -311,14 +360,28 @@ def build_guidance_question(
     else:
         q_text = "Session paused and requires operator guidance to continue."
 
+    only_dirty_worktree = (
+        not escalated_units
+        and bool(typed_blockers)
+        and all(b.kind == BlockerKind.DIRTY_WORKTREE for b in typed_blockers)
+    )
+    if only_dirty_worktree:
+        options = [
+            {"id": "discard_dirty", "text": "Discard unrelated uncommitted files and finalize"},
+            {"id": "commit_dirty", "text": "Commit remaining changes and finalize"},
+            {"id": "custom", "text": "Provide custom instructions (reply below)"},
+        ]
+    else:
+        options = [
+            {"id": "retry", "text": "Retry with guidance (reply below)"},
+            {"id": "skip", "text": "Skip blocked WorkUnit(s) and finalize"},
+            {"id": "abort", "text": "Cancel remaining work"},
+        ]
+
     questions = [
         {
             "question": q_text,
-            "options": [
-                {"id": "retry", "text": "Retry with guidance (reply below)"},
-                {"id": "skip", "text": "Skip blocked WorkUnit(s) and finalize"},
-                {"id": "abort", "text": "Cancel remaining work"},
-            ],
+            "options": options,
             "is_multi_select": False,
         }
     ]
@@ -430,12 +493,50 @@ async def reconcile_session(
 
     _, pending_approval = _find_pending_approval_repos(git_check, persisted_prs)
 
-    # 4. Compute canonical blockers.
+    # 4. Compute canonical blockers (string + typed).
     blockers: list[str] = []
+    typed_blockers: list[SessionBlocker] = []
+    dirty_repo_names: set[str] = set()
+    for r in git_check.get("repos") or []:
+        if not isinstance(r, dict) or not r.get("dirty"):
+            continue
+        repo_name = str(r.get("repo") or "").strip()
+        if repo_name in dirty_repo_names:
+            continue
+        dirty_paths = _extract_dirty_paths(r)
+        msg = (
+            f"Repository '{repo_name}' has uncommitted changes"
+            if repo_name
+            else "Worktree has uncommitted changes"
+        )
+        if dirty_paths:
+            msg = f"{msg}: {', '.join(dirty_paths[:5])}"
+        if repo_name:
+            dirty_repo_names.add(repo_name)
+        typed_blockers.append(
+            SessionBlocker(
+                kind=BlockerKind.DIRTY_WORKTREE,
+                message=msg,
+                repo=repo_name or None,
+                paths=dirty_paths,
+            )
+        )
+
     for b in git_check.get("blockers") or []:
         b_str = str(b).strip()
-        if b_str and "not pushed" not in b_str.lower():
-            blockers.append(b_str)
+        if not b_str or "not pushed" in b_str.lower():
+            continue
+        blockers.append(b_str)
+        if "uncommitted" in b_str.lower():
+            already_covered = any(
+                repo_name and repo_name in b_str for repo_name in dirty_repo_names
+            )
+            if not already_covered:
+                typed_blockers.append(
+                    SessionBlocker(kind=BlockerKind.DIRTY_WORKTREE, message=b_str)
+                )
+        else:
+            typed_blockers.append(SessionBlocker(kind=BlockerKind.OTHER, message=b_str))
 
     for v in views:
         if v.status in TERMINAL_WORK_UNIT_STATUSES:
@@ -443,16 +544,46 @@ async def reconcile_session(
         label = f"`{v.key}` ({v.work_unit.domain}/{v.work_unit.target or 'general'})"
         if v.status == WorkUnitStatus.ESCALATED:
             reason = (v.work_unit.summary or "escalated").strip()[:160]
-            blockers.append(f"WorkUnit {label} escalated: {reason}")
+            msg = f"WorkUnit {label} escalated: {reason}"
+            blockers.append(msg)
+            typed_blockers.append(
+                SessionBlocker(
+                    kind=BlockerKind.WORK_UNIT_ESCALATED,
+                    message=msg,
+                    work_unit_id=v.work_unit.id,
+                )
+            )
         elif v.status == WorkUnitStatus.FAILED:
             reason = (v.work_unit.summary or "failed").strip()[:160]
-            blockers.append(f"WorkUnit {label} failed: {reason}")
+            msg = f"WorkUnit {label} failed: {reason}"
+            blockers.append(msg)
+            typed_blockers.append(
+                SessionBlocker(
+                    kind=BlockerKind.WORK_UNIT_FAILED,
+                    message=msg,
+                    work_unit_id=v.work_unit.id,
+                )
+            )
         elif v.readiness == WorkUnitReadiness.BLOCKED_BY_UPSTREAM:
-            blockers.append(
-                f"WorkUnit {label} blocked by upstream: {', '.join(v.blocking_deps)}"
+            msg = f"WorkUnit {label} blocked by upstream: {', '.join(v.blocking_deps)}"
+            blockers.append(msg)
+            typed_blockers.append(
+                SessionBlocker(
+                    kind=BlockerKind.WORK_UNIT_BLOCKED_BY_UPSTREAM,
+                    message=msg,
+                    work_unit_id=v.work_unit.id,
+                )
             )
         elif v.status in {WorkUnitStatus.PENDING, WorkUnitStatus.PAUSED}:
-            blockers.append(f"WorkUnit {label} is still {v.status.value}")
+            msg = f"WorkUnit {label} is still {v.status.value}"
+            blockers.append(msg)
+            typed_blockers.append(
+                SessionBlocker(
+                    kind=BlockerKind.WORK_UNIT_INCOMPLETE,
+                    message=msg,
+                    work_unit_id=v.work_unit.id,
+                )
+            )
 
     # 5. Converge session status when not actively running in memory.
     if persist and not is_active_in_runtime:
@@ -501,6 +632,7 @@ async def reconcile_session(
                 escalated_units=[
                     v.work_unit for v in views if v.readiness == WorkUnitReadiness.ESCALATED
                 ],
+                typed_blockers=typed_blockers,
             )
             patched = await storage.patch_task(
                 task.id,
@@ -519,5 +651,6 @@ async def reconcile_session(
         git_check=git_check,
         pending_approval_repos=pending_approval,
         blockers=blockers,
+        typed_blockers=typed_blockers,
         reconciled_actions=actions,
     )
