@@ -23,3 +23,10 @@ Use this skill when bumping a package under `packages/<pkg_name>/` to a newer up
    - Run `rig_utils_pkg_verify(pkg_name=...)`, `rig_utils_pkg_resolve(pkg_name=...)`, and `rig_build(pkg_name=...)`.
    - Record non-obvious ABI, musl, or build-flag adjustments via `save_memory_note`.
 
+## Coupled / Companion Packages
+- **`linux-mainline` kernel upgrades:** Whenever `linux-mainline` is bumped, also bump the matching `version` in:
+  - `packages/linux-kernel/package.manifest` (packages `vmlinuz` / `System.map` from `linux-mainline`)
+  - `packages/linux-modules/package.manifest` (`package.justfile` uses `{{pkg_version}}` to remove `/usr/lib/modules/{{pkg_version}}{,-freeside}/{build,source}` symlinks)
+  - `packages/linux-uki/package.manifest` (`package.justfile` outputs `uki-{{pkg_version}}.efi`)
+  Then verify and rebuild `linux-kernel`, `linux-modules`, and `linux-uki` alongside `linux-mainline`.
+
