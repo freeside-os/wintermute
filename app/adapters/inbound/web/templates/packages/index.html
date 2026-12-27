@@ -6,9 +6,15 @@
   <div class="wm-page-head">
     <div>
       <h1>Packages</h1>
-      <p>Package build staleness, sandbox &amp; live ISO freshness, upstream tracking, and 1-click rebuilds.</p>
+      <p>Package build freshness, upstream updates, and CVE triage.</p>
     </div>
     <div class="wm-page-actions">
+      {% if data.is_running or data.is_cve_running %}
+      <span class="wm-chip wm-tone-run">
+        <span class="wm-dot"></span>
+        <span>{% if data.is_cve_running %}Scanning CVEs…{% else %}Checking upstream…{% endif %}</span>
+      </span>
+      {% endif %}
       {% if data.summary.build_stale > 0 %}
       <button type="button"
               class="wm-btn-primary wm-btn-sm"
@@ -20,48 +26,39 @@
         {{ ui.icon("play", 13) }} Rebuild stale ({{ data.summary.build_stale }})
       </button>
       {% endif %}
-      <button type="button"
-              class="wm-btn-ghost wm-btn-sm"
-              hx-get="/api/packages/updates?partial=1"
-              hx-target="#packages-table"
-              hx-swap="outerHTML">
-        {{ ui.icon("refresh", 13) }} Refresh local
-      </button>
-      <button type="button"
-              class="wm-btn-ghost wm-btn-sm"
-              hx-post="/api/packages/cves/scan"
-              hx-target="#packages-cves"
-              hx-swap="outerHTML">
-        {{ ui.icon("alert", 13) }} Scan CVEs now
-      </button>
-      <button type="button"
-              class="wm-btn-primary wm-btn-sm"
-              hx-post="/api/packages/check"
-              hx-target="#packages-runs"
-              hx-swap="outerHTML">
-        {{ ui.icon("refresh", 13) }} Check upstream now
-      </button>
+      <details class="wm-menu wm-pkg-actions-menu">
+        <summary class="wm-btn-ghost wm-btn-sm">
+          {{ ui.icon("refresh", 13) }} Check &amp; scan
+        </summary>
+        <div class="wm-menu-panel">
+          <button type="button"
+                  class="wm-menu-item"
+                  hx-post="/api/packages/check"
+                  hx-target="#packages-runs"
+                  hx-swap="outerHTML">
+            {{ ui.icon("refresh", 13) }} Check upstream now
+          </button>
+          <button type="button"
+                  class="wm-menu-item"
+                  hx-post="/api/packages/cves/scan"
+                  hx-target="#packages-runs"
+                  hx-swap="outerHTML">
+            {{ ui.icon("alert", 13) }} Scan CVEs now
+          </button>
+          <button type="button"
+                  class="wm-menu-item"
+                  hx-get="/api/packages/updates?partial=1"
+                  hx-target="#packages-table"
+                  hx-swap="outerHTML">
+            {{ ui.icon("refresh", 13) }} Refresh local
+          </button>
+        </div>
+      </details>
     </div>
   </div>
 
-  {%- set s = data.summary -%}
-  <div class="wm-stat-inline" aria-label="Package summary">
-    <span>Total <strong>{{ s.total }}</strong></span>
-    <span>Built <strong class="wm-tone-ok">{{ s.built }}</strong></span>
-    <span>Stale <strong class="{% if s.build_stale %}wm-tone-warn{% endif %}">{{ s.build_stale }}</strong></span>
-    <span>Build outdated <strong class="{% if s.build_outdated %}wm-tone-warn{% endif %}">{{ s.build_outdated }}</strong></span>
-    <span>Not built <strong>{{ s.not_built }}</strong></span>
-    <span>Updates available <strong class="{% if s.update_available %}wm-tone-warn{% else %}wm-tone-ok{% endif %}">{{ s.update_available }}</strong></span>
-    <span>Active upgrades <strong class="{% if s.session_launched %}wm-tone-run{% endif %}">{{ s.session_launched }}</strong></span>
-    <span>Up to date <strong class="wm-tone-ok">{{ s.up_to_date }}</strong></span>
-    <span>Ignored <strong>{{ s.ignored }}</strong></span>
-    <span>Errors <strong class="{% if s.error %}wm-tone-err{% endif %}">{{ s.error }}</strong></span>
-    <span>Active CVEs <strong class="{% if data.cve_summary.total_active %}wm-tone-err{% else %}wm-tone-ok{% endif %}">{{ data.cve_summary.total_active }}</strong></span>
-    <span>Watch interval <strong>{{ data.config.interval_hours | int if data.config.interval_hours == (data.config.interval_hours | int) else data.config.interval_hours }}h</strong></span>
-  </div>
-
   {% if data.build_artifacts %}
-  <div class="wm-stat-inline" aria-label="Artifact freshness" style="margin-top: 0.5rem;">
+  <div class="wm-stat-inline" aria-label="Artifact freshness" style="margin-bottom: 0.75rem;">
     {% for label, artifact, target, btn_label in [
       ("Sandbox", data.build_artifacts.sandbox, "sandbox", "Build sandbox"),
       ("Live ISO", data.build_artifacts.live, "live-iso", "Build live ISO"),
@@ -91,6 +88,8 @@
   </div>
   {% endif %}
 
+  {%- set s = data.summary -%}
+  {%- set active_view = filters.view or "all" -%}
   <search>
     <form class="wm-toolbar"
           method="GET"
@@ -99,17 +98,32 @@
           hx-target="#packages-table"
           hx-trigger="submit, change, input changed delay:250ms from:#pkg-watch-q, wm:packages-refresh from:body"
           hx-swap="outerHTML">
-      <div class="wm-segmented" role="radiogroup" aria-label="Upstream status">
-        {% for val, label in [
-          ("", "All"),
-          ("update_available", "Updates"),
-          ("session_launched", "Upgrading"),
-          ("up_to_date", "Current"),
-          ("error", "Errors"),
-          ("ignored", "Ignored"),
+      <div class="wm-segmented wm-pkg-filter-pills" role="radiogroup" aria-label="Package view">
+        {% set view_pills = [
+          ("attention", "Needs attention", s.attention, "warn" if s.attention else ""),
+          ("all", "All", s.total, ""),
+          ("updates", "Updates", s.update_available + s.session_launched, "warn" if (s.update_available + s.session_launched) else ""),
+          ("cves", "CVEs", s.vulnerable, "err" if s.vulnerable else ""),
+          ("stale", "Stale", s.needs_build, ""),
         ] %}
-        <label><input type="radio" name="status" value="{{ val }}" {% if filters.status == val %}checked{% endif %}><span>{{ label }}</span></label>
+        {% for val, label, count, tone in view_pills %}
+        <label>
+          <input type="radio" name="view" value="{{ val }}" {% if active_view == val %}checked{% endif %}>
+          <span>{{ label }} <strong class="{% if tone %}wm-tone-{{ tone }}{% endif %}">{{ count }}</strong></span>
+        </label>
         {% endfor %}
+        {% if s.error > 0 or active_view == "errors" %}
+        <label>
+          <input type="radio" name="view" value="errors" {% if active_view == "errors" %}checked{% endif %}>
+          <span>Errors <strong class="wm-tone-err">{{ s.error }}</strong></span>
+        </label>
+        {% endif %}
+        {% if s.ignored > 0 or active_view == "ignored" %}
+        <label>
+          <input type="radio" name="view" value="ignored" {% if active_view == "ignored" %}checked{% endif %}>
+          <span>Ignored <strong>{{ s.ignored }}</strong></span>
+        </label>
+        {% endif %}
       </div>
       <div class="wm-searchbar">
         {{ ui.icon("search", 14) }}
@@ -118,16 +132,8 @@
                name="q"
                type="search"
                value="{{ filters.q }}"
-               placeholder="Search package name, description, or version…">
+               placeholder="Search package, description, or version…">
       </div>
-      <label for="pkg-watch-build" class="visually-hidden">Build status</label>
-      <select id="pkg-watch-build" name="build_status" class="wm-select-chip">
-        <option value="">All builds</option>
-        <option value="built" {% if filters.build_status == "built" %}selected{% endif %}>Built</option>
-        <option value="stale" {% if filters.build_status == "stale" %}selected{% endif %}>Stale</option>
-        <option value="outdated" {% if filters.build_status == "outdated" %}selected{% endif %}>Build outdated</option>
-        <option value="not_built" {% if filters.build_status == "not_built" %}selected{% endif %}>Not built</option>
-      </select>
       <label for="pkg-watch-group" class="visually-hidden">Package group</label>
       <select id="pkg-watch-group" name="group" class="wm-select-chip">
         <option value="">All groups</option>
@@ -142,32 +148,64 @@
 
   <div id="workspace-job-detail" style="margin-top: 1.25rem;"></div>
 
-  <section style="margin-top: 2rem;">
-    <div class="wm-section-head" style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.75rem;">
-      <h2 style="margin: 0; font-size: 1rem;">CVEs (Trivy SBOM)</h2>
-      <button type="button"
-              class="wm-btn-ghost wm-btn-sm"
-              hx-get="/api/packages/cves?partial=1"
-              hx-target="#packages-cves"
-              hx-swap="outerHTML">
-        {{ ui.icon("refresh", 12) }} Refresh CVEs
-      </button>
+  <details class="wm-drawer" style="margin-top: 1.5rem;">
+    <summary>
+      <span>Recent watch runs</span>
+      <span class="wm-faint wm-small" style="margin-left: 0.5rem;">
+        ({{ data.config.interval_hours | int if data.config.interval_hours == (data.config.interval_hours | int) else data.config.interval_hours }}h interval)
+      </span>
+      {{ ui.icon("chevron-down", 14, "wm-chev") }}
+    </summary>
+    <div style="padding-top: 0.75rem;">
+      <div style="display: flex; justify-content: flex-end; margin-bottom: 0.5rem;">
+        <button type="button"
+                class="wm-btn-ghost wm-btn-sm"
+                hx-get="/api/packages/runs?partial=1"
+                hx-target="#packages-runs"
+                hx-swap="outerHTML">
+          {{ ui.icon("refresh", 12) }} Refresh runs
+        </button>
+      </div>
+      {% include "partials/packages_runs.html" %}
     </div>
-    {% include "partials/packages_cves.html" %}
-  </section>
-
-  <section style="margin-top: 2rem;">
-    <div class="wm-section-head" style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.75rem;">
-      <h2 style="margin: 0; font-size: 1rem;">Recent Watch Runs</h2>
-      <button type="button"
-              class="wm-btn-ghost wm-btn-sm"
-              hx-get="/api/packages/runs?partial=1"
-              hx-target="#packages-runs"
-              hx-swap="outerHTML">
-        {{ ui.icon("refresh", 12) }} Refresh runs
-      </button>
-    </div>
-    {% include "partials/packages_runs.html" %}
-  </section>
+  </details>
 </div>
+
+<dialog id="pkg-cve-drawer" class="wm-report-dialog wm-cve-drawer" closedby="any" aria-labelledby="pkg-cve-drawer-title">
+  <article>
+    <div id="pkg-cve-drawer-body">
+      <p class="wm-faint wm-small">Loading CVEs…</p>
+    </div>
+  </article>
+</dialog>
+
+<script>
+  window.wmOpenCveDrawer = function () {
+    const dlg = document.getElementById("pkg-cve-drawer");
+    if (dlg && !dlg.open) {
+      dlg.showModal();
+    }
+  };
+  (function () {
+    const dlg = document.getElementById("pkg-cve-drawer");
+    if (dlg && !("closedBy" in HTMLDialogElement.prototype)) {
+      const outside = (e) => {
+        const r = dlg.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      let pressedOutside = false;
+      dlg.addEventListener("pointerdown", (e) => { pressedOutside = outside(e); });
+      dlg.addEventListener("pointerup", (e) => {
+        if (pressedOutside && outside(e)) dlg.close();
+      });
+    }
+    document.addEventListener("click", (e) => {
+      for (const menu of document.querySelectorAll("details.wm-menu[open]")) {
+        if (!menu.contains(e.target) || e.target.closest(".wm-menu-item")) {
+          menu.open = false;
+        }
+      }
+    });
+  })();
+</script>
 {% endblock %}

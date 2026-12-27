@@ -1,0 +1,85 @@
+{% import "partials/_ui.html" as ui %}
+<header style="display: flex; align-items: center; justify-content: space-between; gap: 0.75rem;">
+  <div style="display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap;">
+    <h1 id="pkg-cve-drawer-title" class="wm-mono" style="margin: 0; font-size: 1.05rem;">{{ package_name }} — CVEs ({{ cves | length }})</h1>
+    {% if pkg %}
+    <span class="wm-chip wm-mono">{{ pkg.current_version or "—" }}</span>
+    {% if pkg.status == "update_available" and pkg.latest_version %}
+    <button type="button"
+            class="wm-btn-primary wm-btn-sm"
+            hx-post="/api/packages/{{ package_name }}/upgrade"
+            hx-vals='{{ {"target_version": pkg.latest_version} | tojson }}'
+            hx-target="#packages-table"
+            hx-swap="outerHTML"
+            onclick="this.closest('dialog').close()">
+      {{ ui.icon("play", 12) }} Upgrade to {{ pkg.latest_version }}
+    </button>
+    {% endif %}
+    {% endif %}
+  </div>
+  <button type="button"
+          class="wm-btn-ghost wm-btn-sm"
+          onclick="this.closest('dialog').close()"
+          aria-label="Close CVE drawer">✕</button>
+</header>
+
+<div class="wm-report-body" style="padding-top: 0.75rem;">
+  {% if not cves %}
+  <div class="wm-empty">
+    {{ ui.icon("check", 18) }}
+    <span>No active CVEs for <span class="wm-mono">{{ package_name }}</span>.</span>
+  </div>
+  {% else %}
+  <div class="table-wrapper" tabindex="0" role="region" aria-label="{{ package_name }} CVEs">
+    <table>
+      <thead>
+        <tr>
+          <th>CVE</th>
+          <th>Severity</th>
+          <th>Installed</th>
+          <th>Fixed in</th>
+          <th>Summary</th>
+          <th class="wm-num"><span class="visually-hidden">Actions</span></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for c in cves %}
+        <tr>
+          <td class="wm-mono wm-nowrap">
+            {% if c.url %}
+            <a href="{{ c.url }}" target="_blank" rel="noopener noreferrer">{{ c.cve_id }}</a>
+            {% else %}
+            {{ c.cve_id }}
+            {% endif %}
+          </td>
+          <td>{{ ui.status(c.severity) }}</td>
+          <td class="wm-mono wm-nowrap">{{ c.installed_version or "—" }}</td>
+          <td class="wm-mono wm-nowrap">{{ c.fixed_version or "—" }}</td>
+          <td class="wm-small wm-muted">{{ c.title | compact(90) if c.title else "—" }}</td>
+          <td class="wm-num wm-nowrap">
+            {% if c.status == "open" %}
+            <button type="button"
+                    class="wm-btn-primary wm-btn-sm"
+                    hx-post="/api/packages/{{ c.package_name }}/cves/{{ c.cve_id }}/patch"
+                    hx-target="#pkg-cve-drawer-body"
+                    hx-swap="innerHTML">
+              {{ ui.icon("play", 12) }} Patch CVE
+            </button>
+            {% elif c.status == "session_launched" and c.session_id %}
+            <a class="wm-btn-ghost wm-btn-sm" href="/sessions/{{ c.session_id }}">View session</a>
+            {% endif %}
+            <button type="button"
+                    class="wm-btn-ghost wm-btn-sm"
+                    hx-post="/api/packages/{{ c.package_name }}/cves/{{ c.cve_id }}/ignore"
+                    hx-target="#pkg-cve-drawer-body"
+                    hx-swap="innerHTML">
+              {% if c.status == "ignored" %}Unignore{% else %}Ignore{% endif %}
+            </button>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>

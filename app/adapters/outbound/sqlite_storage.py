@@ -213,6 +213,7 @@ class SQLiteStorageAdapter(StoragePort):
                     current_stage_idx INTEGER NOT NULL DEFAULT 0,
                     current_stage_name TEXT NOT NULL DEFAULT '',
                     gate_attempts_json TEXT NOT NULL DEFAULT '{}',
+                    gate_attestations_json TEXT NOT NULL DEFAULT '{}',
                     last_file_modified_at REAL NOT NULL DEFAULT 0.0,
                     last_gate_passed_at REAL NOT NULL DEFAULT 0.0,
                     commit_sha TEXT,
@@ -492,6 +493,7 @@ class SQLiteStorageAdapter(StoragePort):
                     ("key", "TEXT NOT NULL DEFAULT ''"),
                     ("depends_on_json", "TEXT NOT NULL DEFAULT '[]'"),
                     ("file_scopes_json", "TEXT NOT NULL DEFAULT '[]'"),
+                    ("gate_attestations_json", "TEXT NOT NULL DEFAULT '{}'"),
                     ("pause_reason", "TEXT NOT NULL DEFAULT ''"),
                     ("attempt", "INTEGER NOT NULL DEFAULT 1"),
                     ("kind", "TEXT NOT NULL DEFAULT 'execution'"),
@@ -1249,6 +1251,11 @@ class SQLiteStorageAdapter(StoragePort):
             current_stage_idx=int(row["current_stage_idx"]),
             current_stage_name=row["current_stage_name"],
             gate_attempts=json.loads(row["gate_attempts_json"]),
+            gate_attestations=(
+                json.loads(row["gate_attestations_json"])
+                if "gate_attestations_json" in raw_keys and row["gate_attestations_json"]
+                else {}
+            ),
             last_file_modified_at=float(row["last_file_modified_at"]),
             last_gate_passed_at=float(row["last_gate_passed_at"]),
             commit_sha=row["commit_sha"],
@@ -1282,9 +1289,10 @@ class SQLiteStorageAdapter(StoragePort):
                         id, task_id, title, domain, target, pipeline_template, complexity,
                         skills_json, prompt, key, depends_on_json, file_scopes_json,
                         current_stage_idx, current_stage_name, gate_attempts_json,
+                        gate_attestations_json,
                         last_file_modified_at, last_gate_passed_at, commit_sha,
                         status, pause_reason, summary, attempt, kind, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         title=excluded.title,
                         domain=excluded.domain,
@@ -1299,6 +1307,7 @@ class SQLiteStorageAdapter(StoragePort):
                         current_stage_idx=excluded.current_stage_idx,
                         current_stage_name=excluded.current_stage_name,
                         gate_attempts_json=excluded.gate_attempts_json,
+                        gate_attestations_json=excluded.gate_attestations_json,
                         last_file_modified_at=excluded.last_file_modified_at,
                         last_gate_passed_at=excluded.last_gate_passed_at,
                         commit_sha=excluded.commit_sha,
@@ -1325,6 +1334,7 @@ class SQLiteStorageAdapter(StoragePort):
                         work_unit.current_stage_idx,
                         work_unit.current_stage_name,
                         json.dumps(work_unit.gate_attempts),
+                        json.dumps(work_unit.gate_attestations),
                         work_unit.last_file_modified_at,
                         work_unit.last_gate_passed_at,
                         work_unit.commit_sha,
@@ -1359,6 +1369,7 @@ class SQLiteStorageAdapter(StoragePort):
             "current_stage_idx": ("current_stage_idx", int),
             "current_stage_name": ("current_stage_name", str),
             "gate_attempts": ("gate_attempts_json", lambda v: json.dumps(dict(v or {}))),
+            "gate_attestations": ("gate_attestations_json", lambda v: json.dumps(dict(v or {}))),
             "last_file_modified_at": ("last_file_modified_at", float),
             "last_gate_passed_at": ("last_gate_passed_at", float),
             "commit_sha": ("commit_sha", lambda v: v),
@@ -1567,6 +1578,7 @@ class SQLiteStorageAdapter(StoragePort):
             next_stage_idx = 0 if from_start else wu.current_stage_idx
             next_stage_name = "" if from_start else wu.current_stage_name
             next_gate_attempts = {} if from_start else dict(wu.gate_attempts)
+            next_gate_attestations = {} if from_start else dict(wu.gate_attestations)
 
             await conn.execute(
                 """
@@ -1579,6 +1591,7 @@ class SQLiteStorageAdapter(StoragePort):
                     current_stage_idx = ?,
                     current_stage_name = ?,
                     gate_attempts_json = ?,
+                    gate_attestations_json = ?,
                     commit_sha = NULL,
                     status = ?,
                     pause_reason = '',
@@ -1596,6 +1609,7 @@ class SQLiteStorageAdapter(StoragePort):
                     next_stage_idx,
                     next_stage_name,
                     json.dumps(next_gate_attempts),
+                    json.dumps(next_gate_attestations),
                     WorkUnitStatus.PENDING.value,
                     next_attempt,
                     now,

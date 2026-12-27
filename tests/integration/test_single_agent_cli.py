@@ -1495,38 +1495,52 @@ def test_cli_packages_check_status_and_cve_check(
 
     cfg = load_config(workspace_root=tmp_path, default_toml_path=DEFAULT_TOML_PATH)
 
-    async def _fake_http(_url: str, _hdrs: dict[str, str]) -> tuple[int, Any]:
-        return 200, [{"tag_name": "v8.11.0", "prerelease": False, "draft": False}]
-
-    async def _fake_sbom(_ws: Path, sbom_path: Path) -> dict[str, Any]:
-        payload = {"components": [{"name": "curl", "version": "8.10.0"}]}
-        sbom_path.write_text(json.dumps(payload), encoding="utf-8")
-        return payload
-
-    async def _fake_trivy(_cmd: list[str]) -> tuple[int, str, str]:
-        out = {
-            "Results": [
+    async def _fake_update_runner(_ws: Path, _pkgs: Any, _cfg: Any) -> dict[str, Any]:
+        return {
+            "packages": [
                 {
-                    "Vulnerabilities": [
-                        {
-                            "VulnerabilityID": "CVE-2026-9999",
-                            "PkgName": "curl",
-                            "Severity": "HIGH",
-                            "InstalledVersion": "8.10.0",
-                            "FixedVersion": "8.11.0",
-                            "Title": "Test curl CVE",
-                        }
-                    ]
+                    "package": "curl",
+                    "group": "net",
+                    "current": "8.10.0",
+                    "latest": "8.11.0",
+                    "status": "outdated",
+                    "provider": "github",
+                    "source_url": "https://github.com/curl/curl/releases/tag/v8.11.0",
+                    "note": "github:curl/curl",
                 }
             ]
         }
-        return 0, json.dumps(out), ""
+
+    async def _fake_cve_audit_runner(_ws: Path, _cfg: Any) -> dict[str, Any]:
+        return {
+            "scanner": "grype",
+            "feed_status": "ok",
+            "total_components": 1,
+            "scanned_count": 1,
+            "packages": [
+                {
+                    "package": "curl",
+                    "version": "8.10.0",
+                    "vulnerabilities": ["CVE-2026-9999"],
+                    "findings": [
+                        {
+                            "cve_id": "CVE-2026-9999",
+                            "severity": "HIGH",
+                            "installed_version": "8.10.0",
+                            "fixed_version": "8.11.0",
+                            "title": "Test curl CVE",
+                            "url": "",
+                        }
+                    ],
+                    "missing_checksum": False,
+                }
+            ],
+        }
 
     container = build_container(
         config=cfg,
-        upstream_http_getter=_fake_http,
-        sbom_generator=_fake_sbom,
-        trivy_runner=_fake_trivy,
+        update_check_runner=_fake_update_runner,
+        cve_audit_runner=_fake_cve_audit_runner,
     )
     asyncio.run(container.initialize(sync_pricing=False))
 

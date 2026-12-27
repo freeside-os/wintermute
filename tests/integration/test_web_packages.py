@@ -72,44 +72,57 @@ async def test_web_packages_page_check_ignore_and_upgrade(tmp_path: Path) -> Non
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "zlib-1.3.1-1.tar.gz").write_bytes(b"zlib-tar")
 
-    async def fake_http(url: str, _headers: dict[str, str]) -> tuple[int, Any]:
-        if "curl/curl/releases/latest" in url:
-            return 200, {"tag_name": "v8.24.0", "html_url": "https://github.com/curl/curl/releases/tag/v8.24.0"}
-        if "madler/zlib/releases/latest" in url:
-            return 200, {"tag_name": "v1.3.1", "html_url": "https://github.com/madler/zlib/releases/tag/v1.3.1"}
-        return 404, None
-
-    async def fake_sbom(_ws: Path, _out: Path) -> dict[str, Any]:
+    async def fake_update_runner(_ws: Path, _pkgs: Any, _cfg: Any) -> dict[str, Any]:
         return {
-            "bomFormat": "CycloneDX",
-            "specVersion": "1.5",
-            "components": [{"name": "curl", "version": "8.23.0"}],
+            "packages": [
+                {
+                    "package": "curl",
+                    "group": "base",
+                    "current": "8.23.0",
+                    "latest": "8.24.0",
+                    "status": "outdated",
+                    "provider": "github",
+                    "source_url": "https://github.com/curl/curl/releases/tag/v8.24.0",
+                    "note": "github:curl/curl",
+                },
+                {
+                    "package": "zlib",
+                    "group": "base",
+                    "current": "1.3.1",
+                    "latest": "1.3.1",
+                    "status": "up_to_date",
+                    "provider": "github",
+                    "source_url": "https://github.com/madler/zlib/releases/tag/v1.3.1",
+                    "note": "github:madler/zlib",
+                },
+            ]
         }
 
-    async def fake_trivy(_cmd: list[str]) -> tuple[int, str, str]:
-        return (
-            0,
-            json.dumps(
+    async def fake_cve_audit_runner(_ws: Path, _cfg: Any) -> dict[str, Any]:
+        return {
+            "scanner": "grype",
+            "feed_status": "ok",
+            "total_components": 1,
+            "scanned_count": 1,
+            "packages": [
                 {
-                    "Results": [
+                    "package": "curl",
+                    "version": "8.23.0",
+                    "vulnerabilities": ["CVE-2026-4242"],
+                    "findings": [
                         {
-                            "Target": "sbom",
-                            "Vulnerabilities": [
-                                {
-                                    "VulnerabilityID": "CVE-2026-4242",
-                                    "PkgName": "curl",
-                                    "Severity": "HIGH",
-                                    "InstalledVersion": "8.23.0",
-                                    "FixedVersion": "8.24.0",
-                                    "Title": "Test curl vulnerability",
-                                }
-                            ],
+                            "cve_id": "CVE-2026-4242",
+                            "severity": "HIGH",
+                            "installed_version": "8.23.0",
+                            "fixed_version": "8.24.0",
+                            "title": "Test curl vulnerability",
+                            "url": "",
                         }
-                    ]
+                    ],
+                    "missing_checksum": False,
                 }
-            ),
-            "",
-        )
+            ],
+        }
 
     async def fake_build_status(_ws: Path) -> None:
         return None
@@ -117,9 +130,8 @@ async def test_web_packages_page_check_ignore_and_upgrade(tmp_path: Path) -> Non
     container = build_container(
         workspace_root=tmp_path,
         config_path=tmp_path / "wintermute.toml",
-        upstream_http_getter=fake_http,
-        sbom_generator=fake_sbom,
-        trivy_runner=fake_trivy,
+        update_check_runner=fake_update_runner,
+        cve_audit_runner=fake_cve_audit_runner,
         build_status_provider=fake_build_status,
     )
     app = create_app(
@@ -133,13 +145,13 @@ async def test_web_packages_page_check_ignore_and_upgrade(tmp_path: Path) -> Non
     try:
         client = TestClient(app)
 
-        # 1. GET /packages renders page, nav, build columns, and rig build action
+        # 1. GET /packages renders merged table, filter pills, and rig build action
         resp = await client.get("/packages")
         assert resp.status == 200
         html = await resp.text()
         assert "Packages" in html
-        assert "<th>Built</th>" in html
-        assert "<th>Modified</th>" in html
+        assert "<th>Build</th>" in html
+        assert "<th>CVEs</th>" in html
         assert "Run rig build --pkg" in html
         assert "curl" in html
         assert "zlib" in html
@@ -216,7 +228,7 @@ async def test_web_packages_page_check_ignore_and_upgrade(tmp_path: Path) -> Non
         assert plat_resp.status == 200
         plat_html = await plat_resp.text()
         assert "Package watch" in plat_html
-        assert "https://release-monitoring.org" in plat_html
+        assert "GITHUB_TOKEN" in plat_html
         assert "base-files" in plat_html
 
         plat_api = await client.get("/api/admin/platform")
@@ -225,7 +237,7 @@ async def test_web_packages_page_check_ignore_and_upgrade(tmp_path: Path) -> Non
         assert plat_json["package_watch"]["interval_hours"] == 24.0
         assert plat_json["package_watch"]["ignored_packages"] == ["base-files"]
 
-        # 8. Trivy CVE scan, listing, ignore, and patch_cve trigger
+        # 8. CVE scan, listing, ignore, and patch_cve trigger
         cve_scan = await client.post("/api/packages/cves/scan?sync=1", headers=headers)
         assert cve_scan.status == 200
         cve_scan_json = await cve_scan.json()
@@ -249,6 +261,20 @@ async def test_web_packages_page_check_ignore_and_upgrade(tmp_path: Path) -> Non
         assert cve_patch.status == 201
         cve_patch_json = await cve_patch.json()
         assert cve_patch_json["task_id"].startswith("session_")
+
+        # 9. Merged view=attention and per-package CVE drawer partial
+        att_resp = await client.get("/api/packages/updates?view=attention")
+        assert att_resp.status == 200
+        att_json = await att_resp.json()
+        assert [p["package_name"] for p in att_json["packages"]] == ["curl"]
+        assert att_json["packages"][0]["cve_count"] == 1
+        assert att_json["packages"][0]["cve_max_severity"] == "HIGH"
+
+        drawer_resp = await client.get("/api/packages/cves?package=curl&partial=1")
+        assert drawer_resp.status == 200
+        drawer_html = await drawer_resp.text()
+        assert "curl — CVEs (1)" in drawer_html
+        assert "CVE-2026-4242" in drawer_html
 
         grp_up = await client.post("/api/packages/groups/core/upgrade", headers=headers)
         assert grp_up.status == 201

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from app.adapters.outbound._subprocess import run_subprocess
+from app.domain.dag import normalize_package_target as _dag_normalize_package_target
 from app.adapters.outbound.mcp_client import StdioMcpClient, list_tools_sync
 from app.adapters.outbound.orchestration_tools import collect_orchestration_tools
 from app.application.ports import EventCallback, WorkspaceToolProviderPort, WorktreePort
@@ -62,15 +63,10 @@ _LEGACY_AFFECTED_REPOS: dict[str, tuple[str, ...]] = {
 
 def normalize_package_target(raw: str) -> str:
     """Normalize package target strings like `packages/zlib/package.manifest` -> `zlib`."""
-    cleaned = raw.strip().strip("/")
+    cleaned = raw.strip()
     if not cleaned or "://" in cleaned or cleaned.startswith("-"):
-        return raw.strip()
-    if cleaned.startswith("packages/"):
-        cleaned = cleaned[len("packages/") :].strip("/")
-    for suffix in ("/package.manifest", "/package.justfile", "/README.md"):
-        if cleaned.endswith(suffix):
-            cleaned = cleaned[: -len(suffix)].strip("/")
-    return cleaned or raw.strip()
+        return cleaned
+    return _dag_normalize_package_target(cleaned) or cleaned
 
 
 def _normalize_legacy_validator(validator: str) -> tuple[str, list[str]]:
@@ -536,6 +532,23 @@ class RigToolSynthesizer(WorkspaceToolProviderPort):
                 Path(wt_build_root) / "packages"
             )
 
+        resolved_mcp_args = dict(mcp_args or {})
+        effective_args = list(args)
+        if spec.name == "build" and task_id:
+            is_pkg_build = (
+                any(a in {"--pkg", "--pkg-group", "--dependents", "stale"} for a in effective_args)
+                or bool(
+                    resolved_mcp_args.get("pkg_name")
+                    or resolved_mcp_args.get("pkg_group")
+                    or resolved_mcp_args.get("dependents")
+                    or resolved_mcp_args.get("target") == "stale"
+                )
+            )
+            if is_pkg_build:
+                if "--no-sandbox-rebuild" not in effective_args:
+                    effective_args.append("--no-sandbox-rebuild")
+                resolved_mcp_args["no_sandbox_rebuild"] = True
+
         use_mcp = self.command_runner is None
         rig_bin = self._rig_executable(cwd)
         cmd = [
@@ -544,11 +557,10 @@ class RigToolSynthesizer(WorkspaceToolProviderPort):
             "--workspace",
             str(cwd),
             *spec.cli_args,
-            *args,
+            *effective_args,
         ]
         runner = self.command_runner or _default_command_runner
         tracer = get_tracer()
-        resolved_mcp_args = dict(mcp_args or {})
 
         lock_key = self._resolve_lock_key(spec)
         sem = self._semaphores.get(lock_key) if lock_key else None
@@ -813,8 +825,9 @@ class RigToolSynthesizer(WorkspaceToolProviderPort):
             mcp_args["verify_all"] = True
         elif spec.name == "build" and domain == "packages" and target and not extra_args:
             normalized_target = normalize_package_target(target)
-            args.extend(["--pkg", normalized_target])
+            args.extend(["--pkg", normalized_target, "--no-sandbox-rebuild"])
             mcp_args["pkg_name"] = normalized_target
+            mcp_args["no_sandbox_rebuild"] = True
         elif target and spec.parameters and not extra_args:
             first_param = spec.parameters[0]
             if not first_param.has_default or first_param.name in {

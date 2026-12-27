@@ -9,12 +9,9 @@
       <thead>
         <tr>
           <th>Package</th>
-          <th>Group</th>
-          <th>Manifest</th>
-          <th>Built</th>
-          <th>Modified</th>
-          <th>Upstream</th>
-          <th>Checked</th>
+          <th>Version</th>
+          <th>Build</th>
+          <th>CVEs</th>
           <th class="wm-num"><span class="visually-hidden">Actions</span></th>
         </tr>
       </thead>
@@ -23,111 +20,128 @@
         <tr>
           <td>
             <div class="wm-title-cell">
-              <span class="wm-mono" style="font-weight: 600;">{{ p.package_name }}</span>
-              {% if p.description %}<span class="wm-sub">{{ p.description | compact(68) }}</span>{% endif %}
+              <div style="display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap;">
+                <span class="wm-mono" style="font-weight: 600;">{{ p.package_name }}</span>
+                {% if p.group_name %}<span class="wm-chip wm-mono">{{ p.group_name }}</span>{% endif %}
+              </div>
+              {% if p.description %}<span class="wm-sub">{{ p.description | compact(72) }}</span>{% endif %}
               {% if p.error_message %}<span class="wm-sub wm-tone-err">{{ p.error_message | compact(80) }}</span>{% endif %}
             </div>
           </td>
-          <td>{% if p.group_name %}<span class="wm-chip wm-mono">{{ p.group_name }}</span>{% else %}<span class="wm-faint">—</span>{% endif %}</td>
-          <td class="wm-mono">{{ p.current_version or "—" }}</td>
-          <td class="wm-mono wm-small">
-            {% if p.built %}
-            <div class="wm-title-cell">
-              <div>
-                <span class="wm-status wm-tone-{{ p.build_status | tone }}" title="{{ p.build_status | replace('_', ' ') }} · {{ p.built_filename }}">
-                  <span class="wm-dot"></span>
-                  <span>{{ p.built_version }}{% if p.built_release %}-{{ p.built_release }}{% endif %}</span>
-                </span>
-                <span class="wm-faint">({{ p.built_size_bytes | bytes_fmt }})</span>
-                {% if p.build_status == "stale" %}
-                <span class="wm-chip wm-tone-warn" style="margin-left: 0.25rem;">stale</span>
-                {% endif %}
-              </div>
-              {% if p.stale_reason %}
-              <span class="wm-sub wm-tone-warn" title="{{ p.stale_reason }}">{{ p.stale_reason | compact(48) }}</span>
+          <td class="wm-mono wm-nowrap"
+              title="{% if p.provider %}Provider: {{ p.provider }}{% endif %}{% if p.checked_at %} · Checked: {{ p.checked_at | ts }}{% endif %}">
+            {% if p.status == "update_available" and p.latest_version %}
+            <span>{{ p.current_version or "—" }}</span>
+            <span class="wm-faint">→</span>
+            <span class="wm-tone-warn" style="font-weight: 600;">
+              {% if p.source_url %}
+              <a href="{{ p.source_url }}" target="_blank" rel="noopener noreferrer" style="color: inherit;">{{ p.latest_version }}</a>
+              {% else %}
+              {{ p.latest_version }}
               {% endif %}
-            </div>
-            {% else %}
-            <span class="wm-status wm-tone-muted" title="not built">
-              <span class="wm-dot"></span>
-              <span>not built</span>
             </span>
+            {% else %}
+            <span>{{ p.current_version or "—" }}</span>
+            {% if p.status == "session_launched" and p.session_id %}
+            <a class="wm-chip wm-mono wm-tone-run" href="/sessions/{{ p.session_id }}" title="View upgrade session" style="margin-left: 0.35rem;">upgrading</a>
+            {% elif p.status == "ignored" %}
+            <span class="wm-chip wm-mono" style="margin-left: 0.35rem;">ignored</span>
+            {% elif p.status == "error" %}
+            <span class="wm-chip wm-mono wm-tone-err" style="margin-left: 0.35rem;">error</span>
+            {% endif %}
             {% endif %}
           </td>
-          <td class="wm-mono wm-small wm-muted wm-nowrap">
-            {% if p.modified_at %}
-            <span title="{{ p.modified_at | ts }}">{{ p.modified_at | ago }}</span>
+          <td class="wm-mono wm-small wm-nowrap">
+            {% set build_tip = (p.build_status | replace('_', ' ')) ~ (': ' ~ p.built_filename if p.built_filename else '') ~ (' · ' ~ (p.built_size_bytes | bytes_fmt) if p.built_size_bytes else '') ~ (' · ' ~ p.stale_reason if p.stale_reason else '') %}
+            <span class="wm-status wm-tone-{{ p.build_status | tone if p.built else 'muted' }}" title="{{ build_tip }}">
+              <span class="wm-dot"></span>
+              <span>{{ p.build_status | replace("_", " ") }}</span>
+            </span>
+          </td>
+          <td class="wm-mono wm-nowrap">
+            {% if p.cve_count > 0 %}
+            {% set sev = p.cve_max_severity %}
+            {% set cve_tone = "err" if sev == "CRITICAL" else ("warn" if sev == "HIGH" else "run") %}
+            <button type="button"
+                    class="wm-cve-badge wm-tone-{{ cve_tone }}"
+                    title="{{ p.cve_preview }}"
+                    hx-get="/api/packages/cves?package={{ p.package_name }}&partial=1"
+                    hx-target="#pkg-cve-drawer-body"
+                    hx-swap="innerHTML"
+                    onclick="window.wmOpenCveDrawer()">
+              {{ p.cve_count }} {{ sev[:4] if sev else "CVE" }}
+            </button>
             {% else %}
             <span class="wm-faint">—</span>
             {% endif %}
           </td>
-          <td class="wm-mono">
-            {% if p.latest_version %}
-            <span class="wm-status wm-tone-{{ p.status | tone }}" title="{{ p.status | replace('_', ' ') }}">
-              <span class="wm-dot"></span>
-              {% if p.source_url %}
-              <a href="{{ p.source_url }}" target="_blank" rel="noopener noreferrer" style="color: inherit;">{{ p.latest_version }}</a>
-              {% else %}
-              <span>{{ p.latest_version }}</span>
-              {% endif %}
-            </span>
-            {% if p.provider %}<span class="wm-faint wm-small">({{ p.provider }})</span>{% endif %}
-            {% else %}
-            <span class="wm-status wm-tone-{{ p.status | tone }}" title="{{ p.status | replace('_', ' ') }}">
-              <span class="wm-dot"></span>
-              <span>{{ p.status | replace("_", " ") }}</span>
-            </span>
-            {% endif %}
-            {% if p.session_id %}
-            <a class="wm-chip wm-mono" href="/sessions/{{ p.session_id }}" title="View upgrade session" style="margin-left: 0.25rem;">{{ p.session_id }}</a>
-            {% endif %}
-          </td>
-          <td class="wm-mono wm-small wm-muted wm-nowrap">
-            {% if p.checked_at %}
-            {{ ui.ago(p.checked_at) }}
-            {% else %}
-            <span class="wm-faint">never</span>
-            {% endif %}
-          </td>
           <td class="wm-num wm-nowrap">
-            {% if p.status == "update_available" %}
-            <button type="button"
-                    class="wm-btn-primary wm-btn-sm"
-                    hx-post="/api/packages/{{ p.package_name }}/upgrade"
-                    hx-vals='{{ {"target_version": p.latest_version or ""} | tojson }}'
-                    hx-target="#packages-table"
-                    hx-swap="outerHTML">
-              {{ ui.icon("play", 12) }} Upgrade
-            </button>
-            {% elif p.status == "session_launched" and p.session_id %}
-            <a class="wm-btn-ghost wm-btn-sm" href="/sessions/{{ p.session_id }}">View session</a>
-            {% endif %}
-            <button type="button"
-                    class="wm-btn-ghost wm-btn-sm"
-                    title="Run rig build --pkg {{ p.package_name }}"
-                    hx-post="/api/workspace/rig/run"
-                    hx-vals='{{ {"recipe": "build", "param_pkg_name": p.package_name} | tojson }}'
-                    hx-target="#workspace-job-detail"
-                    hx-swap="outerHTML">
-              {{ ui.icon("play", 12) }} {% if p.build_status in ("stale", "outdated") %}Rebuild{% else %}Build{% endif %}
-            </button>
-            <button type="button"
-                    class="wm-btn-ghost wm-btn-sm"
-                    title="Check {{ p.package_name }} upstream now"
-                    hx-post="/api/packages/check"
-                    hx-vals='{{ {"package": p.package_name} | tojson }}'
-                    hx-target="#packages-table"
-                    hx-swap="outerHTML">
-              {{ ui.icon("refresh", 12) }}
-            </button>
-            <button type="button"
-                    class="wm-btn-ghost wm-btn-sm"
-                    title="{% if p.status == 'ignored' %}Unignore{% else %}Ignore{% endif %} {{ p.package_name }}"
-                    hx-post="/api/packages/{{ p.package_name }}/ignore"
-                    hx-target="#packages-table"
-                    hx-swap="outerHTML">
-              {% if p.status == "ignored" %}Unignore{% else %}Ignore{% endif %}
-            </button>
+            <div style="display: inline-flex; align-items: center; gap: 0.35rem;">
+              {% if p.status == "update_available" %}
+              <button type="button"
+                      class="wm-btn-primary wm-btn-sm"
+                      hx-post="/api/packages/{{ p.package_name }}/upgrade"
+                      hx-vals='{{ {"target_version": p.latest_version or ""} | tojson }}'
+                      hx-target="#packages-table"
+                      hx-swap="outerHTML">
+                {{ ui.icon("play", 12) }} Upgrade
+              </button>
+              {% elif p.status == "session_launched" and p.session_id %}
+              <a class="wm-btn-ghost wm-btn-sm" href="/sessions/{{ p.session_id }}">View session</a>
+              {% else %}
+              <button type="button"
+                      class="wm-btn-ghost wm-btn-sm"
+                      title="Run rig build --pkg {{ p.package_name }}"
+                      hx-post="/api/workspace/rig/run"
+                      hx-vals='{{ {"recipe": "build", "param_pkg_name": p.package_name} | tojson }}'
+                      hx-target="#workspace-job-detail"
+                      hx-swap="outerHTML">
+                {{ ui.icon("play", 12) }} {% if p.build_status in ("stale", "outdated") %}Rebuild{% else %}Build{% endif %}
+              </button>
+              {% endif %}
+
+              <details class="wm-menu wm-row-menu">
+                <summary class="wm-btn-ghost wm-btn-sm" aria-label="More actions for {{ p.package_name }}">⋯</summary>
+                <div class="wm-menu-panel">
+                  {% if p.status in ("update_available", "session_launched") %}
+                  <button type="button"
+                          class="wm-menu-item"
+                          title="Run rig build --pkg {{ p.package_name }}"
+                          hx-post="/api/workspace/rig/run"
+                          hx-vals='{{ {"recipe": "build", "param_pkg_name": p.package_name} | tojson }}'
+                          hx-target="#workspace-job-detail"
+                          hx-swap="outerHTML">
+                    {{ ui.icon("play", 12) }} {% if p.build_status in ("stale", "outdated") %}Rebuild{% else %}Build{% endif %}
+                  </button>
+                  {% endif %}
+                  <button type="button"
+                          class="wm-menu-item"
+                          hx-post="/api/packages/check"
+                          hx-vals='{{ {"package": p.package_name} | tojson }}'
+                          hx-target="#packages-table"
+                          hx-swap="outerHTML">
+                    {{ ui.icon("refresh", 12) }} Check upstream
+                  </button>
+                  {% if p.cve_count > 0 %}
+                  <button type="button"
+                          class="wm-menu-item"
+                          hx-get="/api/packages/cves?package={{ p.package_name }}&partial=1"
+                          hx-target="#pkg-cve-drawer-body"
+                          hx-swap="innerHTML"
+                          onclick="window.wmOpenCveDrawer()">
+                    {{ ui.icon("alert", 12) }} View CVEs ({{ p.cve_count }})
+                  </button>
+                  {% endif %}
+                  <button type="button"
+                          class="wm-menu-item"
+                          hx-post="/api/packages/{{ p.package_name }}/ignore"
+                          hx-target="#packages-table"
+                          hx-swap="outerHTML">
+                    {% if p.status == "ignored" %}Unignore{% else %}Ignore{% endif %}
+                  </button>
+                </div>
+              </details>
+            </div>
           </td>
         </tr>
         {% endfor %}

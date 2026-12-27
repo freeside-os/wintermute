@@ -1940,7 +1940,7 @@ def packages_upgrade_cmd(
 @click.option("--json", "as_json", is_flag=True, help="Emit JSON output.")
 @click.pass_context
 def packages_cve_check_cmd(ctx: click.Context, as_json: bool) -> None:
-    """Generate CycloneDX SBOM via `fstools pkg sbom` and scan with `trivy`."""
+    """Run CVE audit via `fstools pkg audit`."""
 
     async def _run() -> None:
         container = await _ensure_container(ctx)

@@ -4,180 +4,29 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
-import re
 import shlex
 import shutil
 import time
-import tomllib
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from app.adapters.outbound._fstools import (
+    resolve_packages_output_dir,
+    resolve_packages_src_dir,
+    resolve_rig_cmd,
+    run_fstools_json,
+)
+from app.adapters.outbound._subprocess import run_subprocess
 from app.adapters.outbound.rig_synthesizer import CommandRunner, RigToolSynthesizer
 from app.bootstrap.config import WintermuteConfig
 from app.domain.models import JustRecipeSpec, new_id, utcnow_iso
 
-_PKG_TARBALL_RE = re.compile(
-    r"^([a-z0-9][a-z0-9._+-]*?)-(\d[0-9a-zA-Z._+-]*)-(\d+)\.tar\.gz$"
-)
-_AHEAD_RE = re.compile(r"\bahead (\d+)\b")
-_BEHIND_RE = re.compile(r"\bbehind (\d+)\b")
 _MAX_JOBS = 30
 _MAX_OUTPUT_LINES = 2000
-
-
-def _resolve_packages_output_dir(workspace_root: Path) -> Path:
-    env_out = os.environ.get("STRAYLIGHT_BUILDER_OUTPUT_ROOT", "").strip()
-    if env_out:
-        return Path(env_out)
-    return workspace_root / "build" / "packages"
-
-
-def _resolve_packages_src_dir(workspace_root: Path) -> Path:
-    env_pkgs = os.environ.get("STRAYLIGHT_PACKAGES_ROOT", "").strip()
-    if env_pkgs:
-        return Path(env_pkgs)
-    return workspace_root / "packages"
-
-
-def _scan_built_tarballs_sync(output_dir: Path) -> dict[str, dict[str, Any]]:
-    """Scan built `.tar.gz` artifacts, keeping the newest tarball per package."""
-    built: dict[str, dict[str, Any]] = {}
-    if not output_dir.is_dir():
-        return built
-    for entry in output_dir.iterdir():
-        if not entry.name.endswith(".tar.gz") or not entry.is_file():
-            continue
-        m = _PKG_TARBALL_RE.match(entry.name)
-        if not m:
-            continue
-        pkg_name, version, release = m.group(1), m.group(2), m.group(3)
-        try:
-            st = entry.stat()
-            mtime = st.st_mtime
-            size_bytes = st.st_size
-        except OSError:
-            mtime = 0.0
-            size_bytes = 0
-        prev = built.get(pkg_name)
-        if prev is not None and prev["mtime"] >= mtime:
-            continue
-        built_at = (
-            datetime.fromtimestamp(mtime, tz=UTC).isoformat(timespec="seconds")
-            if mtime > 0
-            else ""
-        )
-        built[pkg_name] = {
-            "version": version,
-            "release": release,
-            "filename": entry.name,
-            "size_bytes": size_bytes,
-            "mtime": mtime,
-            "built_at": built_at,
-        }
-    return built
-
-
-def _pkg_modified_iso(pkg_dir: Path, manifest_path: Path) -> str:
-    """Return the latest modification timestamp (UTC ISO-8601) among files in `pkg_dir`."""
-    latest_mtime = 0.0
-    try:
-        for child in pkg_dir.rglob("*"):
-            if child.is_file():
-                with contextlib.suppress(OSError):
-                    latest_mtime = max(latest_mtime, child.stat().st_mtime)
-    except OSError:
-        pass
-    if latest_mtime <= 0:
-        with contextlib.suppress(OSError):
-            latest_mtime = manifest_path.stat().st_mtime
-    if latest_mtime <= 0:
-        return ""
-    return datetime.fromtimestamp(latest_mtime, tz=UTC).isoformat(timespec="seconds")
-
-
-def _scan_packages_sync(workspace_root: Path) -> dict[str, Any]:
-    """Read package manifests and match against built package tarballs."""
-    src_dir = _resolve_packages_src_dir(workspace_root)
-    out_dir = _resolve_packages_output_dir(workspace_root)
-    built_map = _scan_built_tarballs_sync(out_dir)
-
-    packages: list[dict[str, Any]] = []
-    groups_set: set[str] = set()
-
-    if src_dir.is_dir():
-        for pkg_dir in sorted(src_dir.iterdir(), key=lambda p: p.name):
-            if not pkg_dir.is_dir():
-                continue
-            manifest_path = pkg_dir / "package.manifest"
-            if not manifest_path.is_file():
-                continue
-            try:
-                raw = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
-            except (OSError, tomllib.TOMLDecodeError):
-                continue
-            pkg_meta = raw.get("package", {})
-            if not isinstance(pkg_meta, dict):
-                continue
-            name = str(pkg_meta.get("name") or pkg_dir.name)
-            manifest_version = str(pkg_meta.get("version") or "")
-            group = str(pkg_meta.get("group") or "")
-            if group:
-                groups_set.add(group)
-            description = str(pkg_meta.get("description") or "")
-            deps_raw = pkg_meta.get("dependencies") or []
-            dependencies = [str(d) for d in deps_raw] if isinstance(deps_raw, list) else []
-
-            built_info = built_map.get(name)
-            is_built = built_info is not None
-            built_version = built_info["version"] if built_info else None
-            up_to_date = bool(is_built and manifest_version and built_version == manifest_version)
-            if not is_built:
-                build_status = "not_built"
-            elif up_to_date:
-                build_status = "built"
-            else:
-                build_status = "outdated"
-            modified_at = _pkg_modified_iso(pkg_dir, manifest_path)
-
-            packages.append(
-                {
-                    "name": name,
-                    "manifest_version": manifest_version,
-                    "group": group,
-                    "description": description,
-                    "dependencies": dependencies,
-                    "modified_at": modified_at,
-                    "built": is_built,
-                    "built_version": built_version,
-                    "built_release": built_info["release"] if built_info else None,
-                    "built_filename": built_info["filename"] if built_info else None,
-                    "built_size_bytes": built_info["size_bytes"] if built_info else 0,
-                    "built_at": built_info["built_at"] if built_info else "",
-                    "up_to_date": up_to_date,
-                    "build_status": build_status,
-                }
-            )
-
-    built_count = sum(1 for p in packages if p["build_status"] == "built")
-    outdated_count = sum(1 for p in packages if p["build_status"] == "outdated")
-    not_built_count = sum(1 for p in packages if p["build_status"] == "not_built")
-
-    return {
-        "packages": packages,
-        "groups": sorted(groups_set),
-        "packages_dir": str(src_dir),
-        "output_dir": str(out_dir),
-        "summary": {
-            "total": len(packages),
-            "built": built_count,
-            "outdated": outdated_count,
-            "not_built": not_built_count,
-        },
-    }
 
 
 async def _run_git(repo_dir: Path, *args: str) -> tuple[int, str, str]:
@@ -195,91 +44,6 @@ async def _run_git(repo_dir: Path, *args: str) -> tuple[int, str, str]:
         stdout_b.decode("utf-8", errors="replace"),
         stderr_b.decode("utf-8", errors="replace"),
     )
-
-
-def _parse_git_status(
-    name: str,
-    rel_path: str,
-    is_root: bool,
-    status_out: str,
-    head_sha: str,
-    error: str | None = None,
-) -> dict[str, Any]:
-    lines = status_out.splitlines()
-    branch = "unknown"
-    tracking = ""
-    ahead = 0
-    behind = 0
-
-    if lines and lines[0].startswith("## "):
-        header = lines[0][3:].strip()
-        if header.startswith("No commits yet on "):
-            branch = header[len("No commits yet on ") :]
-        elif "..." in header:
-            branch_part, rest = header.split("...", 1)
-            branch = branch_part.strip()
-            tracking = rest.strip()
-        else:
-            branch = header.split(" ", 1)[0].strip()
-        m_a = _AHEAD_RE.search(header)
-        m_b = _BEHIND_RE.search(header)
-        ahead = int(m_a.group(1)) if m_a else 0
-        behind = int(m_b.group(1)) if m_b else 0
-        file_lines = lines[1:]
-    else:
-        file_lines = lines
-
-    staged_count = 0
-    modified_count = 0
-    untracked_count = 0
-    changed_files: list[dict[str, str]] = []
-
-    for line in file_lines:
-        if len(line) < 4:
-            continue
-        xy = line[:2]
-        path = line[3:]
-        if xy == "??":
-            untracked_count += 1
-        else:
-            if xy[0] not in (" ", "?"):
-                staged_count += 1
-            if xy[1] not in (" ", "?"):
-                modified_count += 1
-        if len(changed_files) < 50:
-            changed_files.append({"status": xy.strip() or "?", "path": path})
-
-    total_changes = len(file_lines)
-    return {
-        "name": name,
-        "rel_path": rel_path,
-        "is_root": is_root,
-        "branch": branch,
-        "tracking": tracking,
-        "ahead": ahead,
-        "behind": behind,
-        "head_sha": head_sha.strip(),
-        "dirty": total_changes > 0,
-        "staged_count": staged_count,
-        "modified_count": modified_count,
-        "untracked_count": untracked_count,
-        "total_changes": total_changes,
-        "changed_files": changed_files,
-        "error": error,
-    }
-
-
-async def _inspect_repo(name: str, rel_path: str, repo_dir: Path, *, is_root: bool) -> dict[str, Any]:
-    try:
-        (rc_st, out_st, err_st), (rc_sha, out_sha, _err_sha) = await asyncio.gather(
-            _run_git(repo_dir, "status", "--porcelain=v1", "-b"),
-            _run_git(repo_dir, "rev-parse", "--short", "HEAD"),
-        )
-        err = err_st.strip() if rc_st != 0 else None
-        sha = out_sha.strip() if rc_sha == 0 else ""
-        return _parse_git_status(name, rel_path, is_root, out_st, sha, error=err)
-    except OSError as exc:
-        return _parse_git_status(name, rel_path, is_root, "", "", error=str(exc))
 
 
 @dataclass(slots=True)
@@ -423,14 +187,14 @@ class WorkspaceService:
         return repos
 
     async def get_repo_statuses(self) -> list[dict[str, Any]]:
-        """Collect git status for the root workspace and configured sub-repositories."""
-        coros = [
-            _inspect_repo(name, rel_path, repo_dir, is_root=is_root)
-            for name, rel_path, repo_dir, is_root in self._iter_git_repos()
-        ]
-        if not coros:
-            return []
-        return list(await asyncio.gather(*coros))
+        """Collect git status via `rig git status --json` across workspace and sub-repos."""
+        cmd = [*resolve_rig_cmd(self.workspace_root), "git", "status", "--json"]
+        rc, out, err = await run_subprocess(cmd, cwd=self.workspace_root, timeout=15.0)
+        if rc != 0:
+            raise RuntimeError(f"rig git status --json failed (exit {rc}): {err.strip() or out.strip()}")
+        payload = json.loads(out) if out.strip() else {}
+        repos = payload.get("repos", []) if isinstance(payload, dict) else []
+        return [r for r in repos if isinstance(r, dict)]
 
     async def get_open_pull_requests(
         self,
@@ -510,9 +274,9 @@ class WorkspaceService:
         group: str = "",
         status: str = "",
     ) -> dict[str, Any]:
-        """Return package manifest versions, built tarball state, and summary counts."""
-        data = await asyncio.to_thread(_scan_packages_sync, self.workspace_root)
-        all_pkgs: list[dict[str, Any]] = data["packages"]
+        """Return package manifest versions, built tarball state, and summary counts via `fstools`."""
+        data = await run_fstools_json(self.workspace_root, ["pkg", "list", "--json"], timeout=30.0)
+        all_pkgs: list[dict[str, Any]] = data.get("packages", [])
         q_norm = q.strip().lower()
         group_norm = group.strip()
         status_norm = status.strip()
@@ -596,12 +360,12 @@ class WorkspaceService:
         env = os.environ.copy()
         env.setdefault(
             "STRAYLIGHT_PACKAGES_ROOT",
-            str(_resolve_packages_src_dir(self.workspace_root)),
+            str(resolve_packages_src_dir(self.workspace_root)),
         )
         env.setdefault("STRAYLIGHT_BUILDER_ROOT", str(self.workspace_root / "build"))
         env.setdefault(
             "STRAYLIGHT_BUILDER_OUTPUT_ROOT",
-            str(_resolve_packages_output_dir(self.workspace_root)),
+            str(resolve_packages_output_dir(self.workspace_root)),
         )
         return env
 

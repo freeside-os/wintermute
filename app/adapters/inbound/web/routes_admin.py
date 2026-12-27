@@ -411,7 +411,6 @@ def _load_platform_context(
             "max_concurrency": pw.upgrade.max_concurrency,
             "request_timeout_seconds": pw.upgrade.request_timeout_seconds,
             "include_prereleases": pw.upgrade.include_prereleases,
-            "anitya_base_url": pw.upgrade.anitya_base_url,
             "github_token_env": pw.upgrade.github_token_env,
             "github_token_configured": bool(
                 pw.upgrade.github_token_env
@@ -422,10 +421,8 @@ def _load_platform_context(
         "cve": {
             "enabled": pw.cve.enabled,
             "min_severity": pw.cve.min_severity,
-            "trivy_bin": pw.cve.trivy_bin,
             "auto_trigger_critical": pw.cve.auto_trigger_critical,
         },
-        "anitya_base_url": pw.upgrade.anitya_base_url,
         "github_token_env": pw.upgrade.github_token_env,
         "github_token_configured": bool(
             pw.upgrade.github_token_env

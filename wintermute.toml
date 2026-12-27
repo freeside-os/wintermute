@@ -76,18 +76,12 @@ enabled = true
 max_concurrency = 6
 request_timeout_seconds = 12.0
 include_prereleases = false
-anitya_base_url = "https://release-monitoring.org"
 github_token_env = "GITHUB_TOKEN"
 auto_trigger = false
-
-[package_watch.upgrade.overrides.patch]
-# Pin GNU patch (id=2597) so name collisions do not match OCaml patch (id=379286).
-anitya_id = 2597
 
 [package_watch.cve]
 enabled = true
 min_severity = "high"
-trivy_bin = "trivy"
 auto_trigger_critical = false
 
 [pr_watch]
@@ -122,6 +116,9 @@ installer = ["test installer"]
 fstools = ["test fstools"]
 wintermute = ["test wintermute"]
 docs = ["lint docs"]
+
+[pipeline.domain_verification_validators]
+packages = ["utils pkg verify", "utils pkg resolve", "build"]
 
 # 1. TDD Coding Pipeline (Rust / Python features & bugfixes)
 [pipeline.templates.tdd_coding]
@@ -183,7 +180,7 @@ description = "Validate existing uncommitted worktree edits, run read-only revie
 max_retries_per_gate = 3
 stages = [
     { name = "validate_existing", kind = "gate", validators = [
-        "@domain_test",
+        "@domain_verify",
     ], on_fail_goto = "troubleshoot_existing" },
     { name = "troubleshoot_existing", kind = "agent", role = "troubleshooter", run_only_on_failure = true, attach_build_logs = true, on_complete_goto = "validate_existing", instruction_hint = "Fix the validation failure in the existing uncommitted worktree changes (and address any reviewer comments if returning from review)." },
     { name = "review", kind = "agent", role = "reviewer", read_only = true, pass_git_diff = true, on_fail_goto = "troubleshoot_existing", instruction_hint = "Review uncommitted git diff for correctness and style without editing files. Approve (LGTM) if clean, or set approved=false with actionable issues." },

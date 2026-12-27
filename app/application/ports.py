@@ -20,6 +20,7 @@ from app.domain.models import (
     TaskEvent,
     TaskMessage,
     TaskStatus,
+    TurnDisposition,
     WorktreeInfo,
     WorkUnit,
     WorkUnitAttempt,
@@ -44,6 +45,7 @@ class StageTurnResult:
     model_id: str = ""
     conversation_id: str | None = None
     structured_output: Any = None
+    disposition: TurnDisposition = TurnDisposition.COMPLETED
 
 
 StopGateCallback = Callable[[str, int], Awaitable[tuple[bool, str]]]
@@ -308,8 +310,30 @@ class WorktreePort(Protocol):
     ) -> float: ...
 
     async def get_git_diff(
-        self, task_id: str, sub_repos: Sequence[str] | None = None
+        self,
+        task_id: str,
+        sub_repos: Sequence[str] | None = None,
+        *,
+        target: str | None = None,
+        pathspecs: Sequence[str] | None = None,
     ) -> str: ...
+
+    async def get_scoped_fingerprint(
+        self,
+        task_id: str,
+        domain: str,
+        *,
+        target: str | None = None,
+        pathspecs: Sequence[str] | None = None,
+    ) -> str: ...
+
+    async def snapshot_dirty_paths(
+        self, task_id: str, sub_repos: Sequence[str] | None = None
+    ) -> dict[str, set[str]]: ...
+
+    async def discard_paths(
+        self, task_id: str, repo: str, paths: Sequence[str]
+    ) -> list[str]: ...
 
     async def get_structured_diff(
         self, task_id: str, sub_repos: Sequence[str] | None = None

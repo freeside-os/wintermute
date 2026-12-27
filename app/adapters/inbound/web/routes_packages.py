@@ -40,6 +40,7 @@ def register_packages_routes(
 
     def _extract_pkg_filters(request: Request) -> dict[str, str]:
         return {
+            "view": query_param(request, "view"),
             "q": query_param(request, "q"),
             "group": query_param(request, "group"),
             "status": query_param(request, "status"),
@@ -55,6 +56,7 @@ def register_packages_routes(
     ) -> Response:
         f = filters if filters is not None else _extract_pkg_filters(request)
         data = await svc.get_dashboard_data(
+            view=f["view"],
             status=f["status"],
             build_status=f["build_status"],
             group=f["group"],
@@ -72,15 +74,37 @@ def register_packages_routes(
         request: Request,
         svc: Any,
         *,
+        package_name: str | None = None,
         trigger: str | None = None,
     ) -> Response:
         data = await svc.get_dashboard_data()
-        resp = render_template(
-            jinja_env,
-            request,
-            "partials/packages_cves.html",
-            {"data": data},
-        )
+        target_pkg = (package_name or query_param(request, "package") or "").strip()
+        if target_pkg:
+            pkg_row = next(
+                (p for p in data["packages"] if p["package_name"] == target_pkg),
+                None,
+            )
+            pkg_cves = [
+                c for c in data["cves"] if c["package_name"] == target_pkg
+            ]
+            resp = render_template(
+                jinja_env,
+                request,
+                "partials/package_cve_drawer.html",
+                {
+                    "data": data,
+                    "package_name": target_pkg,
+                    "pkg": pkg_row,
+                    "cves": pkg_cves,
+                },
+            )
+        else:
+            resp = render_template(
+                jinja_env,
+                request,
+                "partials/packages_cves.html",
+                {"data": data},
+            )
         return htmx_trigger(trigger, resp) if trigger else resp
 
     def _task_created_json(task: Any) -> Response:
@@ -112,12 +136,27 @@ def register_packages_routes(
         if partial == "cves":
             return await _render_packages_cves(request, svc)
 
+        has_explicit_filter = any(
+            filters[k] for k in ("view", "status", "build_status", "group", "q")
+        )
         data = await svc.get_dashboard_data(
+            view=filters["view"],
             status=filters["status"],
             build_status=filters["build_status"],
             group=filters["group"],
             query=filters["q"],
         )
+        if not has_explicit_filter:
+            if data["summary"]["attention"] > 0:
+                filters["view"] = "attention"
+                data["packages"] = [
+                    r
+                    for r in data["packages"]
+                    if r["cve_count"] > 0
+                    or r["status"] in {"update_available", "session_launched", "error"}
+                ]
+            else:
+                filters["view"] = "all"
         return render_template(
             jinja_env,
             request,
@@ -132,6 +171,7 @@ def register_packages_routes(
         if is_htmx(request) or as_bool(query_param(request, "partial")):
             return await _render_packages_table(request, svc, filters=filters)
         data = await svc.get_dashboard_data(
+            view=filters["view"],
             status=filters["status"],
             build_status=filters["build_status"],
             group=filters["group"],
@@ -314,7 +354,7 @@ def register_packages_routes(
         task = await svc.trigger_patch_cve_session(safe_pkg, safe_cve, mode=mode)
         if is_htmx(request):
             return await _render_packages_cves(
-                request, svc, trigger="wm:sessions-refresh, wm:packages-refresh"
+                request, svc, package_name=safe_pkg, trigger="wm:sessions-refresh, wm:packages-refresh"
             )
         return _task_created_json(task)
 
@@ -336,6 +376,6 @@ def register_packages_routes(
 
         if is_htmx(request):
             return await _render_packages_cves(
-                request, svc, trigger="wm:packages-refresh"
+                request, svc, package_name=safe_pkg, trigger="wm:packages-refresh"
             )
         return json_response({"cve": updated.to_dict()})

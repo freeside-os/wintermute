@@ -148,6 +148,27 @@ HALT_STOP_REASONS = frozenset(
 )
 
 
+class TurnDisposition(StrEnum):
+    """Classified terminal outcome of a single agent turn."""
+
+    COMPLETED = "completed"
+    INTERRUPTED = "interrupted"
+    RESOURCE_PAUSED = "resource_paused"
+    LIMIT_EXCEEDED = "limit_exceeded"
+
+
+def classify_stop_reason(stop_reason: str | None) -> TurnDisposition:
+    """Classify a raw SDK stop reason string into a `TurnDisposition`."""
+    normalized = (stop_reason or "").removeprefix("StopReason.").upper()
+    if normalized == "CANCELLED":
+        return TurnDisposition.INTERRUPTED
+    if normalized == "QUOTA_EXHAUSTED":
+        return TurnDisposition.RESOURCE_PAUSED
+    if normalized in HALT_STOP_REASONS:
+        return TurnDisposition.LIMIT_EXCEEDED
+    return TurnDisposition.COMPLETED
+
+
 class StageKind(StrEnum):
     AGENT = "agent"
     GATE = "gate"
@@ -219,6 +240,7 @@ class WorkUnit:
     current_stage_idx: int = 0
     current_stage_name: str = ""
     gate_attempts: dict[str, int] = field(default_factory=dict)
+    gate_attestations: dict[str, str] = field(default_factory=dict)
     last_file_modified_at: float = 0.0
     last_gate_passed_at: float = 0.0
     commit_sha: str | None = None

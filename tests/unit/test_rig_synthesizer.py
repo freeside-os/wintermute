@@ -159,3 +159,59 @@ def test_parse_and_normalize_helpers():
     specs = parse_rig_schema_json(SAMPLE_RIG_SCHEMA)
     assert len(specs) == len(SAMPLE_RIG_SCHEMA["commands"])
     assert normalize_package_target("packages/curl/package.manifest") == "curl"
+
+
+@pytest.mark.asyncio
+async def test_execute_spec_forces_no_sandbox_rebuild_for_session_pkg_builds(tmp_path: Path):
+    default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
+    cfg = load_config(workspace_root=tmp_path, default_toml_path=default_toml)
+    recorded_cmds: list[list[str]] = []
+
+    async def fake_runner(cmd: list[str], cwd: Path, env: dict[str, str]):
+        recorded_cmds.append(list(cmd))
+        return 0, "ok", ""
+
+    build_schema = {
+        "version": 1,
+        "workspace_root": str(tmp_path),
+        "repos": {"packages": {"kind": "packages"}, "fstools": {"kind": "python-pex"}},
+        "commands": [
+            {
+                "id": "build",
+                "tool_name": "rig_build",
+                "cli_args": ["build"],
+                "description": "Build target",
+                "parameters": [
+                    {"name": "target", "kind": "argument", "type": "string", "required": False, "default": None},
+                    {"name": "pkg_name", "kind": "option", "opts": ["--pkg"], "type": "string", "required": False, "default": None},
+                    {"name": "no_sandbox_rebuild", "kind": "option", "opts": ["--no-sandbox-rebuild"], "type": "boolean", "required": False, "default": False},
+                ],
+                "read_only": False,
+                "affected_repos": ["packages"],
+                "lock_scope": "pkg",
+                "agent_allowed": True,
+            }
+        ],
+    }
+
+    synth = RigToolSynthesizer(
+        config=cfg,
+        schema_provider=lambda _: build_schema,
+        command_runner=fake_runner,
+    )
+    spec = synth.discover_recipes()["build"]
+
+    # Direct LLM package build inside a session -> injects --no-sandbox-rebuild
+    ok, _ = await synth._execute_spec(spec, args=["--pkg", "curl"], mcp_args={"pkg_name": "curl"}, task_id="s1")
+    assert ok
+    assert "--no-sandbox-rebuild" in recorded_cmds[-1]
+
+    # Host-tool build inside a session -> unchanged
+    ok2, _ = await synth._execute_spec(spec, args=["fstools"], mcp_args={"target": "fstools"}, task_id="s1")
+    assert ok2
+    assert "--no-sandbox-rebuild" not in recorded_cmds[-1]
+
+    # Non-session (host) package build -> unchanged
+    ok3, _ = await synth._execute_spec(spec, args=["--pkg", "curl"], mcp_args={"pkg_name": "curl"}, task_id=None)
+    assert ok3
+    assert "--no-sandbox-rebuild" not in recorded_cmds[-1]

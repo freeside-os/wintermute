@@ -2,7 +2,7 @@
 <div id="packages-cves"
      {% if data.is_cve_running %}hx-get="/api/packages/cves?partial=1" hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
   {% if data.is_cve_running %}
-  <p class="wm-sub wm-tone-run" style="margin-bottom: 0.5rem;">Trivy SBOM CVE scan in progress…</p>
+  <p class="wm-sub wm-tone-run" style="margin-bottom: 0.5rem;">CVE scan in progress…</p>
   {% endif %}
   {% set cves = data.cves %}
   {% if not cves %}
@@ -12,7 +12,7 @@
       {% if data.latest_cve_run %}
       No active CVEs found (last scan: {{ data.latest_cve_run.summary }}).
       {% else %}
-      No CVE scan run yet. Click <strong>Scan CVEs now</strong> to run <code>fstools pkg sbom</code> + <code>trivy</code>.
+      No CVE scan run yet. Click <strong>Scan CVEs now</strong> to run <code>fstools pkg audit</code>.
       {% endif %}
     </span>
   </div>

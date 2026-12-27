@@ -1728,6 +1728,8 @@ dialog:modal {
 }
 
 dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
   background: rgb(0 0 0 / 60%);
 }
 
@@ -1794,6 +1796,43 @@ dialog.wm-report-dialog:modal {
   max-inline-size: min(1160px, 95vw);
   max-block-size: 86vh;
   overflow: hidden;
+}
+
+dialog.wm-cve-drawer:modal {
+  inline-size: min(920px, 94vw);
+  max-inline-size: min(920px, 94vw);
+}
+
+.wm-cve-badge {
+  all: unset;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.18rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 600;
+  border: 1px solid currentColor;
+  background: rgb(255 255 255 / 4%);
+}
+
+.wm-cve-badge:hover {
+  background: rgb(255 255 255 / 10%);
+}
+
+.wm-row-menu > summary {
+  list-style: none;
+  padding-inline: 0.45rem;
+}
+
+.wm-row-menu > summary::-webkit-details-marker {
+  display: none;
+}
+
+.wm-pkg-filter-pills strong {
+  margin-inline-start: 0.25rem;
+  font-variant-numeric: tabular-nums;
 }
 
 dialog.wm-report-dialog > article {

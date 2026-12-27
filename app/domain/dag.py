@@ -4,8 +4,48 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 from app.domain.models import WorkUnit
+
+
+@dataclass(frozen=True, slots=True)
+class WorkUnitScope:
+    """Canonical repository and relative pathspec scope owned by a WorkUnit."""
+
+    repo: str
+    pathspecs: tuple[str, ...] = ()
+
+
+def scope_for_work_unit(wu: WorkUnit) -> WorkUnitScope:
+    """Derive the canonical `WorkUnitScope` for a WorkUnit."""
+    domain = (wu.domain or "").strip()
+    norm_scopes = [
+        norm for s in wu.file_scopes if (norm := normalize_file_scope(s, domain))
+    ]
+    if norm_scopes:
+        return WorkUnitScope(repo=domain, pathspecs=tuple(norm_scopes))
+    if domain == "packages":
+        clean_target = normalize_package_target(wu.target)
+        if clean_target:
+            return WorkUnitScope(repo="packages", pathspecs=(clean_target,))
+    return WorkUnitScope(repo=domain, pathspecs=())
+
+
+def scope_matches_path(scope: WorkUnitScope, rel_path: str) -> bool:
+    """Return True if repo-relative `rel_path` falls within `scope`."""
+    rel = str(rel_path or "").strip().replace("\\", "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    rel = rel.lstrip("/")
+    if not scope.pathspecs:
+        return True
+    return any(rel == p or rel.startswith(f"{p}/") for p in scope.pathspecs)
+
+
+def scopes_equal(a: WorkUnitScope, b: WorkUnitScope) -> bool:
+    """Return True if two `WorkUnitScope` values cover the same repo and pathspecs."""
+    return a.repo == b.repo and set(a.pathspecs) == set(b.pathspecs)
 
 
 def work_unit_key(wu: WorkUnit) -> str:

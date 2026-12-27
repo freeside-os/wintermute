@@ -1,42 +1,12 @@
-"""Domain models and deterministic version comparison for package upstream watch."""
+"""Domain models for package upstream watch."""
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
 from app.domain.models import utcnow_iso
-
-_PRERELEASE_RE = re.compile(
-    r"(?:^|[._+-])(alpha|beta|rc|pre|dev|snapshot|nightly|preview|a\d+|b\d+|rc\d+)(?:[._+\d-]|$)",
-    re.IGNORECASE,
-)
-_SEGMENT_RE = re.compile(r"(\d+|[A-Za-z]+)")
-_PREFIX_RE = re.compile(r"^(?:release[-_]?|rel[-_]?|version[-_]?|ver[-_]?|[rv]_?(?=\d))", re.IGNORECASE)
-_VALID_VERSION_RE = re.compile(r"^\d+(?:[._+-][0-9A-Za-z]+)*$")
-_NON_VERSION_LABELS = frozenset(
-    {
-        "master",
-        "main",
-        "latest",
-        "head",
-        "trunk",
-        "edge",
-        "nightly",
-        "canary",
-        "rolling",
-        "stable",
-        "current",
-        "default",
-        "tip",
-        "dev",
-        "snapshot",
-        "git",
-        "svn",
-    }
-)
 
 
 class PackageCheckStatus(StrEnum):
@@ -73,12 +43,14 @@ class PackageManifestInfo:
 
 @dataclass(frozen=True, slots=True)
 class UpstreamCheckResult:
-    """Result of querying an upstream source for a package's latest version."""
+    """Result returned by `fstools pkg check-updates --json` for a single package."""
 
     latest_version: str | None
     provider: str
     source_url: str = ""
     error_message: str = ""
+    status: str = ""
+    note: str = ""
 
 
 @dataclass(slots=True)
@@ -179,7 +151,7 @@ class PackageCveRecord:
 
 @dataclass(slots=True)
 class CveScanRun:
-    """Audit record for a Trivy SBOM CVE scan."""
+    """Audit record for a package CVE scan."""
 
     id: str
     trigger: str = "manual"
@@ -205,124 +177,3 @@ class CveScanRun:
             "high_count": self.high_count,
             "summary": self.summary,
         }
-
-
-def normalize_version(raw: str, package_name: str = "") -> str:
-    """Strip common tag/archive prefixes and normalize numeric separators."""
-    cleaned = (raw or "").strip()
-    if not cleaned:
-        return ""
-    if package_name:
-        pkg_lower = package_name.lower()
-        for sep in ("-", "_"):
-            prefix = f"{pkg_lower}{sep}"
-            if cleaned.lower().startswith(prefix):
-                rest = cleaned[len(prefix) :]
-                if rest and (rest[0].isdigit() or rest[0].lower() in {"v", "r"}):
-                    cleaned = rest
-                    break
-    cleaned = _PREFIX_RE.sub("", cleaned).strip()
-    # Normalize underscore-delimited numeric tags like 1_2_3 or 2_11_0 -> 1.2.3 / 2.11.0
-    if "_" in cleaned and re.fullmatch(r"\d+(?:_\d+)+", cleaned):
-        cleaned = cleaned.replace("_", ".")
-    return cleaned
-
-
-def is_valid_version(raw: str, package_name: str = "") -> bool:
-    """Return True only if `raw` normalizes to a real version starting with a digit."""
-    norm = normalize_version(raw, package_name=package_name)
-    if not norm:
-        return False
-    if norm.lower() in _NON_VERSION_LABELS:
-        return False
-    return bool(_VALID_VERSION_RE.match(norm))
-
-
-def is_prerelease(version: str) -> bool:
-    """Return True if a version string contains pre-release markers."""
-    cleaned = normalize_version(version)
-    if not cleaned:
-        return False
-    return bool(_PRERELEASE_RE.search(cleaned))
-
-
-def _prerelease_rank(token: str) -> tuple[int, str]:
-    low = token.lower()
-    if low.startswith(("dev", "snapshot", "nightly")):
-        return (0, low)
-    if low.startswith(("alpha", "a")):
-        return (1, low)
-    if low.startswith(("beta", "b")):
-        return (2, low)
-    if low.startswith(("pre", "preview")):
-        return (3, low)
-    if low.startswith("rc"):
-        return (4, low)
-    return (5, low)
-
-
-def parse_version_key(version: str, package_name: str = "") -> tuple[tuple[int, ...], int, tuple[tuple[int, int | str], ...]]:
-    """Convert a version string into a comparable sort key.
-
-    Format: `(numeric_parts, is_final_flag, prerelease_parts)` where `is_final_flag`
-    is `1` for stable releases and `0` for pre-releases so `1.0.0 > 1.0.0-rc1`.
-    Non-version strings (e.g. `master`, `latest`, `libbitset_2003_06_08`) return `((), 0, ())`.
-    """
-    norm = normalize_version(version, package_name=package_name)
-    if not is_valid_version(norm):
-        return ((), 0, ())
-
-    # Split numeric prefix from optional pre-release suffix
-    pre_match = _PRERELEASE_RE.search(norm)
-    if pre_match:
-        core = norm[: pre_match.start()]
-        suffix = norm[pre_match.start() :]
-        is_final = 0
-    else:
-        core = norm
-        suffix = ""
-        is_final = 1
-
-    nums: list[int] = []
-    for tok in _SEGMENT_RE.findall(core):
-        if tok.isdigit():
-            nums.append(int(tok))
-        elif len(tok) == 1 and nums:
-            # Trailing single patch letter like 3.0.1a
-            nums.append(ord(tok.lower()) - ord("a") + 1)
-
-    pre_parts: list[tuple[int, int | str]] = []
-    if suffix:
-        for tok in _SEGMENT_RE.findall(suffix):
-            if tok.isdigit():
-                pre_parts.append((1, int(tok)))
-            else:
-                rank, label = _prerelease_rank(tok)
-                pre_parts.append((0, rank))
-                pre_parts.append((0, label))
-
-    return (tuple(nums), is_final, tuple(pre_parts))
-
-
-def is_newer_version(
-    current: str,
-    candidate: str,
-    *,
-    package_name: str = "",
-    include_prereleases: bool = False,
-) -> bool:
-    """Return True if `candidate` is strictly newer than `current`."""
-    curr_norm = normalize_version(current, package_name=package_name)
-    cand_norm = normalize_version(candidate, package_name=package_name)
-    if not is_valid_version(curr_norm) or not is_valid_version(cand_norm):
-        return False
-    if not include_prereleases and is_prerelease(cand_norm) and not is_prerelease(curr_norm):
-        return False
-    curr_nums, curr_final, curr_pre = parse_version_key(curr_norm)
-    cand_nums, cand_final, cand_pre = parse_version_key(cand_norm)
-    if not curr_nums or not cand_nums:
-        return False
-    max_len = max(len(curr_nums), len(cand_nums))
-    curr_padded = curr_nums + (0,) * (max_len - len(curr_nums))
-    cand_padded = cand_nums + (0,) * (max_len - len(cand_nums))
-    return (cand_padded, cand_final, cand_pre) > (curr_padded, curr_final, curr_pre)

@@ -256,8 +256,18 @@ class PipelineConfig:
     domain_defaults: dict[str, str]
     domain_test_targets: dict[str, tuple[str, ...]]
     templates: dict[str, PipelineTemplate]
+    domain_verification_validators: dict[str, tuple[str, ...]] = field(default_factory=dict)
     review_gate: bool = True
     in_turn_orchestration: bool = True
+
+    def verification_validators_for(self, domain: str) -> list[str]:
+        """Return verification validators for `domain`, defaulting packages to static verify + build."""
+        configured = self.domain_verification_validators.get(domain)
+        if configured:
+            return list(configured)
+        if domain == "packages":
+            return ["utils pkg verify", "utils pkg resolve", "build"]
+        return list(self.domain_test_targets.get(domain, ()))
 
 
 @dataclass(frozen=True, slots=True)
@@ -438,17 +448,14 @@ class PackageUpgradeWatchConfig:
     max_concurrency: int = 6
     request_timeout_seconds: float = 12.0
     include_prereleases: bool = False
-    anitya_base_url: str = "https://release-monitoring.org"
     github_token_env: str = "GITHUB_TOKEN"
     auto_trigger: bool = False
-    overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
 class PackageCveWatchConfig:
     enabled: bool = True
     min_severity: str = "high"
-    trivy_bin: str = "trivy"
     auto_trigger_critical: bool = False
 
 
@@ -478,20 +485,12 @@ class PackageWatchConfig:
         return self.upgrade.include_prereleases
 
     @property
-    def anitya_base_url(self) -> str:
-        return self.upgrade.anitya_base_url
-
-    @property
     def github_token_env(self) -> str:
         return self.upgrade.github_token_env
 
     @property
     def auto_trigger_upgrades(self) -> bool:
         return self.upgrade.auto_trigger
-
-    @property
-    def overrides(self) -> dict[str, dict[str, Any]]:
-        return self.upgrade.overrides
 
     @property
     def cve_enabled(self) -> bool:
@@ -504,10 +503,6 @@ class PackageWatchConfig:
     @property
     def cve_min_severity(self) -> str:
         return self.cve.min_severity
-
-    @property
-    def trivy_bin(self) -> str:
-        return self.cve.trivy_bin
 
     @property
     def auto_trigger_critical_cves(self) -> bool:
@@ -871,6 +866,9 @@ def load_config(
         default_template=str(pipe_raw.get("default_template", "standard_change")),
         domain_defaults=dict(pipe_raw.get("domain_defaults", {})),
         domain_test_targets={k: tuple(v) for k, v in pipe_raw.get("domain_test_targets", {}).items()},
+        domain_verification_validators={
+            k: tuple(v) for k, v in pipe_raw.get("domain_verification_validators", {}).items()
+        },
         templates=templates,
         review_gate=bool(pipe_raw.get("review_gate", True)),
         in_turn_orchestration=bool(pipe_raw.get("in_turn_orchestration", True)),
@@ -1053,13 +1051,6 @@ def load_config(
         "ignored_packages",
         ("base-files", "base-initramfs", "fstools", "fspack.py"),
     )
-    raw_overrides = pw_upgrade_raw.get("overrides", pw_raw.get("overrides", {}))
-    pw_overrides: dict[str, dict[str, Any]] = {}
-    if isinstance(raw_overrides, dict):
-        for pkg_key, entry in raw_overrides.items():
-            pkg_name = str(pkg_key).strip()
-            if pkg_name and isinstance(entry, dict):
-                pw_overrides[pkg_name] = dict(entry)
     upgrade_cfg = PackageUpgradeWatchConfig(
         enabled=bool(pw_upgrade_raw.get("enabled", True)),
         max_concurrency=max(
@@ -1076,11 +1067,6 @@ def load_config(
         include_prereleases=bool(
             pw_upgrade_raw.get("include_prereleases", pw_raw.get("include_prereleases", False))
         ),
-        anitya_base_url=str(
-            pw_upgrade_raw.get(
-                "anitya_base_url", pw_raw.get("anitya_base_url", "https://release-monitoring.org")
-            )
-        ).rstrip("/"),
         github_token_env=str(
             pw_upgrade_raw.get("github_token_env", pw_raw.get("github_token_env", "GITHUB_TOKEN"))
         ).strip()
@@ -1088,7 +1074,6 @@ def load_config(
         auto_trigger=bool(
             pw_upgrade_raw.get("auto_trigger", pw_raw.get("auto_trigger_upgrades", False))
         ),
-        overrides=pw_overrides,
     )
     cve_cfg = PackageCveWatchConfig(
         enabled=bool(pw_cve_raw.get("enabled", pw_raw.get("cve_enabled", True))),
@@ -1098,8 +1083,6 @@ def load_config(
         .strip()
         .lower()
         or "high",
-        trivy_bin=str(pw_cve_raw.get("trivy_bin", pw_raw.get("trivy_bin", "trivy"))).strip()
-        or "trivy",
         auto_trigger_critical=bool(
             pw_cve_raw.get(
                 "auto_trigger_critical", pw_raw.get("auto_trigger_critical_cves", False)

@@ -4,29 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
-import os
-import shutil
-import tomllib
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from app.adapters.outbound._subprocess import run_subprocess
+from app.adapters.outbound._fstools import run_fstools_json
+from app.adapters.outbound.fstools_cve_scanner import FstoolsCveScannerAdapter
+from app.adapters.outbound.fstools_update_checker import FstoolsUpdateCheckerAdapter
 from app.adapters.outbound.sqlite_storage import SQLiteStorageAdapter
-from app.adapters.outbound.trivy_cve_scanner import TrivyCveScannerAdapter
-from app.adapters.outbound.upstream_checker import UpstreamCheckerAdapter
 from app.application.event_bus import EventBus
 from app.application.scheduler import SessionScheduler
-from app.application.workspace_service import (
-    _pkg_modified_iso,
-    _resolve_packages_output_dir,
-    _resolve_packages_src_dir,
-    _scan_built_tarballs_sync,
-)
 from app.bootstrap.config import WintermuteConfig
 from app.domain.models import Task, TaskStatus, new_id, utcnow_iso
 from app.domain.package_watch import (
@@ -37,9 +27,6 @@ from app.domain.package_watch import (
     PackageManifestInfo,
     PackageUpdateRecord,
     PackageWatchRun,
-    is_newer_version,
-    is_valid_version,
-    normalize_version,
 )
 
 logger = logging.getLogger(__name__)
@@ -64,89 +51,41 @@ _ACTIVE_TASK_STATUSES = frozenset(
 )
 
 
-def _scan_manifests_sync(workspace_root: Path) -> list[PackageManifestInfo]:
-    src_dir = _resolve_packages_src_dir(workspace_root)
-    if not src_dir.is_dir():
-        return []
+def _inventory_to_manifests(inventory: dict[str, Any]) -> list[PackageManifestInfo]:
     manifests: list[PackageManifestInfo] = []
-    for pkg_dir in sorted(src_dir.iterdir(), key=lambda p: p.name):
-        if not pkg_dir.is_dir():
+    for item in inventory.get("packages", []) or []:
+        if not isinstance(item, dict):
             continue
-        manifest_path = pkg_dir / "package.manifest"
-        if not manifest_path.is_file():
+        name = str(item.get("name") or "").strip()
+        if not name:
             continue
-        try:
-            raw = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, tomllib.TOMLDecodeError):
-            continue
-        pkg_meta = raw.get("package", {})
-        if not isinstance(pkg_meta, dict):
-            continue
-        name = str(pkg_meta.get("name") or pkg_dir.name).strip()
-        version = str(pkg_meta.get("version") or "").strip()
-        group = str(pkg_meta.get("group") or "").strip()
-        description = str(pkg_meta.get("description") or "").strip()
-
-        urls: list[str] = []
-        raw_sources = raw.get("sources")
-        if isinstance(raw_sources, list):
-            for item in raw_sources:
-                if isinstance(item, dict) and item.get("url"):
-                    urls.append(str(item["url"]).strip())
-        build_table = raw.get("build", {})
-        if isinstance(build_table, dict) and isinstance(build_table.get("sources"), list):
-            for item in build_table["sources"]:
-                if isinstance(item, dict) and item.get("url"):
-                    urls.append(str(item["url"]).strip())
-
-        upstream_cfg = raw.get("upstream", {})
-        if not isinstance(upstream_cfg, dict):
-            upstream_cfg = {}
-
+        raw_urls = item.get("source_urls") or []
+        source_urls = tuple(str(u).strip() for u in raw_urls if str(u).strip())
+        up_cfg = item.get("upstream")
         manifests.append(
             PackageManifestInfo(
                 name=name,
-                version=version,
-                group=group,
-                description=description,
-                source_urls=tuple(urls),
-                upstream_config=dict(upstream_cfg),
+                version=str(item.get("version") or item.get("manifest_version") or "").strip(),
+                group=str(item.get("group") or "").strip(),
+                description=str(item.get("description") or "").strip(),
+                source_urls=source_urls,
+                upstream_config=dict(up_cfg) if isinstance(up_cfg, dict) else {},
             )
         )
     return manifests
 
 
+async def _load_package_inventory(workspace_root: Path) -> dict[str, Any]:
+    """Query `fstools pkg list --json` for manifest + built tarball metadata."""
+    return await run_fstools_json(workspace_root, ["pkg", "list", "--json"], timeout=30.0)
+
+
 async def _default_build_status_provider(workspace_root: Path) -> dict[str, Any] | None:
     """Query `fstools status --json` for deterministic package, sandbox, and live ISO freshness."""
-    packages_dir = _resolve_packages_src_dir(workspace_root)
-    output_dir = _resolve_packages_output_dir(workspace_root)
-    build_dir = output_dir.parent
-
-    fstools_bin = workspace_root / "build" / "fstools"
-    fstools_dir = workspace_root / "fstools"
-    if fstools_bin.is_file() and os.access(fstools_bin, os.X_OK):
-        cmd = [str(fstools_bin), "status", "--json"]
-    elif shutil.which("uv") and fstools_dir.is_dir():
-        cmd = ["uv", "run", "--directory", str(fstools_dir), "fstools", "status", "--json"]
-    elif shutil.which("fstools"):
-        cmd = ["fstools", "status", "--json"]
-    else:
-        return None
-
-    env = dict(os.environ)
-    env["FSTOOLS_PACKAGES_DIR"] = str(packages_dir)
-    env["FSTOOLS_BUILD_DIR"] = str(build_dir)
-    env["FSTOOLS_OUTPUT_DIR"] = str(output_dir)
-
-    rc, out, err = await run_subprocess(cmd, cwd=workspace_root, env=env, timeout=15.0)
-    if rc != 0:
-        logger.debug("fstools status --json exited %s: %s", rc, err.strip())
-        return None
     try:
-        parsed = json.loads(out)
-        return parsed if isinstance(parsed, dict) else None
-    except json.JSONDecodeError as exc:
-        logger.debug("Failed to parse fstools status --json output: %s", exc)
+        return await run_fstools_json(workspace_root, ["status", "--json"], timeout=15.0)
+    except Exception as exc:
+        logger.debug("fstools status --json failed: %s", exc)
         return None
 
 
@@ -156,10 +95,10 @@ class PackageWatchService:
 
     config: WintermuteConfig
     storage: SQLiteStorageAdapter
-    upstream_checker: UpstreamCheckerAdapter
+    update_checker: FstoolsUpdateCheckerAdapter
     scheduler: SessionScheduler
     event_bus: EventBus
-    cve_scanner: TrivyCveScannerAdapter | None = None
+    cve_scanner: FstoolsCveScannerAdapter | None = None
     build_status_provider: BuildStatusProvider | None = None
     _run_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     _cve_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
@@ -189,8 +128,11 @@ class PackageWatchService:
     def active_cve_run_id(self) -> str | None:
         return self._active_cve_run_id
 
-    def scan_manifests(self) -> list[PackageManifestInfo]:
-        return _scan_manifests_sync(self.config.workspace.workspace_root)
+    async def load_inventory(self) -> dict[str, Any]:
+        return await _load_package_inventory(self.config.workspace.workspace_root)
+
+    async def scan_manifests(self) -> list[PackageManifestInfo]:
+        return _inventory_to_manifests(await self.load_inventory())
 
     def _is_package_ignored_by_config(self, pkg: PackageManifestInfo) -> bool:
         if pkg.name in self.config.package_watch.ignored_packages:
@@ -213,7 +155,7 @@ class PackageWatchService:
     ) -> PackageWatchRun:
         """Execute a deterministic upstream check sweep across all (or selected) packages."""
         async with self._run_lock:
-            all_manifests = self.scan_manifests()
+            all_manifests = await self.scan_manifests()
             if packages:
                 wanted = {p.strip() for p in packages if p.strip()}
                 targets = [m for m in all_manifests if m.name in wanted]
@@ -235,107 +177,174 @@ class PackageWatchService:
                 {"run_id": run.id, "trigger": trigger, "total_packages": run.total_packages},
             )
 
-            sem = asyncio.Semaphore(max(1, self.config.package_watch.max_concurrency))
-            include_pre = self.config.package_watch.include_prereleases
             to_auto_trigger: list[PackageUpdateRecord] = []
 
-            async def _check_one(pkg: PackageManifestInfo) -> PackageUpdateRecord:
+            async def _persist_ignored(pkg: PackageManifestInfo) -> PackageUpdateRecord:
                 now = utcnow_iso()
                 existing = await self.storage.get_package_update(pkg.name)
+                rec = PackageUpdateRecord(
+                    package_name=pkg.name,
+                    group_name=pkg.group,
+                    current_version=pkg.version,
+                    latest_version=existing.latest_version if existing else None,
+                    status=PackageCheckStatus.IGNORED,
+                    provider="config",
+                    source_url=existing.source_url if existing else "",
+                    ignored_version=existing.ignored_version if existing else None,
+                    session_id=None,
+                    checked_at=now,
+                    updated_at=now,
+                )
+                await self.storage.upsert_package_update(rec)
+                return rec
 
-                if self._is_package_ignored_by_config(pkg):
-                    rec = PackageUpdateRecord(
-                        package_name=pkg.name,
-                        group_name=pkg.group,
-                        current_version=pkg.version,
-                        latest_version=existing.latest_version if existing else None,
-                        status=PackageCheckStatus.IGNORED,
-                        provider="config",
-                        source_url=existing.source_url if existing else "",
-                        ignored_version=existing.ignored_version if existing else None,
-                        session_id=None,
-                        checked_at=now,
-                        updated_at=now,
+            try:
+                ignored_targets: list[PackageManifestInfo] = []
+                active_targets: list[PackageManifestInfo] = []
+                for pkg in targets:
+                    if self._is_package_ignored_by_config(pkg):
+                        ignored_targets.append(pkg)
+                    else:
+                        active_targets.append(pkg)
+
+                results: list[PackageUpdateRecord] = []
+                for pkg in ignored_targets:
+                    results.append(await _persist_ignored(pkg))
+
+                check_results = (
+                    await self.update_checker.check_packages(
+                        [p.name for p in active_targets] if packages else None
                     )
-                    await self.storage.upsert_package_update(rec)
-                    return rec
+                    if active_targets
+                    else {}
+                )
 
-                async with sem:
-                    res = await self.upstream_checker.check_package(pkg)
+                for pkg in active_targets:
+                    now = utcnow_iso()
+                    existing = await self.storage.get_package_update(pkg.name)
+                    session_id = existing.session_id if existing else None
+                    ignored_version = existing.ignored_version if existing else None
+                    res = check_results.get(pkg.name)
 
-                session_id = existing.session_id if existing else None
-                ignored_version = existing.ignored_version if existing else None
-                latest = res.latest_version
+                    if res is None:
+                        rec = PackageUpdateRecord(
+                            package_name=pkg.name,
+                            group_name=pkg.group,
+                            current_version=pkg.version,
+                            latest_version=existing.latest_version if existing else None,
+                            status=PackageCheckStatus.UNKNOWN,
+                            provider="",
+                            source_url=pkg.source_urls[0] if pkg.source_urls else "",
+                            error_message="",
+                            ignored_version=ignored_version,
+                            session_id=session_id,
+                            checked_at=now,
+                            updated_at=now,
+                        )
+                        await self.storage.upsert_package_update(rec)
+                        results.append(rec)
+                        continue
 
-                if res.error_message and not latest:
+                    if res.status == "ignored":
+                        rec = await _persist_ignored(pkg)
+                        results.append(rec)
+                        continue
+
+                    if res.status == "local":
+                        rec = PackageUpdateRecord(
+                            package_name=pkg.name,
+                            group_name=pkg.group,
+                            current_version=pkg.version,
+                            latest_version=None,
+                            status=PackageCheckStatus.IGNORED,
+                            provider="local",
+                            source_url="",
+                            error_message="",
+                            ignored_version=None,
+                            session_id=None,
+                            checked_at=now,
+                            updated_at=now,
+                        )
+                        await self.storage.upsert_package_update(rec)
+                        results.append(rec)
+                        continue
+
+                    latest = res.latest_version
+                    if res.status == "error" or (res.error_message and not latest):
+                        rec = PackageUpdateRecord(
+                            package_name=pkg.name,
+                            group_name=pkg.group,
+                            current_version=pkg.version,
+                            latest_version=existing.latest_version if existing else None,
+                            status=PackageCheckStatus.ERROR,
+                            provider=res.provider or "error",
+                            source_url=res.source_url,
+                            error_message=res.error_message or res.note,
+                            ignored_version=ignored_version,
+                            session_id=session_id,
+                            checked_at=now,
+                            updated_at=now,
+                        )
+                        await self.storage.upsert_package_update(rec)
+                        results.append(rec)
+                        continue
+
+                    if res.status == "unknown" or not latest:
+                        rec = PackageUpdateRecord(
+                            package_name=pkg.name,
+                            group_name=pkg.group,
+                            current_version=pkg.version,
+                            latest_version=None,
+                            status=PackageCheckStatus.UNKNOWN,
+                            provider=res.provider,
+                            source_url=res.source_url,
+                            error_message="",
+                            ignored_version=ignored_version,
+                            session_id=None,
+                            checked_at=now,
+                            updated_at=now,
+                        )
+                        await self.storage.upsert_package_update(rec)
+                        results.append(rec)
+                        continue
+
+                    if res.status != "outdated":
+                        status = PackageCheckStatus.UP_TO_DATE
+                        session_id = None
+                        ignored_version = None
+                    elif ignored_version and ignored_version == latest:
+                        status = PackageCheckStatus.IGNORED
+                    else:
+                        if ignored_version and ignored_version != latest:
+                            ignored_version = None
+                        if await self._is_session_active(session_id):
+                            status = PackageCheckStatus.SESSION_LAUNCHED
+                        else:
+                            session_id = None
+                            status = PackageCheckStatus.UPDATE_AVAILABLE
+
                     rec = PackageUpdateRecord(
                         package_name=pkg.name,
                         group_name=pkg.group,
                         current_version=pkg.version,
-                        latest_version=existing.latest_version if existing else None,
-                        status=PackageCheckStatus.ERROR,
+                        latest_version=latest,
+                        status=status,
                         provider=res.provider,
                         source_url=res.source_url,
-                        error_message=res.error_message,
+                        error_message="",
                         ignored_version=ignored_version,
                         session_id=session_id,
                         checked_at=now,
                         updated_at=now,
                     )
                     await self.storage.upsert_package_update(rec)
-                    return rec
+                    if (
+                        status == PackageCheckStatus.UPDATE_AVAILABLE
+                        and self.config.package_watch.auto_trigger_upgrades
+                    ):
+                        to_auto_trigger.append(rec)
+                    results.append(rec)
 
-                newer = bool(
-                    latest
-                    and is_newer_version(
-                        pkg.version,
-                        latest,
-                        package_name=pkg.name,
-                        include_prereleases=include_pre,
-                    )
-                )
-
-                if not newer:
-                    # Manifest caught up or already latest
-                    status = PackageCheckStatus.UP_TO_DATE
-                    session_id = None
-                    ignored_version = None
-                elif ignored_version and ignored_version == latest:
-                    status = PackageCheckStatus.IGNORED
-                else:
-                    # Newer version appeared beyond ignored_version, or not ignored
-                    if ignored_version and ignored_version != latest:
-                        ignored_version = None
-                    if await self._is_session_active(session_id):
-                        status = PackageCheckStatus.SESSION_LAUNCHED
-                    else:
-                        session_id = None
-                        status = PackageCheckStatus.UPDATE_AVAILABLE
-
-                rec = PackageUpdateRecord(
-                    package_name=pkg.name,
-                    group_name=pkg.group,
-                    current_version=pkg.version,
-                    latest_version=latest,
-                    status=status,
-                    provider=res.provider,
-                    source_url=res.source_url,
-                    error_message="",
-                    ignored_version=ignored_version,
-                    session_id=session_id,
-                    checked_at=now,
-                    updated_at=now,
-                )
-                await self.storage.upsert_package_update(rec)
-                if (
-                    status == PackageCheckStatus.UPDATE_AVAILABLE
-                    and self.config.package_watch.auto_trigger_upgrades
-                ):
-                    to_auto_trigger.append(rec)
-                return rec
-
-            try:
-                results = await asyncio.gather(*(_check_one(pkg) for pkg in targets))
                 checked_count = len(results)
                 updates_available = sum(
                     1 for r in results if r.status == PackageCheckStatus.UPDATE_AVAILABLE
@@ -446,7 +455,7 @@ class PackageWatchService:
         mode: str = "multi",
     ) -> Task:
         """Create and enqueue a Wintermute session to upgrade `package_name`."""
-        manifests = {m.name: m for m in self.scan_manifests()}
+        manifests = {m.name: m for m in await self.scan_manifests()}
         manifest = manifests.get(package_name)
         stored = await self.storage.get_package_update(package_name)
 
@@ -463,8 +472,8 @@ class PackageWatchService:
             or (stored.latest_version if stored is not None else "")
             or ""
         )
-        resolved_target = normalize_version(raw_target, package_name=package_name)
-        if not is_valid_version(resolved_target):
+        resolved_target = raw_target.strip()
+        if not resolved_target or not any(ch.isdigit() for ch in resolved_target):
             raise ValueError(
                 f"Cannot trigger upgrade for {package_name}: no valid target version (got {raw_target!r})."
             )
@@ -546,7 +555,7 @@ class PackageWatchService:
 
     async def toggle_ignore(self, package_name: str) -> PackageUpdateRecord:
         """Toggle ignore state for a package's currently detected upstream version."""
-        manifests = {m.name: m for m in self.scan_manifests()}
+        manifests = {m.name: m for m in await self.scan_manifests()}
         manifest = manifests.get(package_name)
         stored = await self.storage.get_package_update(package_name)
         if manifest is None and stored is None:
@@ -581,6 +590,7 @@ class PackageWatchService:
     async def get_dashboard_data(
         self,
         *,
+        view: str | None = None,
         status: str | None = None,
         build_status: str | None = None,
         group: str | None = None,
@@ -588,19 +598,25 @@ class PackageWatchService:
     ) -> dict[str, Any]:
         """Merge live package manifests, local build state, and stored upstream check state."""
         ws_root = self.config.workspace.workspace_root
-        src_dir = _resolve_packages_src_dir(ws_root)
-        out_dir = _resolve_packages_output_dir(ws_root)
-
-        def _scan_local() -> tuple[list[PackageManifestInfo], dict[str, dict[str, Any]], dict[str, str]]:
-            manifests_local = self.scan_manifests()
-            built_local = _scan_built_tarballs_sync(out_dir)
-            modified_local: dict[str, str] = {}
-            for m in manifests_local:
-                pkg_dir = src_dir / m.name
-                modified_local[m.name] = _pkg_modified_iso(pkg_dir, pkg_dir / "package.manifest")
-            return manifests_local, built_local, modified_local
-
-        manifests, built_map, modified_map = await asyncio.to_thread(_scan_local)
+        inventory = await self.load_inventory()
+        inv_items = {
+            str(p.get("name")): p
+            for p in (inventory.get("packages", []) or [])
+            if isinstance(p, dict) and p.get("name")
+        }
+        manifests = _inventory_to_manifests(inventory)
+        built_map: dict[str, dict[str, Any]] = {}
+        modified_map: dict[str, str] = {}
+        for name, item in inv_items.items():
+            modified_map[name] = str(item.get("modified_at") or "")
+            if item.get("built"):
+                built_map[name] = {
+                    "version": item.get("built_version"),
+                    "release": item.get("built_release"),
+                    "filename": item.get("built_filename"),
+                    "size_bytes": item.get("built_size_bytes", 0),
+                    "built_at": item.get("built_at", ""),
+                }
         provider = self.build_status_provider or _default_build_status_provider
         try:
             fstools_status = await provider(ws_root)
@@ -630,9 +646,13 @@ class PackageWatchService:
                 c.last_seen_at = utcnow_iso()
                 await self.storage.upsert_package_cve(c)
         open_cves = [c for c in all_cves if c.status in {CveStatus.OPEN, CveStatus.SESSION_LAUNCHED}]
-        cves_by_pkg: dict[str, int] = {}
+        _cve_sev_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+        cves_list_by_pkg: dict[str, list[PackageCveRecord]] = {}
         for c in open_cves:
-            cves_by_pkg[c.package_name] = cves_by_pkg.get(c.package_name, 0) + 1
+            cves_list_by_pkg.setdefault(c.package_name, []).append(c)
+        for pkg_cves in cves_list_by_pkg.values():
+            pkg_cves.sort(key=lambda c: (_cve_sev_order.get(c.severity.upper(), 9), c.cve_id))
+        cves_by_pkg = {k: len(v) for k, v in cves_list_by_pkg.items()}
         recent_cve_runs = await self.storage.list_cve_scan_runs(limit=5)
         latest_cve_run = recent_cve_runs[0] if recent_cve_runs else None
 
@@ -640,6 +660,9 @@ class PackageWatchService:
         merged: list[dict[str, Any]] = []
         counts = {
             "total": 0,
+            "attention": 0,
+            "vulnerable": 0,
+            "needs_build": 0,
             "update_available": 0,
             "up_to_date": 0,
             "session_launched": 0,
@@ -692,48 +715,39 @@ class PackageWatchService:
 
             rec = stored_map.get(m.name)
             if rec is not None:
-                include_pre = self.config.package_watch.include_prereleases
                 reconciled = False
+                manifest_caught_up = bool(rec.latest_version and m.version == rec.latest_version)
+                manifest_changed = bool(rec.current_version and m.version != rec.current_version)
                 if rec.status == PackageCheckStatus.SESSION_LAUNCHED and not await self._is_session_active(
                     rec.session_id
                 ):
                     rec.session_id = None
-                    if rec.latest_version and is_newer_version(
-                        m.version,
-                        rec.latest_version,
-                        package_name=m.name,
-                        include_prereleases=include_pre,
-                    ):
+                    if manifest_caught_up:
+                        rec.status = PackageCheckStatus.UP_TO_DATE
+                    elif rec.latest_version and not manifest_changed:
                         rec.status = PackageCheckStatus.UPDATE_AVAILABLE
-                    elif rec.latest_version and is_valid_version(
-                        rec.latest_version, package_name=m.name
-                    ):
-                        rec.status = PackageCheckStatus.UP_TO_DATE
-                    else:
-                        rec.latest_version = None
+                    elif manifest_changed:
                         rec.status = PackageCheckStatus.UNKNOWN
+                    else:
+                        rec.status = PackageCheckStatus.UP_TO_DATE
                     reconciled = True
-                elif rec.status == PackageCheckStatus.UPDATE_AVAILABLE and not (
-                    rec.latest_version
-                    and is_newer_version(
-                        m.version,
-                        rec.latest_version,
-                        package_name=m.name,
-                        include_prereleases=include_pre,
-                    )
-                ):
-                    if rec.latest_version and is_valid_version(
-                        rec.latest_version, package_name=m.name
-                    ):
-                        rec.status = PackageCheckStatus.UP_TO_DATE
-                    else:
-                        rec.latest_version = None
-                        rec.status = PackageCheckStatus.UNKNOWN
+                elif rec.status == PackageCheckStatus.UPDATE_AVAILABLE and manifest_caught_up:
+                    rec.status = PackageCheckStatus.UP_TO_DATE
+                    reconciled = True
+                elif rec.status == PackageCheckStatus.UPDATE_AVAILABLE and manifest_changed:
+                    rec.status = PackageCheckStatus.UNKNOWN
                     reconciled = True
                 if reconciled:
                     rec.updated_at = utcnow_iso()
                     await self.storage.upsert_package_update(rec)
 
+                pkg_cves = cves_list_by_pkg.get(m.name, [])
+                cve_preview = "; ".join(
+                    f"{c.cve_id} ({c.severity}{f', fix {c.fixed_version}' if c.fixed_version else ''})"
+                    for c in pkg_cves[:3]
+                )
+                if len(pkg_cves) > 3:
+                    cve_preview += f" (+{len(pkg_cves) - 3} more)"
                 row_status = str(rec.status)
                 row = {
                     "package_name": m.name,
@@ -749,10 +763,19 @@ class PackageWatchService:
                     "session_id": rec.session_id,
                     "checked_at": rec.checked_at,
                     "updated_at": rec.updated_at,
-                    "cve_count": cves_by_pkg.get(m.name, 0),
+                    "cve_count": len(pkg_cves),
+                    "cve_max_severity": pkg_cves[0].severity.upper() if pkg_cves else "",
+                    "cve_preview": cve_preview,
                     **build_fields,
                 }
             else:
+                pkg_cves = cves_list_by_pkg.get(m.name, [])
+                cve_preview = "; ".join(
+                    f"{c.cve_id} ({c.severity}{f', fix {c.fixed_version}' if c.fixed_version else ''})"
+                    for c in pkg_cves[:3]
+                )
+                if len(pkg_cves) > 3:
+                    cve_preview += f" (+{len(pkg_cves) - 3} more)"
                 row_status = (
                     PackageCheckStatus.IGNORED.value
                     if self._is_package_ignored_by_config(m)
@@ -772,17 +795,52 @@ class PackageWatchService:
                     "session_id": None,
                     "checked_at": "",
                     "updated_at": "",
-                    "cve_count": cves_by_pkg.get(m.name, 0),
+                    "cve_count": len(pkg_cves),
+                    "cve_max_severity": pkg_cves[0].severity.upper() if pkg_cves else "",
+                    "cve_preview": cve_preview,
                     **build_fields,
                 }
 
             counts["total"] += 1
             if row_status in counts:
                 counts[row_status] += 1
+            if row["cve_count"] > 0:
+                counts["vulnerable"] += 1
+            if row["build_status"] in {"stale", "outdated", "not_built"}:
+                counts["needs_build"] += 1
+            if row["cve_count"] > 0 or row_status in {
+                PackageCheckStatus.UPDATE_AVAILABLE.value,
+                PackageCheckStatus.SESSION_LAUNCHED.value,
+                PackageCheckStatus.ERROR.value,
+            }:
+                counts["attention"] += 1
             merged.append(row)
 
         # Apply filters after computing global summary counts
         filtered = merged
+        want_view = (view or "").strip().lower()
+        if want_view == "attention":
+            filtered = [
+                r
+                for r in filtered
+                if r["cve_count"] > 0
+                or r["status"] in {"update_available", "session_launched", "error"}
+            ]
+        elif want_view == "updates":
+            filtered = [
+                r for r in filtered if r["status"] in {"update_available", "session_launched"}
+            ]
+        elif want_view == "cves":
+            filtered = [r for r in filtered if r["cve_count"] > 0]
+        elif want_view == "stale":
+            filtered = [
+                r for r in filtered if r["build_status"] in {"stale", "outdated", "not_built"}
+            ]
+        elif want_view == "errors":
+            filtered = [r for r in filtered if r["status"] == "error"]
+        elif want_view == "ignored":
+            filtered = [r for r in filtered if r["status"] == "ignored"]
+
         if status:
             want_status = status.strip().lower()
             filtered = [r for r in filtered if r["status"] == want_status]
@@ -812,7 +870,14 @@ class PackageWatchService:
             PackageCheckStatus.UP_TO_DATE: 4,
             PackageCheckStatus.IGNORED: 5,
         }
-        filtered.sort(key=lambda r: (priority.get(r["status"], 9), r["package_name"]))
+        filtered.sort(
+            key=lambda r: (
+                0 if r["cve_count"] > 0 else 1,
+                _cve_sev_order.get(r["cve_max_severity"], 9),
+                priority.get(r["status"], 9),
+                r["package_name"],
+            )
+        )
 
         build_artifacts: dict[str, Any] | None = None
         if isinstance(fstools_status, dict):
@@ -851,9 +916,9 @@ class PackageWatchService:
         }
 
     async def run_cve_scan(self, *, trigger: str = "manual") -> CveScanRun:
-        """Run `fstools pkg sbom` + `trivy sbom` and persist CVE findings."""
+        """Run `fstools pkg audit --json` and persist CVE findings."""
         if self.cve_scanner is None:
-            raise RuntimeError("TrivyCveScannerAdapter is not configured.")
+            raise RuntimeError("FstoolsCveScannerAdapter is not configured.")
         async with self._cve_lock:
             now = utcnow_iso()
             run = CveScanRun(
@@ -930,7 +995,7 @@ class PackageWatchService:
                 self._active_cve_run_id = None
 
     def start_cve_scan_in_background(self, *, trigger: str = "manual") -> bool:
-        """Schedule a non-blocking Trivy CVE scan if one is not already running."""
+        """Schedule a non-blocking CVE scan if one is not already running."""
         if self.is_cve_running or self.cve_scanner is None:
             return False
 

@@ -65,8 +65,12 @@ def _init_git_repo(repo_dir: Path) -> None:
 def _seed_workspace(tmp_path: Path) -> None:
     (tmp_path / ".wintermute").mkdir(parents=True, exist_ok=True)
     (tmp_path / ".gitignore").write_text(".wintermute/\nbuild/\npackages/\n", encoding="utf-8")
+    (tmp_path / "freeside.toml").write_text(
+        '[workspace]\norg = "freeside-os"\n\n[repos.packages]\npath = "packages"\nkind = "packages"\n',
+        encoding="utf-8",
+    )
     _init_git_repo(tmp_path)
-    subprocess.run(["git", "add", ".gitignore"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "add", ".gitignore", "freeside.toml"], cwd=tmp_path, check=True, capture_output=True)
     subprocess.run(
         ["git", "commit", "--no-gpg-sign", "-m", "gitignore"],
         cwd=tmp_path,

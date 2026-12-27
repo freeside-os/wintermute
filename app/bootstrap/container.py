@@ -14,12 +14,14 @@ from app.adapters.outbound.rig_synthesizer import (
     SchemaProvider,
 )
 from app.adapters.outbound.sqlite_storage import SQLiteStorageAdapter
-from app.adapters.outbound.trivy_cve_scanner import (
-    SbomGenerator,
-    TrivyCveScannerAdapter,
-    TrivyRunner,
+from app.adapters.outbound.fstools_cve_scanner import (
+    CveAuditRunner,
+    FstoolsCveScannerAdapter,
 )
-from app.adapters.outbound.upstream_checker import HttpGetter, UpstreamCheckerAdapter
+from app.adapters.outbound.fstools_update_checker import (
+    FstoolsUpdateCheckerAdapter,
+    UpdateCheckRunner,
+)
 from app.adapters.outbound.worktree_manager import WorktreeManagerAdapter
 from app.application.cost_service import CostController
 from app.application.event_bus import EventBus
@@ -52,8 +54,8 @@ class AppContainer:
     event_bus: EventBus
     scheduler: SessionScheduler
     workspace_service: WorkspaceService
-    upstream_checker: UpstreamCheckerAdapter | None = None
-    cve_scanner: TrivyCveScannerAdapter | None = None
+    update_checker: FstoolsUpdateCheckerAdapter | None = None
+    cve_scanner: FstoolsCveScannerAdapter | None = None
     package_watch: PackageWatchService | None = None
     pr_watch: PRWatchService | None = None
     network_client: NetworkEgressClient | None = None
@@ -92,9 +94,8 @@ def build_container(
     command_runner: CommandRunner | None = None,
     dump_provider: SchemaProvider | None = None,
     feed_fetcher: FeedFetcher | None = None,
-    upstream_http_getter: HttpGetter | None = None,
-    sbom_generator: SbomGenerator | None = None,
-    trivy_runner: TrivyRunner | None = None,
+    update_check_runner: UpdateCheckRunner | None = None,
+    cve_audit_runner: CveAuditRunner | None = None,
     build_status_provider: BuildStatusProvider | None = None,
 ) -> AppContainer:
     """Build and wire an AppContainer from config and optional test doubles."""
@@ -177,19 +178,18 @@ def build_container(
         just_tools=just_tools,
         command_runner=command_runner,
     )
-    upstream_checker = UpstreamCheckerAdapter(
+    update_checker = FstoolsUpdateCheckerAdapter(
         config=resolved_config,
-        http_getter=upstream_http_getter,
+        runner=update_check_runner,
     )
-    cve_scanner = TrivyCveScannerAdapter(
+    cve_scanner = FstoolsCveScannerAdapter(
         config=resolved_config,
-        sbom_generator=sbom_generator,
-        trivy_runner=trivy_runner,
+        runner=cve_audit_runner,
     )
     package_watch = PackageWatchService(
         config=resolved_config,
         storage=storage,
-        upstream_checker=upstream_checker,
+        update_checker=update_checker,
         scheduler=scheduler,
         event_bus=event_bus,
         cve_scanner=cve_scanner,
@@ -216,7 +216,7 @@ def build_container(
         event_bus=event_bus,
         scheduler=scheduler,
         workspace_service=workspace_service,
-        upstream_checker=upstream_checker,
+        update_checker=update_checker,
         cve_scanner=cve_scanner,
         package_watch=package_watch,
         pr_watch=pr_watch,
