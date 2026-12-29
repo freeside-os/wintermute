@@ -644,7 +644,7 @@ class RigToolSynthesizer(WorkspaceToolProviderPort):
         return rc == 0, combined
 
     def _matches_domain(self, spec: WorkspaceToolSpec, domain: str | None) -> bool:
-        if spec.module in {"git", "status", "plan", "lint", "test", "ci"}:
+        if spec.module in {"diff", "pull", "tag", "status", "plan", "lint", "test", "ci"}:
             return True
         if not domain:
             return True

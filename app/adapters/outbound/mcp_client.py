@@ -13,7 +13,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 # 64 MiB line buffer cap for stdio JSON-RPC frames (Python's default is 64 KiB,
-# which breaks on large tool outputs like `rig git diff` or build logs).
+# which breaks on large tool outputs like `rig diff` or build logs).
 # StreamReader grows its buffer lazily, so this costs no extra memory at rest.
 _STREAM_LIMIT = 64 * 1024 * 1024
 

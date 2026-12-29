@@ -187,11 +187,13 @@ class WorkspaceService:
         return repos
 
     async def get_repo_statuses(self) -> list[dict[str, Any]]:
-        """Collect git status via `rig git status --json` across workspace and sub-repos."""
-        cmd = [*resolve_rig_cmd(self.workspace_root), "git", "status", "--json"]
+        """Collect git status via `rig status --repos-only --json` across workspace and sub-repos."""
+        cmd = [*resolve_rig_cmd(self.workspace_root), "status", "--repos-only", "--json"]
         rc, out, err = await run_subprocess(cmd, cwd=self.workspace_root, timeout=15.0)
         if rc != 0:
-            raise RuntimeError(f"rig git status --json failed (exit {rc}): {err.strip() or out.strip()}")
+            raise RuntimeError(
+                f"rig status --repos-only --json failed (exit {rc}): {err.strip() or out.strip()}"
+            )
         payload = json.loads(out) if out.strip() else {}
         repos = payload.get("repos", []) if isinstance(payload, dict) else []
         return [r for r in repos if isinstance(r, dict)]

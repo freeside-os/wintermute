@@ -110,7 +110,7 @@
         <button type="button" class="wm-btn-ghost wm-btn-sm"
           x-on:click="selectPreset('utils pkg verify', { verify_all: true })">rig utils pkg verify --all</button>
         <button type="button" class="wm-btn-ghost wm-btn-sm"
-          x-on:click="selectPreset('git pull', {})">rig git pull</button>
+          x-on:click="selectPreset('pull', {})">rig pull</button>
       </div>
 
       <form method="POST" action="/api/workspace/rig/run" hx-post="/api/workspace/rig/run"

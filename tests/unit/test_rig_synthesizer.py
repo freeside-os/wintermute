@@ -83,10 +83,10 @@ SAMPLE_RIG_SCHEMA = {
             "agent_allowed": True,
         },
         {
-            "id": "git status",
-            "tool_name": "rig_git_status",
-            "cli_args": ["git", "status"],
-            "description": "Show git status across repos",
+            "id": "diff",
+            "tool_name": "rig_diff",
+            "cli_args": ["diff"],
+            "description": "Show git diff across repos",
             "parameters": [],
             "read_only": True,
             "affected_repos": [],
@@ -114,7 +114,7 @@ def test_rig_schema_synthesis_and_role_scoping(tmp_path: Path):
     assert researcher_names == {
         "rig_pkg_verify",
         "rig_test",
-        "rig_git_status",
+        "rig_diff",
         "escalate_to_orchestrator",
         "http_fetch",
     }
