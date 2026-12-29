@@ -167,7 +167,7 @@ async def test_workspace_view_repos_packages_and_direct_just(
         assert html.index('id="workspace-jobs"') < html.index('id="workspace-job-detail"')
         assert html.index("Repositories") < html.index("Open PRs") < html.index("Rig runner")
         assert "Rig targets" in html
-        assert "rig build --pkg-group linux" in html
+        assert "rig build --group linux" in html
         assert 'id="workspace-packages"' not in html
         assert "pkg::build-group" in html
 
@@ -334,7 +334,7 @@ async def test_workspace_rig_schema_option_and_flag_params(tmp_path: Path) -> No
                 "parameters": [
                     {"name": "target", "kind": "argument", "type": "string", "required": False, "default": None},
                     {"name": "pkg_name", "kind": "option", "opts": ["--pkg"], "type": "string", "required": False, "default": None},
-                    {"name": "pkg_group", "kind": "option", "opts": ["--pkg-group"], "type": "string", "required": False, "default": None},
+                    {"name": "pkg_group", "kind": "option", "opts": ["--group"], "type": "string", "required": False, "default": None},
                     {"name": "outdated", "kind": "option", "opts": ["--outdated"], "type": "boolean", "required": False, "default": False},
                 ],
                 "read_only": False,
