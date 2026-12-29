@@ -328,8 +328,8 @@ async def test_web_packages_stale_detection_and_artifacts(tmp_path: Path) -> Non
         resp = await client.get("/packages")
         assert resp.status == 200
         html = await resp.text()
-        assert "Run rig build stale" in html
-        assert "Rebuild stale (1)" in html
+        assert "Run rig build --outdated" in html
+        assert "Rebuild outdated (1)" in html
         assert "recipe modified" in html
         assert "Rebuild" in html
         assert "Run rig build sandbox" in html

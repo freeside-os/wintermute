@@ -536,12 +536,12 @@ class RigToolSynthesizer(WorkspaceToolProviderPort):
         effective_args = list(args)
         if spec.name == "build" and task_id:
             is_pkg_build = (
-                any(a in {"--pkg", "--pkg-group", "--dependents", "stale"} for a in effective_args)
+                any(a in {"--pkg", "--pkg-group", "--dependents", "--outdated"} for a in effective_args)
                 or bool(
                     resolved_mcp_args.get("pkg_name")
                     or resolved_mcp_args.get("pkg_group")
                     or resolved_mcp_args.get("dependents")
-                    or resolved_mcp_args.get("target") == "stale"
+                    or resolved_mcp_args.get("outdated")
                 )
             )
             if is_pkg_build:

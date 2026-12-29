@@ -18,12 +18,12 @@
       {% if data.summary.build_stale > 0 %}
       <button type="button"
               class="wm-btn-primary wm-btn-sm"
-              title="Run rig build stale"
+              title="Run rig build --outdated"
               hx-post="/api/workspace/rig/run"
-              hx-vals='{{ {"recipe": "build", "param_target": "stale"} | tojson }}'
+              hx-vals='{{ {"recipe": "build", "param_outdated": "true"} | tojson }}'
               hx-target="#workspace-job-detail"
               hx-swap="outerHTML">
-        {{ ui.icon("play", 13) }} Rebuild stale ({{ data.summary.build_stale }})
+        {{ ui.icon("play", 13) }} Rebuild outdated ({{ data.summary.build_stale }})
       </button>
       {% endif %}
       <details class="wm-menu wm-pkg-actions-menu">

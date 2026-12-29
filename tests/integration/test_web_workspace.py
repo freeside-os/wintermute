@@ -335,6 +335,7 @@ async def test_workspace_rig_schema_option_and_flag_params(tmp_path: Path) -> No
                     {"name": "target", "kind": "argument", "type": "string", "required": False, "default": None},
                     {"name": "pkg_name", "kind": "option", "opts": ["--pkg"], "type": "string", "required": False, "default": None},
                     {"name": "pkg_group", "kind": "option", "opts": ["--pkg-group"], "type": "string", "required": False, "default": None},
+                    {"name": "outdated", "kind": "option", "opts": ["--outdated"], "type": "boolean", "required": False, "default": False},
                 ],
                 "read_only": False,
                 "affected_repos": ["packages"],
@@ -400,7 +401,7 @@ async def test_workspace_rig_schema_option_and_flag_params(tmp_path: Path) -> No
 
         r2 = await client.post(
             "/api/workspace/rig/run",
-            content=JSONContent({"recipe": "build", "params": {"target": "stale"}}),
+            content=JSONContent({"recipe": "build", "params": {"outdated": "true"}}),
             headers=csrf,
         )
         assert r2.status == 202
@@ -414,7 +415,7 @@ async def test_workspace_rig_schema_option_and_flag_params(tmp_path: Path) -> No
         await asyncio.sleep(0.05)
 
         assert any(cmd[-3:] == ["build", "--pkg", "zlib"] for cmd in recorded_cmds)
-        assert any(cmd[-2:] == ["build", "stale"] for cmd in recorded_cmds)
+        assert any(cmd[-2:] == ["build", "--outdated"] for cmd in recorded_cmds)
         assert any(cmd[-4:] == ["utils", "pkg", "verify", "--all"] for cmd in recorded_cmds)
     finally:
         await app.stop()
