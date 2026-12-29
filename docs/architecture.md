@@ -43,7 +43,7 @@ graph TD
     subgraph Outbound ["Outbound Adapters"]
         HARNESS["AntigravityHarnessAdapter (SDK Agent, Policies, Stop/Write/Interaction Hooks)"]
         RIG["RigToolSynthesizer (rig MCP Schema + Build Semaphores)"]
-        SQLITE["SQLiteStorageAdapter (WAL + FTS5 + sqlite-vec vec0)"]
+        SQLITE["SQLiteStorageAdapter (WAL + FTS5 + cosine)"]
         WORKTREE["WorktreeManagerAdapter (Lazy Git Worktrees / Direct Mode)"]
         PRICING["PricingCatalogAdapter (models.dev / LiteLLM / Tier Fallback)"]
     end
@@ -95,7 +95,7 @@ graph TD
 | [app/adapters/outbound/antigravity_harness.py](../app/adapters/outbound/antigravity_harness.py) | Outbound | Translates role configs into Antigravity SDK `LocalAgentConfig` (upfront `ModelTarget`, `TemplatedSystemInstructions`, `RetryConfig`, `ToolOutputTruncationConfig`, `.wintermute/appdata` isolation) / `LocalOpenAIAgentConfig` / `LiteRTAgentConfig`, builds exact allowlist/deny policies and scoped `SubagentConfig`s, wires runtime hooks (`stop`, `pre_tool_call_decide`, `post_tool_call`, `on_tool_error`, `on_interaction`, `on_compaction`), verifies `sandbox_status`, and streams telemetry chunks. |
 | [app/adapters/outbound/rig_synthesizer.py](../app/adapters/outbound/rig_synthesizer.py) | Outbound | Introspects `rig`'s MCP/command schema into typed async `rig_*` Python tools (excluding `rig_bootstrap_*`, `rig_sandbox_*`, and `rig_shell`), exposes host-side `http_fetch`, normalizes `packages/<pkg>` targets, and enforces `asyncio.Semaphore` build locks. |
 | [app/adapters/outbound/network_client.py](../app/adapters/outbound/network_client.py) | Outbound | Audited host-side `httpx` client (`NetworkEgressClient`) enforcing `[network]` domain allowlists/denylists and logging peer `ip:port`, status, and bytes to OpenTelemetry and SQLite `task_events` (`NETWORK_EGRESS`). |
-| [app/adapters/outbound/sqlite_storage.py](../app/adapters/outbound/sqlite_storage.py) | Outbound | Unified `aiosqlite` persistence (WAL mode) + hybrid `FTS5` BM25 and `sqlite-vec` (`vec0` / cosine) Reciprocal Rank Fusion (`k = 60`) search. |
+| [app/adapters/outbound/sqlite_storage.py](../app/adapters/outbound/sqlite_storage.py) | Outbound | Unified `aiosqlite` persistence (WAL mode) + hybrid `FTS5` BM25 and pure-Python cosine similarity Reciprocal Rank Fusion (`k = 60`) search. |
 | [app/adapters/outbound/worktree_manager.py](../app/adapters/outbound/worktree_manager.py) | Outbound | Per-task workspace isolation under `.wintermute/worktrees/<task_id>` with lazy `git worktree add` per sub-repo, symlinked shared host tools (`sandbox-root.tgz`, `straylight`, `fstools`), and hardlinked pre-built `build/packages/*.tar.gz` for container-safe copy-on-write builds. |
 | [app/adapters/outbound/pricing_catalog.py](../app/adapters/outbound/pricing_catalog.py) | Outbound | Live pricing discovery from `models.dev` and LiteLLM JSON feeds with SQLite TTL caching, local zero-cost detection, and tier fallbacks. |
 | [app/adapters/inbound/cli/main.py](../app/adapters/inbound/cli/main.py) | Inbound | Click CLI commands (`chat`, `exec`, `ui`, `sessions`, `budget`, `tools`, `pipelines`, `models`, `memory`) and interactive REPL loop with `active_server_lease` visibility. |
@@ -187,7 +187,6 @@ erDiagram
     subagent_runs |o--o| cost_ledger : "billed in (subagent_run_id)"
     cost_ledger }o--|| monthly_spend : "aggregates into (YYYY-MM)"
     knowledge_entries ||--|| knowledge_fts : "indexed by entry_id (FTS5)"
-    knowledge_entries ||--o| knowledge_vec : "indexed by entry_id (vec0)"
 
     tasks {
         TEXT id PK "session_<12hex>"
@@ -330,11 +329,6 @@ erDiagram
         TEXT issue "FTS5"
         TEXT resolution "FTS5"
     }
-
-    knowledge_vec {
-        TEXT entry_id PK
-        BLOB embedding "float[768] vec0"
-    }
 ```
 
 ### 3.2 Detailed Table Reference
@@ -354,7 +348,6 @@ erDiagram
 | **`runtime_settings`** | `key` | Independent | `str` | Key-value runtime overrides persisted across CLI restarts (e.g., `max_daily_usd` set via `/budget daily`). |
 | **`knowledge_entries`** | `id` (`know_<12hex>`) | Independent | `KnowledgeEntry` | Canonical knowledge base storing troubleshooting/packaging lessons per `(domain, target)` along with 768-d JSON embeddings. |
 | **`knowledge_fts`** | `entry_id` (`UNINDEXED`) | Synced with `knowledge_entries` | Virtual `fts5` | SQLite FTS5 full-text index over `domain`, `target`, `issue`, and `resolution` scored via `bm25(knowledge_fts)`. |
-| **`knowledge_vec`** | `entry_id` | Synced with `knowledge_entries` | Virtual `vec0` | `sqlite-vec` float32 vector index over `embedding float[768]` (falls back to pure-Python cosine similarity if `sqlite-vec` is unavailable). |
 
 ---
 

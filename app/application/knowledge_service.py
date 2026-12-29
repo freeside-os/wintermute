@@ -124,11 +124,7 @@ class KnowledgeService:
                 )
                 duration_ms = (time.perf_counter() - t0) * 1000.0
                 span.set_attribute("kb.hit_count", len(hits))
-                backend = (
-                    "sqlite_vec"
-                    if getattr(self.storage, "_vec_enabled", False)
-                    else "python_cosine"
-                )
+                backend = "python_cosine"
                 wintermute_metrics.record_kb_query(
                     operation=_operation,
                     domain=domain or "all",

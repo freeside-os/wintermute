@@ -7,7 +7,6 @@ import json
 import math
 import re
 import sqlite3
-import struct
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -102,15 +101,10 @@ def _cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
     return dot / (na * nb)
 
 
-def _pack_f32(vec: Sequence[float]) -> bytes:
-    return struct.pack(f"<{len(vec)}f", *vec)
-
-
 @dataclass(slots=True)
 class SQLiteStorageAdapter(StoragePort):
     db_path: Path
     embedding_dimensions: int = 768
-    _vec_enabled: bool = False
     on_event_persisted: Callable[[int, TaskEvent], None] | None = None
     _write_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
 
@@ -122,7 +116,6 @@ class SQLiteStorageAdapter(StoragePort):
             await conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS};")
             await conn.execute("PRAGMA synchronous=NORMAL;")
             await conn.execute("PRAGMA foreign_keys=ON;")
-            await self._try_load_sqlite_vec(conn)
             yield conn
 
     async def _run_write(self, fn: Callable[[aiosqlite.Connection], Awaitable[_T]]) -> _T:
@@ -149,19 +142,6 @@ class SQLiteStorageAdapter(StoragePort):
             if last_exc is not None:
                 raise last_exc
             raise RuntimeError("Write transaction failed unexpectedly")
-
-    async def _try_load_sqlite_vec(self, conn: aiosqlite.Connection) -> None:
-        try:
-            import sqlite_vec  # type: ignore[import-not-found]
-
-            raw_conn = conn._conn
-            if hasattr(raw_conn, "enable_load_extension"):
-                raw_conn.enable_load_extension(True)
-                sqlite_vec.load(raw_conn)
-                raw_conn.enable_load_extension(False)
-                self._vec_enabled = True
-        except Exception:
-            self._vec_enabled = False
 
     async def initialize(self) -> None:
         async with self._connect() as conn:
@@ -476,15 +456,6 @@ class SQLiteStorageAdapter(StoragePort):
                 );
                 """
             )
-            if self._vec_enabled:
-                await conn.execute(
-                    f"""
-                    CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_vec USING vec0(
-                        entry_id TEXT PRIMARY KEY,
-                        embedding float[{self.embedding_dimensions}]
-                    );
-                    """
-                )
             await self._ensure_columns(
                 conn,
                 "work_units",
@@ -2311,19 +2282,10 @@ class SQLiteStorageAdapter(StoragePort):
             await conn.execute(
                 "DELETE FROM knowledge_fts WHERE entry_id = ?", (entry.id,)
             )
-            if self._vec_enabled:
-                await conn.execute(
-                    "DELETE FROM knowledge_vec WHERE entry_id = ?", (entry.id,)
-                )
         await conn.execute(
             "INSERT INTO knowledge_fts (entry_id, domain, target, issue, resolution) VALUES (?, ?, ?, ?, ?)",
             (entry.id, entry.domain, entry.target, entry.issue, entry.resolution),
         )
-        if self._vec_enabled and len(embedding) == self.embedding_dimensions:
-            await conn.execute(
-                "INSERT INTO knowledge_vec (entry_id, embedding) VALUES (?, ?)",
-                (entry.id, _pack_f32(embedding)),
-            )
 
     async def upsert_knowledge(self, entry: KnowledgeEntry) -> None:
         embedding = entry.embedding or compute_deterministic_embedding(
@@ -2398,10 +2360,6 @@ class SQLiteStorageAdapter(StoragePort):
             await conn.execute(
                 "DELETE FROM knowledge_fts WHERE entry_id = ?", (entry_id,)
             )
-            if self._vec_enabled:
-                await conn.execute(
-                    "DELETE FROM knowledge_vec WHERE entry_id = ?", (entry_id,)
-                )
             cur = await conn.execute(
                 "DELETE FROM knowledge_entries WHERE id = ?", (entry_id,)
             )
@@ -2427,10 +2385,6 @@ class SQLiteStorageAdapter(StoragePort):
                 await conn.execute(
                     "DELETE FROM knowledge_fts WHERE entry_id = ?", (old_id,)
                 )
-                if self._vec_enabled:
-                    await conn.execute(
-                        "DELETE FROM knowledge_vec WHERE entry_id = ?", (old_id,)
-                    )
             await conn.execute(
                 "DELETE FROM knowledge_entries WHERE domain = ? AND target = ?",
                 (domain, target),
@@ -2517,39 +2471,16 @@ class SQLiteStorageAdapter(StoragePort):
                     pass
 
             vec_ranks: dict[str, int] = {}
-            if self._vec_enabled and len(q_emb) == self.embedding_dimensions:
-                try:
-                    vec_cursor = await conn.execute(
-                        """
-                        SELECT entry_id, distance
-                        FROM knowledge_vec
-                        WHERE embedding MATCH ? AND k = ?
-                        ORDER BY distance ASC
-                        """,
-                        (_pack_f32(q_emb), max(limit * 4, 20)),
-                    )
-                    rank = 1
-                    for r in await vec_cursor.fetchall():
-                        eid = r["entry_id"]
-                        if eid in entries:
-                            vec_ranks[eid] = rank
-                            rank += 1
-                except Exception:
-                    pass
-
-            if not vec_ranks:
-                scored_vecs: list[tuple[float, str]] = []
-                for eid, entry in entries.items():
-                    if entry.embedding:
-                        sim = _cosine_similarity(q_emb, entry.embedding)
-                        if sim > 0.0:
-                            scored_vecs.append((sim, eid))
-                scored_vecs.sort(reverse=True)
-                for rank_idx, (_, eid) in enumerate(scored_vecs, start=1):
-                    vec_ranks[eid] = rank_idx
-                vec_backend = "python_cosine"
-            else:
-                vec_backend = "sqlite_vec"
+            scored_vecs: list[tuple[float, str]] = []
+            for eid, entry in entries.items():
+                if entry.embedding:
+                    sim = _cosine_similarity(q_emb, entry.embedding)
+                    if sim > 0.0:
+                        scored_vecs.append((sim, eid))
+            scored_vecs.sort(reverse=True)
+            for rank_idx, (_, eid) in enumerate(scored_vecs, start=1):
+                vec_ranks[eid] = rank_idx
+            vec_backend = "python_cosine"
 
             cur_span = trace.get_current_span()
             if cur_span.is_recording():
