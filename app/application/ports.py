@@ -46,6 +46,7 @@ class StageTurnResult:
     conversation_id: str | None = None
     structured_output: Any = None
     disposition: TurnDisposition = TurnDisposition.COMPLETED
+    service_tier: str | None = None
 
 
 StopGateCallback = Callable[[str, int], Awaitable[tuple[bool, str]]]
@@ -205,6 +206,10 @@ class StoragePort(Protocol):
     async def get_monthly_token_usage(self, month_prefix: str | None = None) -> TokenUsage: ...
 
     async def list_monthly_spend(self, limit: int = 12) -> list[tuple[str, float, TokenUsage]]: ...
+
+    async def list_daily_spend(
+        self, month_prefix: str | None = None
+    ) -> list[tuple[str, float, TokenUsage]]: ...
 
     async def reset_current_month_budget(
         self, month_prefix: str | None = None

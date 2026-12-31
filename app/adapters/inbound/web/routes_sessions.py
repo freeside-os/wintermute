@@ -43,7 +43,7 @@ from app.application.session_reconciler import SessionSnapshot, WorkUnitView, re
 from app.application.session_runner_service import ApprovalError, OpenPullRequestsError
 from app.bootstrap.config import ModelProfile
 from app.bootstrap.container import AppContainer
-from app.domain.cost import TokenUsage
+from app.domain.cost import TokenUsage, current_billing_day
 from app.domain.models import (
     DEFAULT_PLAN_APPROVE_CHOICE,
     AgentRole,
@@ -566,7 +566,7 @@ async def _load_shell_context(container: AppContainer) -> dict[str, Any]:
     """Global sidebar context: attention inbox, running sessions, spend + slot meters."""
     sched = container.scheduler.get_status()
     policy = container.config.cost.policy
-    day_label = utcnow_iso()[:10]
+    day_label = current_billing_day(container.config.cost.billing_timezone)
     daily_usd = await container.storage.get_daily_usd_spent(day_label)
     tasks = await container.storage.list_tasks(limit=100)
     running_set = set(sched["running_task_ids"])

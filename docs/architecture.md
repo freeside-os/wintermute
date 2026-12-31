@@ -182,10 +182,11 @@ erDiagram
     tasks ||--o{ subagent_runs : "logs turns (ON DELETE CASCADE)"
     tasks ||--o{ task_events : "emits events (ON DELETE CASCADE)"
     tasks ||--o{ task_messages : "stores chat (ON DELETE CASCADE)"
-    tasks ||--o{ cost_ledger : "records costs (ON DELETE CASCADE)"
+    tasks |o--o{ cost_ledger : "attributed in (retained on session delete)"
     work_units |o--o{ subagent_runs : "executes stage turns (work_unit_id)"
     subagent_runs |o--o| cost_ledger : "billed in (subagent_run_id)"
-    cost_ledger }o--|| monthly_spend : "aggregates into (YYYY-MM)"
+    cost_ledger }o--|| daily_spend : "aggregates into (YYYY-MM-DD in billing_timezone)"
+    cost_ledger }o--|| monthly_spend : "aggregates into (YYYY-MM in billing_timezone)"
     knowledge_entries ||--|| knowledge_fts : "indexed by entry_id (FTS5)"
 
     tasks {
@@ -270,7 +271,7 @@ erDiagram
 
     cost_ledger {
         TEXT id PK "cost_<12hex>"
-        TEXT task_id FK "tasks(id) CASCADE"
+        TEXT task_id "session id or system:memory (no cascade delete)"
         TEXT subagent_run_id "nullable"
         TEXT role "NOT NULL"
         TEXT model_id "NOT NULL"
@@ -342,8 +343,9 @@ erDiagram
 | **`subagent_runs`** | `id` (`run_<12hex>`) | `task_id -> tasks(id) ON DELETE CASCADE` | `SubagentRun` | Per-turn execution record for an `AgentRole` (linked to `work_unit_id` for pipeline stages or `NULL` for `orchestrator` turns) with token and USD metrics. |
 | **`task_events`** | `id` (`evt_<12hex>`) | `task_id -> tasks(id) ON DELETE CASCADE` | `TaskEvent` | Structured audit log (`STAGE_STARTED`, `GATE_PASSED`, `GATE_FAILED`, `PAUSED_BUDGET`, `BUDGET_GRANTED`, `WORK_UNIT_COMMITTED`, etc.). |
 | **`task_messages`** | `id` (`msg_<12hex>`) | `task_id -> tasks(id) ON DELETE CASCADE` | `TaskMessage` | User and assistant transcript messages for session resumption (`sessions show`, `chat --resume`). |
-| **`cost_ledger`** | `id` (`cost_<12hex>`) | `task_id -> tasks(id) ON DELETE CASCADE` | `CostLedgerEntry` | Granular per-turn token and USD cost ledger used to compute session (`get_task_usd_spent`) and daily (`get_daily_usd_spent`) spend. |
-| **`monthly_spend`** | `month` (`YYYY-MM`) | Independent of `tasks` deletion | `tuple[str, float, TokenUsage]` | Persistent monthly spend rollup that survives session deletions (`sessions delete`), cleared only when `reset_current_month_budget` is invoked. |
+| **`cost_ledger`** | `id` (`cost_<12hex>`) | Independent of `tasks` deletion | `CostLedgerEntry` | Granular per-turn (including interrupted/aborted partial turns and cloud memory embeddings) token and USD cost ledger used for session spend and role/model breakdowns. Survives session deletions; cleared on monthly budget reset. |
+| **`daily_spend`** | `day` (`YYYY-MM-DD`) | Independent of `tasks` deletion | `tuple[str, float, TokenUsage]` | Persistent daily spend rollup bucketed in `[cost].billing_timezone` (default `America/Los_Angeles`), powering daily ceiling checks and the `/admin/budget` daily cost bar chart. |
+| **`monthly_spend`** | `month` (`YYYY-MM`) | Independent of `tasks` deletion | `tuple[str, float, TokenUsage]` | Persistent monthly spend rollup bucketed in `[cost].billing_timezone` that survives session deletions (`sessions delete`), cleared only when `reset_current_month_budget` is invoked. |
 | **`model_pricing_cache`** | `model_id` | Independent | `ModelPricing` | Caches per-1M token pricing rates fetched from `models.dev` or LiteLLM with TTL expiration (`pricing_cache_ttl_hours`). |
 | **`runtime_settings`** | `key` | Independent | `str` | Key-value runtime overrides persisted across CLI restarts (e.g., `max_daily_usd` set via `/budget daily`). |
 | **`knowledge_entries`** | `id` (`know_<12hex>`) | Independent | `KnowledgeEntry` | Canonical knowledge base storing troubleshooting/packaging lessons per `(domain, target)` along with 768-d JSON embeddings. |
@@ -504,10 +506,10 @@ stages = [
 
 ## 5. Cost Accounting & Budget Management
 
-Wintermute tracks token usage (`prompt_tokens`, `cached_tokens`, `candidate_tokens`, `thoughts_tokens`, `total_tokens`) and USD spend at three levels:
+Wintermute tracks token usage (`prompt_tokens`, `cached_tokens`, `candidate_tokens`, `thoughts_tokens`, `total_tokens`) and USD spend (including partial usage flushed from interrupted/retried turns, `ServiceTier.FLEX` discounts, and Gemini memory embeddings) bucketed in `[cost].billing_timezone` (default `America/Los_Angeles` to match Google AI Studio billing):
 1. **Session (`Task`) Budget:** Controlled by `max_task_usd` in [wintermute.toml](../wintermute.toml) plus any per-session top-ups (`extra_usd_granted`).
-2. **Daily Budget:** Controlled by `max_daily_usd` in [wintermute.toml](../wintermute.toml) or overridden persistently in `runtime_settings` via `/budget daily [+]<amount>`.
-3. **Monthly Spend Rollup:** Stored in `monthly_spend` (`YYYY-MM`) so deleting old sessions does not erase monthly accounting.
+2. **Daily Budget & Daily Cost Chart:** Controlled by `max_daily_usd` in [wintermute.toml](../wintermute.toml) or overridden persistently in `runtime_settings` via `/budget daily [+]<amount>`. Visualized per day of the selected month on `/admin/budget`.
+3. **Monthly Spend & Breakdown Rollups:** Stored in `monthly_spend` (`YYYY-MM`), `daily_spend` (`YYYY-MM-DD`), and non-cascading `cost_ledger` rows so deleting old sessions preserves monthly, daily, role, and model accounting.
 
 ### Budget Commands (CLI & REPL)
 * **Inspect costs & remaining budgets:**

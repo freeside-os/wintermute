@@ -237,6 +237,7 @@ async def test_reset_current_month_budget_clears_expenses_and_extra_budgets(tmp_
 async def test_daily_spend_persists_when_sessions_deleted_and_enforces_daily_cap(
     tmp_path: Path,
 ):
+    from app.domain.cost import billing_day_and_month
     from app.domain.models import utcnow_iso
 
     default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"
@@ -249,8 +250,7 @@ async def test_daily_spend_persists_when_sessions_deleted_and_enforces_daily_cap
     await controller.set_daily_limit(1.00)
 
     today_iso = utcnow_iso()
-    today_day = today_iso[:10]
-    today_month = today_iso[:7]
+    today_day, today_month = billing_day_and_month(today_iso, storage.billing_timezone)
 
     t1 = Task(id="task_d1", title="session one", prompt="one")
     t2 = Task(id="task_d2", title="session two", prompt="two")
@@ -358,6 +358,138 @@ async def test_daily_spend_backfill_migration_is_idempotent(tmp_path: Path):
     # Subsequent initializations must not double-count
     await storage.initialize()
     assert await storage.get_daily_usd_spent("2026-11-20") == pytest.approx(0.75)
+
+
+@pytest.mark.asyncio
+async def test_america_los_angeles_bucketing_and_ledger_survives_session_delete(
+    tmp_path: Path,
+):
+    import aiosqlite
+
+    db_path = tmp_path / "wm_la_tz.db"
+    # Pre-seed a legacy cost_ledger table with ON DELETE CASCADE to verify migration
+    async with aiosqlite.connect(db_path) as conn:
+        await conn.executescript(
+            """
+            CREATE TABLE tasks (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                status TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                domain TEXT,
+                target TEXT,
+                pipeline_template TEXT,
+                conversation_id TEXT,
+                worktree_path TEXT,
+                branch_name TEXT,
+                touched_repos_json TEXT NOT NULL DEFAULT '[]',
+                max_usd REAL,
+                extra_usd_granted REAL NOT NULL DEFAULT 0.0,
+                pending_question TEXT,
+                review_summary TEXT,
+                error_message TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE cost_ledger (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                subagent_run_id TEXT,
+                role TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                prompt_tokens INTEGER NOT NULL,
+                cached_tokens INTEGER NOT NULL,
+                candidate_tokens INTEGER NOT NULL,
+                thoughts_tokens INTEGER NOT NULL,
+                total_tokens INTEGER NOT NULL,
+                usd_cost REAL NOT NULL,
+                timestamp TEXT NOT NULL,
+                FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+            );
+            """
+        )
+        await conn.commit()
+
+    storage = SQLiteStorageAdapter(db_path=db_path, billing_timezone="America/Los_Angeles")
+    await storage.initialize()
+
+    t1 = Task(id="session_la1", title="Evening PST run", prompt="upgrade builder")
+    await storage.upsert_task(t1)
+
+    # 2026-12-27T07:30:14Z is 2026-12-26 23:30:14 PST -> must bucket into 2026-12-26
+    await storage.record_cost_entry(
+        CostLedgerEntry(
+            id="cost_la_dec26",
+            task_id=t1.id,
+            subagent_run_id=None,
+            role="orchestrator",
+            model_id="gemini-4-neon",
+            usage=TokenUsage(
+                prompt_tokens=200_000,
+                cached_tokens=150_000,
+                candidate_tokens=4_000,
+                thoughts_tokens=2_000,
+                total_tokens=206_000,
+            ),
+            usd_cost=9.12,
+            timestamp="2026-12-27T07:30:14+00:00",
+        )
+    )
+    # 2026-12-01T03:00:00Z is 2026-11-30 19:00:00 PST -> must bucket into 2026-11 / 2026-11-30
+    await storage.record_cost_entry(
+        CostLedgerEntry(
+            id="cost_la_nov30",
+            task_id=t1.id,
+            subagent_run_id=None,
+            role="reviewer",
+            model_id="gemini-helium",
+            usage=TokenUsage(prompt_tokens=50_000, candidate_tokens=1_000, total_tokens=51_000),
+            usd_cost=1.50,
+            timestamp="2026-12-01T03:00:00+00:00",
+        )
+    )
+
+    assert await storage.get_daily_usd_spent("2026-12-26") == pytest.approx(9.12)
+    assert await storage.get_daily_usd_spent("2026-12-27") == pytest.approx(0.0)
+    assert await storage.get_daily_usd_spent("2026-11-30") == pytest.approx(1.50)
+    assert await storage.get_monthly_usd_spent("2026-12") == pytest.approx(9.12)
+    assert await storage.get_monthly_usd_spent("2026-11") == pytest.approx(1.50)
+
+    dec_days = await storage.list_daily_spend("2026-12")
+    assert len(dec_days) == 1
+    assert dec_days[0][0] == "2026-12-26"
+    assert dec_days[0][1] == pytest.approx(9.12)
+
+    # Deleting the session MUST NOT cascade-delete cost_ledger or zero out breakdowns
+    assert await storage.delete_task(t1.id) is True
+    breakdowns = await storage.get_cost_breakdowns()
+    assert sum(r["usd_cost"] for r in breakdowns["by_role"]) == pytest.approx(10.62)
+    assert sum(m["usd_cost"] for m in breakdowns["by_model"]) == pytest.approx(10.62)
+    assert breakdowns["by_session"][0]["status"] == "DELETED"
+
+
+def test_flex_service_tier_discount_and_cache_savings():
+    pricing = ModelPricing(
+        model_id="gemini-4-neon",
+        input_cost_per_1m=3.0,
+        cached_input_cost_per_1m=0.15,
+        output_cost_per_1m=15.0,
+        thinking_cost_per_1m=15.0,
+    )
+    usage = TokenUsage(
+        prompt_tokens=1_000_000,
+        cached_tokens=800_000,
+        candidate_tokens=10_000,
+        thoughts_tokens=10_000,
+        total_tokens=1_020_000,
+    )
+    std_usd = pricing.calculate_usd(usage)
+    flex_usd = pricing.calculate_usd(usage, service_tier="flex")
+    assert flex_usd == pytest.approx(std_usd * 0.5)
+    # 800k cached tokens * ($3.00 - $0.15)/1M = $2.28 saved
+    assert pricing.calculate_cache_savings_usd(usage) == pytest.approx(2.28)
+
 
 
 

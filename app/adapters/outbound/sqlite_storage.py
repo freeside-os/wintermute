@@ -19,10 +19,14 @@ from opentelemetry import trace
 
 from app.application.ports import StoragePort
 from app.domain.cost import (
+    DEFAULT_BILLING_TIMEZONE,
     CostLedgerEntry,
     ModelPricing,
     TokenUsage,
+    billing_day_and_month,
     compute_deterministic_embedding,
+    current_billing_day,
+    current_billing_month,
 )
 from app.domain.models import (
     AgentRole,
@@ -105,6 +109,7 @@ def _cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
 class SQLiteStorageAdapter(StoragePort):
     db_path: Path
     embedding_dimensions: int = 768
+    billing_timezone: str = DEFAULT_BILLING_TIMEZONE
     on_event_persisted: Callable[[int, TaskEvent], None] | None = None
     _write_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
 
@@ -310,9 +315,14 @@ class SQLiteStorageAdapter(StoragePort):
                     thoughts_tokens INTEGER NOT NULL,
                     total_tokens INTEGER NOT NULL,
                     usd_cost REAL NOT NULL,
-                    timestamp TEXT NOT NULL,
-                    FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+                    timestamp TEXT NOT NULL
                 );
+
+                CREATE INDEX IF NOT EXISTS idx_cost_ledger_task_id
+                    ON cost_ledger(task_id);
+
+                CREATE INDEX IF NOT EXISTS idx_cost_ledger_timestamp
+                    ON cost_ledger(timestamp);
 
                 CREATE TABLE IF NOT EXISTS model_pricing_cache (
                     model_id TEXT PRIMARY KEY,
@@ -492,50 +502,101 @@ class SQLiteStorageAdapter(StoragePort):
                     ("completion_report_json", "TEXT"),
                 ),
             )
+            await self._migrate_cost_ledger_drop_cascade(conn)
             await self._migrate_legacy_dag_and_work_units(conn)
+            await self._backfill_period_spend_from_ledger(conn)
+            await conn.commit()
+
+    @staticmethod
+    async def _migrate_cost_ledger_drop_cascade(conn: aiosqlite.Connection) -> None:
+        """Drop legacy ON DELETE CASCADE FK on cost_ledger so deleting sessions preserves breakdowns."""
+        fk_cur = await conn.execute("PRAGMA foreign_key_list(cost_ledger)")
+        fks = await fk_cur.fetchall()
+        if not fks:
+            return
+        await conn.execute("PRAGMA foreign_keys=OFF;")
+        try:
+            await conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS cost_ledger_migrated (
+                    id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL,
+                    subagent_run_id TEXT,
+                    role TEXT NOT NULL,
+                    model_id TEXT NOT NULL,
+                    prompt_tokens INTEGER NOT NULL,
+                    cached_tokens INTEGER NOT NULL,
+                    candidate_tokens INTEGER NOT NULL,
+                    thoughts_tokens INTEGER NOT NULL,
+                    total_tokens INTEGER NOT NULL,
+                    usd_cost REAL NOT NULL,
+                    timestamp TEXT NOT NULL
+                );
+                INSERT OR IGNORE INTO cost_ledger_migrated (
+                    id, task_id, subagent_run_id, role, model_id,
+                    prompt_tokens, cached_tokens, candidate_tokens,
+                    thoughts_tokens, total_tokens, usd_cost, timestamp
+                )
+                SELECT
+                    id, task_id, subagent_run_id, role, model_id,
+                    prompt_tokens, cached_tokens, candidate_tokens,
+                    thoughts_tokens, total_tokens, usd_cost, timestamp
+                FROM cost_ledger;
+                DROP TABLE cost_ledger;
+                ALTER TABLE cost_ledger_migrated RENAME TO cost_ledger;
+                CREATE INDEX IF NOT EXISTS idx_cost_ledger_task_id ON cost_ledger(task_id);
+                CREATE INDEX IF NOT EXISTS idx_cost_ledger_timestamp ON cost_ledger(timestamp);
+                """
+            )
+        finally:
+            await conn.execute("PRAGMA foreign_keys=ON;")
+
+    async def _backfill_period_spend_from_ledger(self, conn: aiosqlite.Connection) -> None:
+        """Idempotently backfill missing monthly_spend and daily_spend rows in billing timezone."""
+        cur = await conn.execute(
+            """
+            SELECT usd_cost, prompt_tokens, cached_tokens,
+                   candidate_tokens, thoughts_tokens, total_tokens, timestamp
+            FROM cost_ledger
+            WHERE length(timestamp) >= 7
+            """
+        )
+        rows = await cur.fetchall()
+        if not rows:
+            return
+        by_month: dict[str, list[float | int]] = {}
+        by_day: dict[str, list[float | int]] = {}
+        for r in rows:
+            day_key, month_key = billing_day_and_month(str(r["timestamp"]), self.billing_timezone)
+            for bucket, key in ((by_month, month_key), (by_day, day_key)):
+                acc = bucket.setdefault(key, [0.0, 0, 0, 0, 0, 0])
+                acc[0] = float(acc[0]) + float(r["usd_cost"])
+                acc[1] = int(acc[1]) + int(r["prompt_tokens"])
+                acc[2] = int(acc[2]) + int(r["cached_tokens"])
+                acc[3] = int(acc[3]) + int(r["candidate_tokens"])
+                acc[4] = int(acc[4]) + int(r["thoughts_tokens"])
+                acc[5] = int(acc[5]) + int(r["total_tokens"])
+        now = utcnow_iso()
+        for month_key, vals in by_month.items():
             await conn.execute(
                 """
                 INSERT OR IGNORE INTO monthly_spend (
                     month, total_usd, prompt_tokens, cached_tokens,
                     candidate_tokens, thoughts_tokens, total_tokens, updated_at
-                )
-                SELECT
-                    substr(timestamp, 1, 7) AS month,
-                    COALESCE(SUM(usd_cost), 0.0),
-                    COALESCE(SUM(prompt_tokens), 0),
-                    COALESCE(SUM(cached_tokens), 0),
-                    COALESCE(SUM(candidate_tokens), 0),
-                    COALESCE(SUM(thoughts_tokens), 0),
-                    COALESCE(SUM(total_tokens), 0),
-                    ?
-                FROM cost_ledger
-                WHERE length(timestamp) >= 7
-                GROUP BY substr(timestamp, 1, 7)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (utcnow_iso(),),
+                (month_key, vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], now),
             )
+        for day_key, vals in by_day.items():
             await conn.execute(
                 """
                 INSERT OR IGNORE INTO daily_spend (
                     day, total_usd, prompt_tokens, cached_tokens,
                     candidate_tokens, thoughts_tokens, total_tokens, updated_at
-                )
-                SELECT
-                    substr(timestamp, 1, 10) AS day,
-                    COALESCE(SUM(usd_cost), 0.0),
-                    COALESCE(SUM(prompt_tokens), 0),
-                    COALESCE(SUM(cached_tokens), 0),
-                    COALESCE(SUM(candidate_tokens), 0),
-                    COALESCE(SUM(thoughts_tokens), 0),
-                    COALESCE(SUM(total_tokens), 0),
-                    ?
-                FROM cost_ledger
-                WHERE length(timestamp) >= 10
-                GROUP BY substr(timestamp, 1, 10)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (utcnow_iso(),),
+                (day_key, vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], now),
             )
-            await conn.commit()
 
     @staticmethod
     async def _ensure_columns(
@@ -1904,8 +1965,9 @@ class SQLiteStorageAdapter(StoragePort):
                 ),
             )
             now = utcnow_iso()
-            month = entry.timestamp[:7] if len(entry.timestamp) >= 7 else now[:7]
-            day = entry.timestamp[:10] if len(entry.timestamp) >= 10 else now[:10]
+            day, month = billing_day_and_month(
+                entry.timestamp or now, self.billing_timezone
+            )
             await self._upsert_period_spend(
                 conn, table="monthly_spend", key_col="month", key_val=month, entry=entry, now=now
             )
@@ -2029,7 +2091,11 @@ class SQLiteStorageAdapter(StoragePort):
             return float(row["total"]) if row else 0.0
 
     async def get_daily_usd_spent(self, day_prefix: str | None = None) -> float:
-        prefix = (day_prefix or utcnow_iso())[:10]
+        prefix = (
+            day_prefix[:10]
+            if day_prefix
+            else current_billing_day(self.billing_timezone)
+        )
         async with self._connect() as conn:
             cursor = await conn.execute(
                 "SELECT COALESCE(total_usd, 0.0) AS total FROM daily_spend WHERE day = ?",
@@ -2039,7 +2105,11 @@ class SQLiteStorageAdapter(StoragePort):
             return float(row["total"]) if row else 0.0
 
     async def get_monthly_usd_spent(self, month_prefix: str | None = None) -> float:
-        prefix = (month_prefix or utcnow_iso())[:7]
+        prefix = (
+            month_prefix[:7]
+            if month_prefix
+            else current_billing_month(self.billing_timezone)
+        )
         async with self._connect() as conn:
             cursor = await conn.execute(
                 "SELECT COALESCE(total_usd, 0.0) AS total FROM monthly_spend WHERE month = ?",
@@ -2066,7 +2136,11 @@ class SQLiteStorageAdapter(StoragePort):
             return self._row_to_token_usage(row, short_cols=True) if row else TokenUsage()
 
     async def get_daily_token_usage(self, day_prefix: str | None = None) -> TokenUsage:
-        prefix = (day_prefix or utcnow_iso())[:10]
+        prefix = (
+            day_prefix[:10]
+            if day_prefix
+            else current_billing_day(self.billing_timezone)
+        )
         async with self._connect() as conn:
             cursor = await conn.execute(
                 """
@@ -2084,7 +2158,11 @@ class SQLiteStorageAdapter(StoragePort):
             return self._row_to_token_usage(row, short_cols=True) if row else TokenUsage()
 
     async def get_monthly_token_usage(self, month_prefix: str | None = None) -> TokenUsage:
-        prefix = (month_prefix or utcnow_iso())[:7]
+        prefix = (
+            month_prefix[:7]
+            if month_prefix
+            else current_billing_month(self.billing_timezone)
+        )
         async with self._connect() as conn:
             cursor = await conn.execute(
                 """
@@ -2100,6 +2178,41 @@ class SQLiteStorageAdapter(StoragePort):
             )
             row = await cursor.fetchone()
             return self._row_to_token_usage(row, short_cols=True) if row else TokenUsage()
+
+    async def list_daily_spend(
+        self, month_prefix: str | None = None
+    ) -> list[tuple[str, float, TokenUsage]]:
+        prefix = (
+            month_prefix[:7]
+            if month_prefix
+            else current_billing_month(self.billing_timezone)
+        )
+        async with self._connect() as conn:
+            cursor = await conn.execute(
+                """
+                SELECT
+                    day,
+                    total_usd,
+                    prompt_tokens,
+                    cached_tokens,
+                    candidate_tokens,
+                    thoughts_tokens,
+                    total_tokens
+                FROM daily_spend
+                WHERE substr(day, 1, 7) = ?
+                ORDER BY day ASC
+                """,
+                (prefix,),
+            )
+            rows = await cursor.fetchall()
+            return [
+                (
+                    str(row["day"]),
+                    float(row["total_usd"]),
+                    self._row_to_token_usage(row),
+                )
+                for row in rows
+            ]
 
     async def list_monthly_spend(self, limit: int = 12) -> list[tuple[str, float, TokenUsage]]:
         async with self._connect() as conn:
@@ -2132,15 +2245,29 @@ class SQLiteStorageAdapter(StoragePort):
     async def reset_current_month_budget(
         self, month_prefix: str | None = None
     ) -> dict[str, int | float | str]:
-        prefix = (month_prefix or utcnow_iso())[:7]
+        prefix = (
+            month_prefix[:7]
+            if month_prefix
+            else current_billing_month(self.billing_timezone)
+        )
         now = utcnow_iso()
 
         async def _op(conn: aiosqlite.Connection) -> dict[str, int | float | str]:
-            cur_ledger = await conn.execute(
-                "DELETE FROM cost_ledger WHERE substr(timestamp, 1, 7) = ?",
-                (prefix,),
-            )
-            deleted_ledger_entries = max(0, cur_ledger.rowcount)
+            cur_rows = await conn.execute("SELECT id, timestamp FROM cost_ledger")
+            matching_ids = [
+                str(r["id"])
+                for r in await cur_rows.fetchall()
+                if billing_day_and_month(str(r["timestamp"]), self.billing_timezone)[1] == prefix
+            ]
+            deleted_ledger_entries = 0
+            for idx in range(0, len(matching_ids), 400):
+                chunk = matching_ids[idx : idx + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                cur_del = await conn.execute(
+                    f"DELETE FROM cost_ledger WHERE id IN ({placeholders})",
+                    chunk,
+                )
+                deleted_ledger_entries += max(0, cur_del.rowcount)
 
             await conn.execute(
                 "DELETE FROM monthly_spend WHERE month = ?",
@@ -2152,14 +2279,21 @@ class SQLiteStorageAdapter(StoragePort):
                 (prefix,),
             )
 
-            await conn.execute(
-                """
-                UPDATE subagent_runs
-                SET usd_cost = 0.0
-                WHERE substr(started_at, 1, 7) = ? AND usd_cost != 0.0
-                """,
-                (prefix,),
+            cur_runs = await conn.execute(
+                "SELECT id, started_at FROM subagent_runs WHERE usd_cost != 0.0"
             )
+            matching_run_ids = [
+                str(r["id"])
+                for r in await cur_runs.fetchall()
+                if billing_day_and_month(str(r["started_at"]), self.billing_timezone)[1] == prefix
+            ]
+            for idx in range(0, len(matching_run_ids), 400):
+                chunk = matching_run_ids[idx : idx + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                await conn.execute(
+                    f"UPDATE subagent_runs SET usd_cost = 0.0 WHERE id IN ({placeholders})",
+                    chunk,
+                )
 
             cur_tasks = await conn.execute(
                 """

@@ -29,6 +29,7 @@ max_concurrent_subagents_per_task = 3
 max_task_usd = 20.00
 max_daily_usd = 50.00
 pause_on_budget_exceeded = true
+billing_timezone = "America/Los_Angeles"
 pricing_feeds = [
     "https://models.dev/api.json",
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
@@ -210,6 +211,7 @@ max_total_tokens = 2_000_000
 [agents.senior_coder]
 model = "helium"
 thinking_level = "high"
+compaction_token_threshold = 50_000
 max_model_calls = 50
 max_tool_calls = 100
 max_total_tokens = 500_000
@@ -224,6 +226,7 @@ max_total_tokens = 150_000
 [agents.troubleshooter]
 model = "helium"
 thinking_level = "medium"
+compaction_token_threshold = 45_000
 max_model_calls = 25
 max_tool_calls = 50
 max_total_tokens = 250_000
@@ -237,7 +240,7 @@ max_total_tokens = 150_000
 
 [agents.reviewer]
 model = "helium"
-thinking_level = "high"
+thinking_level = "medium"
 max_model_calls = 20
 max_tool_calls = 50
 max_total_tokens = 500_000

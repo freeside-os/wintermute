@@ -5,15 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.adapters.outbound.antigravity_harness import AntigravityHarnessAdapter, TurnRunner
-from app.adapters.outbound.network_client import NetworkEgressClient
-from app.adapters.outbound.pricing_catalog import FeedFetcher, PricingCatalogAdapter
-from app.adapters.outbound.rig_synthesizer import (
-    CommandRunner,
-    RigToolSynthesizer,
-    SchemaProvider,
+from app.adapters.outbound.antigravity_harness import (
+    AntigravityHarnessAdapter,
+    TurnRunner,
+    inspect_rtk_status,
 )
-from app.adapters.outbound.sqlite_storage import SQLiteStorageAdapter
 from app.adapters.outbound.fstools_cve_scanner import (
     CveAuditRunner,
     FstoolsCveScannerAdapter,
@@ -22,6 +18,14 @@ from app.adapters.outbound.fstools_update_checker import (
     FstoolsUpdateCheckerAdapter,
     UpdateCheckRunner,
 )
+from app.adapters.outbound.network_client import NetworkEgressClient
+from app.adapters.outbound.pricing_catalog import FeedFetcher, PricingCatalogAdapter
+from app.adapters.outbound.rig_synthesizer import (
+    CommandRunner,
+    RigToolSynthesizer,
+    SchemaProvider,
+)
+from app.adapters.outbound.sqlite_storage import SQLiteStorageAdapter
 from app.adapters.outbound.worktree_manager import WorktreeManagerAdapter
 from app.application.cost_service import CostController
 from app.application.event_bus import EventBus
@@ -33,7 +37,11 @@ from app.application.scheduler import SessionScheduler
 from app.application.session_runner_service import SessionRunnerService
 from app.application.workspace_service import WorkspaceService
 from app.bootstrap.config import WintermuteConfig, load_config
-from app.bootstrap.telemetry import TelemetryRuntime, initialize_telemetry
+from app.bootstrap.telemetry import (
+    TelemetryRuntime,
+    initialize_telemetry,
+    wintermute_metrics,
+)
 
 
 @dataclass(slots=True)
@@ -67,6 +75,12 @@ class AppContainer:
             return
         if self.telemetry is None:
             self.telemetry = initialize_telemetry(self.config.telemetry)
+        rtk_status = inspect_rtk_status(use_rtk=self.config.workspace.use_rtk)
+        wintermute_metrics.record_rtk_status(
+            enabled=rtk_status["enabled"],
+            found=rtk_status["found"],
+            sandbox_accessible=rtk_status["sandbox_accessible"],
+        )
         await self.storage.initialize()
         await self.cost_controller.sync_daily_limit_from_storage()
         if sync_pricing:
@@ -107,6 +121,7 @@ def build_container(
     storage = SQLiteStorageAdapter(
         db_path=resolved_config.workspace.db_path,
         embedding_dimensions=resolved_config.memory.embedding_dimensions,
+        billing_timezone=resolved_config.cost.billing_timezone,
         on_event_persisted=lambda seq, evt: event_bus.publish(
             evt.task_id,
             evt.event_type,
@@ -144,6 +159,8 @@ def build_container(
     harness = AntigravityHarnessAdapter(
         config=resolved_config,
         turn_runner=turn_runner,
+        cost_controller=cost_controller,
+        storage=storage,
     )
     pipeline_engine = WorkUnitPipelineEngine(
         config=resolved_config,

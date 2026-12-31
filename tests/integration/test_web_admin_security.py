@@ -94,10 +94,21 @@ async def test_web_admin_budget_pricing_ops_platform_and_memory(tmp_path: Path) 
             )
         )
 
-        # 1. Budget & Pricing Admin
-        assert (await client.get("/admin/budget")).status == 200
+        # 1. Budget & Pricing Admin (including AI Studio-style daily cost chart in America/Los_Angeles)
+        budget_page = await client.get("/admin/budget")
+        assert budget_page.status == 200
+        budget_html = await budget_page.text()
+        assert "Your Total Cost" in budget_html
+        assert "wm-daily-bars" in budget_html
+        assert "America/Los_Angeles" in budget_html
         b_data = await (await client.get("/api/admin/budget")).json()
+        assert b_data["billing_timezone"] == "America/Los_Angeles"
         assert b_data["monthly_usd_spent"] == pytest.approx(1.20)
+        assert b_data["selected_month_gross_usd"] - b_data["selected_month_cache_savings_usd"] == pytest.approx(
+            b_data["selected_month_usd"]
+        )
+        assert len(b_data["daily_chart"]["days"]) >= 28
+        assert sum(d["usd"] for d in b_data["daily_chart"]["days"]) == pytest.approx(1.20)
         assert b_data["breakdowns"]["by_role"][0]["role"] == "senior_coder"
 
         # Top-up session budget
@@ -174,13 +185,21 @@ async def test_web_admin_budget_pricing_ops_platform_and_memory(tmp_path: Path) 
         assert not wt_done.exists()
 
         # 3. Platform Introspection
-        assert (await client.get("/admin/platform?role=senior_coder&domain=packages")).status == 200
+        plat_page = await client.get("/admin/platform?role=senior_coder&domain=packages")
+        assert plat_page.status == 200
+        plat_html = await plat_page.text()
+        assert "RTK Command Output Compaction" in plat_html
+        assert "wintermute.rtk.available" in plat_html
+        assert "wintermute.rtk.rewrites" in plat_html
         plat_j = await (await client.get("/api/admin/platform?role=senior_coder&domain=packages")).json()
         assert any(m["alias"] == "neon" for m in plat_j["models"])
         assert any(a["role"] == "orchestrator" for a in plat_j["agents"])
         assert any(p["name"] == "package_lifecycle" for p in plat_j["pipelines"])
         assert any(t["name"] == "rig_pkg_verify" for t in plat_j["tools"])
         assert any(s["name"] == "packages-authoring" for s in plat_j["skills"])
+        assert plat_j["rtk"]["enabled"] is True
+        assert plat_j["rtk"]["status"] in {"active", "missing"}
+        assert "git" in plat_j["rtk"]["supported_commands"]
 
         # 4. Hybrid Knowledge Memory Admin
         assert (await client.get("/admin/memory")).status == 200

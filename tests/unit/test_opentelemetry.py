@@ -175,6 +175,10 @@ async def test_pipeline_kb_just_and_system_metrics_emit_otel_telemetry(
         return {
             "google": {
                 "models": {
+                    "gemini-helium": {
+                        "id": "gemini-helium",
+                        "cost": {"input": 1.5, "output": 7.5, "cache_read": 0.075},
+                    },
                     "gemini-4-hydrogen": {
                         "id": "gemini-4-hydrogen",
                         "cost": {"input": 0.6, "output": 4.0, "cache_read": 0.15},
@@ -197,7 +201,7 @@ async def test_pipeline_kb_just_and_system_metrics_emit_otel_telemetry(
                 thoughts_tokens=10,
                 total_tokens=180,
             ),
-            files_modified=True,
+            files_modified=not bool(req.get("read_only")),
             stop_reason="STOP",
         )
 
@@ -522,5 +526,58 @@ async def test_memory_tools_record_kb_metrics(
     assert (
         _sum_counter("wintermute.memory.searches", session_id="session_mem_direct")
         == 0
+    )
+
+
+def test_rtk_metrics_record_availability_and_rewrite_outcomes(
+    otel_test_env: tuple[TelemetryRuntime, InMemorySpanExporter, InMemoryMetricReader],
+) -> None:
+    from app.bootstrap.telemetry import telemetry_context, wintermute_metrics
+
+    _, _, metric_reader = otel_test_env
+    wintermute_metrics.record_rtk_status(
+        enabled=True, found=False, sandbox_accessible=False
+    )
+    with telemetry_context(session_id="session_rtk_1", agent="senior_coder"):
+        wintermute_metrics.record_rtk_rewrite(
+            outcome="missing", command="git", role="senior_coder"
+        )
+        wintermute_metrics.record_rtk_rewrite(
+            outcome="rewritten", command="rg", role="senior_coder"
+        )
+
+    data = metric_reader.get_metrics_data()
+    metrics_by_name: dict[str, Any] = {}
+    for rm in data.resource_metrics:
+        for sm in rm.scope_metrics:
+            for metric in sm.metrics:
+                metrics_by_name[metric.name] = metric
+
+    assert "wintermute.rtk.available" in metrics_by_name
+    avail_points = metrics_by_name["wintermute.rtk.available"].data.data_points
+    assert any(
+        dp.value == 0
+        and dp.attributes.get("enabled") == "true"
+        and dp.attributes.get("found") == "false"
+        and dp.attributes.get("sandbox_accessible") == "false"
+        for dp in avail_points
+    )
+
+    assert "wintermute.rtk.rewrites" in metrics_by_name
+    rw_points = metrics_by_name["wintermute.rtk.rewrites"].data.data_points
+    assert any(
+        dp.value == 1
+        and dp.attributes.get("outcome") == "missing"
+        and dp.attributes.get("command") == "git"
+        and dp.attributes.get("role") == "senior_coder"
+        and dp.attributes.get("session_id") == "session_rtk_1"
+        for dp in rw_points
+    )
+    assert any(
+        dp.value == 1
+        and dp.attributes.get("outcome") == "rewritten"
+        and dp.attributes.get("command") == "rg"
+        and dp.attributes.get("role") == "senior_coder"
+        for dp in rw_points
     )
 

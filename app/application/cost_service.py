@@ -74,9 +74,11 @@ class CostController:
         model_profile: ModelProfile,
         usage: TokenUsage,
         subagent_run_id: str | None = None,
+        service_tier: str | None = None,
     ) -> tuple[CostLedgerEntry, BudgetVerdict]:
         pricing = await self.pricing_catalog.resolve_pricing(model_profile)
-        usd_cost = pricing.calculate_usd(usage)
+        eff_tier = service_tier or model_profile.service_tier
+        usd_cost = pricing.calculate_usd(usage, service_tier=eff_tier)
 
         entry = CostLedgerEntry(
             id=new_id("cost"),

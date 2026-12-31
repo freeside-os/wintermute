@@ -50,6 +50,10 @@ def _fake_dump(_ws: Path) -> dict[str, Any]:
 
 
 def _make_web_container(tmp_path: Path) -> tuple[AppContainer, dict[str, Any]]:
+    (tmp_path / "freeside.toml").write_text(
+        '[workspace]\norg = "freeside-os"\n\n[repos.docs]\npath = "docs"\nkind = "docs"\n',
+        encoding="utf-8",
+    )
     _init_git_repo(tmp_path / "docs", "README.md", "# Docs\n")
     (tmp_path / ".wintermute").mkdir(parents=True, exist_ok=True)
     default_toml = Path(__file__).resolve().parents[2] / "wintermute.toml"

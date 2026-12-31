@@ -245,6 +245,16 @@ class WintermuteMetrics:
                 unit="{compaction}",
                 description="Context compaction events triggered in the Antigravity SDK.",
             ),
+            "rtk_available": meter.create_gauge(
+                "wintermute.rtk.available",
+                unit="1",
+                description="Whether RTK command-output compaction is enabled and found on PATH (1=active, 0=inactive).",
+            ),
+            "rtk_rewrites": meter.create_counter(
+                "wintermute.rtk.rewrites",
+                unit="{call}",
+                description="run_command tool calls evaluated by the RTK compaction hook.",
+            ),
             "build_lock_wait": meter.create_histogram(
                 "wintermute.build_lock.wait",
                 unit="ms",
@@ -545,6 +555,40 @@ class WintermuteMetrics:
     ) -> None:
         self._inst("compactions").add(
             1, self._with_context({"role": role}, session_id=session_id, agent=role)
+        )
+
+    def record_rtk_status(
+        self,
+        *,
+        enabled: bool,
+        found: bool,
+        sandbox_accessible: bool = False,
+    ) -> None:
+        value = 1 if (enabled and found) else 0
+        self._inst("rtk_available").set(
+            value,
+            {
+                "enabled": str(enabled).lower(),
+                "found": str(found).lower(),
+                "sandbox_accessible": str(sandbox_accessible).lower(),
+            },
+        )
+
+    def record_rtk_rewrite(
+        self,
+        *,
+        outcome: str,
+        command: str,
+        role: str,
+        session_id: str | None = None,
+    ) -> None:
+        self._inst("rtk_rewrites").add(
+            1,
+            self._with_context(
+                {"outcome": outcome, "command": command, "role": role},
+                session_id=session_id,
+                agent=role,
+            ),
         )
 
     def record_build_lock_wait(self, *, recipe: str, wait_ms: float) -> None:

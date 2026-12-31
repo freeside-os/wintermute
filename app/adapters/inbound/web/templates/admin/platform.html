@@ -12,7 +12,7 @@
   </div>
 
   <div class="wm-tabs" role="tablist">
-    {% for id, label, n in [("roles", "Agent roles", agents | length), ("models", "Models", models | length), ("pipelines", "Pipelines", pipelines | length), ("tools", "Tools", tools | length), ("skills", "Skills", skills | length), ("package_watch", "Package watch", "on" if package_watch.enabled else "off")] %}
+    {% for id, label, n in [("roles", "Agent roles", agents | length), ("models", "Models", models | length), ("pipelines", "Pipelines", pipelines | length), ("tools", "Tools", tools | length), ("skills", "Skills", skills | length), ("package_watch", "Package watch", "on" if package_watch.enabled else "off"), ("rtk", "RTK", "active" if rtk.active else ("missing" if rtk.enabled else "off"))] %}
     <button type="button" class="wm-tab" role="tab" x-bind:aria-selected="tab === '{{ id }}'" x-on:click="tab = '{{ id }}'">{{ label }} <span class="wm-count">{{ n }}</span></button>
     {% endfor %}
   </div>
@@ -170,6 +170,73 @@
             <tr><td class="wm-mono">cve.enabled</td><td>{{ "true" if package_watch.cve.enabled else "false" }}</td></tr>
             <tr><td class="wm-mono">cve.min_severity</td><td class="wm-mono">{{ package_watch.cve.min_severity }}</td></tr>
             <tr><td class="wm-mono">cve.auto_trigger_critical</td><td>{{ "true" if package_watch.cve.auto_trigger_critical else "false" }}</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section x-show="tab === 'rtk'" x-cloak>
+    <div class="wm-card">
+      <div class="wm-card-head">
+        <h2>RTK Command Output Compaction</h2>
+        <div class="wm-row" style="gap: 0.5rem; align-items: center;">
+          <span class="wm-status {% if rtk.status == 'active' %}wm-tone-ok{% elif rtk.status == 'missing' %}wm-tone-warn{% else %}wm-tone-muted{% endif %}"><span class="wm-dot"></span>{{ rtk.status }}</span>
+          {% if rtk.active and not rtk.sandbox_accessible %}
+          <span class="wm-chip wm-tone-warn">outside bwrap PATH</span>
+          {% endif %}
+        </div>
+      </div>
+      <p class="wm-muted wm-small" style="margin-block: 0.4rem 0.9rem;">
+        Wraps simple <code class="wm-mono">run_command</code> dev invocations with <code class="wm-mono">rtk</code> to trim noisy terminal output before sending it to LLMs.
+        {% if rtk.status == 'missing' %}
+        Install <code class="wm-mono">rtk</code> into <code class="wm-mono">/usr/local/bin/rtk</code> to activate automatic command compaction.
+        {% elif rtk.active and not rtk.sandbox_accessible %}
+        Found at <code class="wm-mono">{{ rtk.binary_path }}</code>, which is outside default sandbox mounts (<code class="wm-mono">/usr/local/bin</code>, <code class="wm-mono">/usr/bin</code>, <code class="wm-mono">/bin</code>).
+        {% endif %}
+      </p>
+      <div class="table-wrapper">
+        <table>
+          <thead><tr><th>Setting / Metric</th><th>Value</th></tr></thead>
+          <tbody>
+            <tr><td class="wm-mono">workspace.use_rtk</td><td>{{ "true" if rtk.enabled else "false" }}</td></tr>
+            <tr><td class="wm-mono">binary_found</td><td>{{ "true" if rtk.found else "false" }}</td></tr>
+            <tr><td class="wm-mono">binary_path</td><td class="wm-mono">{{ rtk.binary_path or "not found on PATH" }}</td></tr>
+            <tr><td class="wm-mono">sandbox_accessible</td><td>{{ "true" if rtk.sandbox_accessible else "false" }}</td></tr>
+            <tr>
+              <td class="wm-mono">supported_commands</td>
+              <td>
+                <div class="wm-chips">
+                  {% for cmd in rtk.supported_commands %}<span class="wm-chip wm-mono">{{ cmd }}</span>{% endfor %}
+                </div>
+              </td>
+            </tr>
+            <tr><td class="wm-mono">rewritten_calls (process)</td><td class="wm-mono">{{ rtk.rewritten_calls }}</td></tr>
+            <tr><td class="wm-mono">skipped_calls (process)</td><td class="wm-mono">{{ rtk.skipped_calls }}</td></tr>
+            <tr><td class="wm-mono">missing_calls (process)</td><td class="wm-mono">{{ rtk.missing_calls }}</td></tr>
+            <tr><td class="wm-mono">disabled_calls (process)</td><td class="wm-mono">{{ rtk.disabled_calls }}</td></tr>
+            <tr>
+              <td class="wm-mono">rewritten_by_command</td>
+              <td>
+                {% if rtk.by_command %}
+                <div class="wm-chips">
+                  {% for cmd, count in rtk.by_command.items() %}<span class="wm-chip wm-mono">{{ cmd }}: {{ count }}</span>{% endfor %}
+                </div>
+                {% else %}
+                <span class="wm-faint">–</span>
+                {% endif %}
+              </td>
+            </tr>
+            <tr><td class="wm-mono">last_rewritten_at</td><td class="wm-mono wm-faint">{% if rtk.last_rewritten_at %}{{ ui.ago(rtk.last_rewritten_at) }}{% else %}–{% endif %}</td></tr>
+            <tr>
+              <td class="wm-mono">otel_metrics</td>
+              <td>
+                <div class="wm-chips">
+                  <span class="wm-chip wm-mono">wintermute.rtk.available</span>
+                  <span class="wm-chip wm-mono">wintermute.rtk.rewrites</span>
+                </div>
+              </td>
+            </tr>
           </tbody>
         </table>
       </div>

@@ -138,7 +138,7 @@ async def test_ask_mode_runs_researcher_hydrogen_low_without_work_units(tmp_path
     assert res.task.mode == "ask"
     assert res.work_units == []
     assert len(calls) == 1
-    assert container.config.agents["researcher"].model == "hydrogen"
+    assert container.config.agents["researcher"].model == "helium"
     assert container.config.agents["researcher"].thinking_level == "low"
     assert calls[0]["role"] == AgentRole.RESEARCHER
     assert "dispatch_work_unit" not in calls[0]["tool_names"]

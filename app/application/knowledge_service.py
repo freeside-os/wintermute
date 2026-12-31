@@ -16,7 +16,12 @@ from app.bootstrap.telemetry import (
     record_span_exception,
     wintermute_metrics,
 )
-from app.domain.cost import compute_deterministic_embedding
+from app.domain.cost import (
+    CostLedgerEntry,
+    ModelPricing,
+    TokenUsage,
+    compute_deterministic_embedding,
+)
 from app.domain.models import KnowledgeEntry, new_id
 
 _logger = logging.getLogger(__name__)
@@ -30,8 +35,8 @@ async def _compute_embedding_with_source(
     dimensions: int = 768,
     *,
     model: str = "gemini-embedding-001",
-) -> tuple[list[float], str]:
-    """Return (embedding, source_label) using Gemini when available else deterministic."""
+) -> tuple[list[float], str, int]:
+    """Return (embedding, source_label, token_count) using Gemini when available else deterministic."""
     has_key = bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
     if has_key and not os.environ.get("PYTEST_CURRENT_TEST"):
         try:
@@ -45,14 +50,21 @@ async def _compute_embedding_with_source(
             )
             embeddings = getattr(resp, "embeddings", None) or []
             if embeddings and getattr(embeddings[0], "values", None):
-                return list(embeddings[0].values), "gemini"
+                stats = getattr(embeddings[0], "statistics", None)
+                meta = getattr(resp, "metadata", None)
+                tok_count = int(
+                    getattr(stats, "token_count", 0)
+                    or getattr(meta, "billable_character_count", 0) // 4
+                    or max(1, (len(text) + 3) // 4)
+                )
+                return list(embeddings[0].values), "gemini", tok_count
         except Exception as exc:
             _logger.warning(
                 "Gemini embedding (%s) failed; falling back to deterministic embedding: %s",
                 model,
                 exc,
             )
-    return compute_deterministic_embedding(text, dimensions=dimensions), "deterministic"
+    return compute_deterministic_embedding(text, dimensions=dimensions), "deterministic", 0
 
 
 async def compute_gemini_or_deterministic_embedding(
@@ -62,10 +74,13 @@ async def compute_gemini_or_deterministic_embedding(
     model: str = "gemini-embedding-001",
 ) -> list[float]:
     """Use Gemini embeddings when authenticated online, with deterministic offline fallback."""
-    vec, _ = await _compute_embedding_with_source(
+    vec, _, _ = await _compute_embedding_with_source(
         text, dimensions=dimensions, model=model
     )
     return vec
+
+
+_DEFAULT_EMBEDDING_INPUT_COST_PER_1M = 0.15
 
 
 @dataclass(slots=True)
@@ -74,15 +89,56 @@ class KnowledgeService:
     storage: StoragePort
     embedder: EmbeddingFn | None = None
 
+    async def _record_embedding_cost(self, model: str, token_count: int) -> None:
+        if token_count <= 0:
+            return
+        try:
+            cached = await self.storage.get_cached_pricing(
+                model, max_age_hours=self.config.cost.pricing_cache_ttl_hours
+            )
+            pricing = cached or ModelPricing(
+                model_id=model,
+                input_cost_per_1m=_DEFAULT_EMBEDDING_INPUT_COST_PER_1M,
+                source="embedding_default",
+            )
+            usage = TokenUsage(prompt_tokens=token_count, total_tokens=token_count)
+            usd_cost = pricing.calculate_usd(usage)
+            await self.storage.record_cost_entry(
+                CostLedgerEntry(
+                    id=new_id("cost"),
+                    task_id="system:memory",
+                    subagent_run_id=None,
+                    role="memory",
+                    model_id=model,
+                    usage=usage,
+                    usd_cost=usd_cost,
+                )
+            )
+            wintermute_metrics.record_usage_and_cost(
+                role="memory",
+                model_id=model,
+                prompt_tokens=token_count,
+                cached_tokens=0,
+                candidate_tokens=0,
+                thoughts_tokens=0,
+                usd_cost=usd_cost,
+            )
+        except Exception as exc:
+            _logger.debug("Failed to record embedding cost entry: %s", exc)
+
     async def _embed_with_source(self, text: str) -> tuple[list[float], str]:
         dims = self.config.memory.embedding_dimensions
         if self.embedder is not None:
             return await self.embedder(text, dims), "custom"
-        return await _compute_embedding_with_source(
+        model = self.config.memory.embedding_model
+        vec, source, tok_count = await _compute_embedding_with_source(
             text,
             dimensions=dims,
-            model=self.config.memory.embedding_model,
+            model=model,
         )
+        if source == "gemini" and tok_count > 0:
+            await self._record_embedding_cost(model, tok_count)
+        return vec, source
 
     async def _embed(self, text: str) -> list[float]:
         vec, _ = await self._embed_with_source(text)

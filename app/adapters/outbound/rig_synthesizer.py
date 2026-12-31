@@ -419,7 +419,8 @@ class RigToolSynthesizer(WorkspaceToolProviderPort):
                 spec, args=cli_tokens, mcp_args=mcp_args, task_id=task_id
             )
             prefix = "[OK]" if ok else "[FAILED]"
-            compacted = compact_command_output(output, max_chars=12_000)
+            max_out_chars = 4_000 if (ok and not spec.read_only) else 12_000
+            compacted = compact_command_output(output, max_chars=max_out_chars)
             return f"{prefix} rig {spec.name}\n{compacted}".strip()
 
         sig_params = [

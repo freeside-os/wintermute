@@ -37,8 +37,8 @@ from app.adapters.inbound.cli.ui import (
 from app.application.ports import EventCallback, InteractionCallback
 from app.application.session_runner_service import SessionRunResult
 from app.bootstrap.container import AppContainer, build_container
-from app.domain.cost import TokenUsage
-from app.domain.models import AgentRole, Task, TaskStatus, WorkUnit, utcnow_iso
+from app.domain.cost import TokenUsage, current_billing_month
+from app.domain.models import AgentRole, Task, TaskStatus, WorkUnit
 
 
 def _console() -> Console:
@@ -266,7 +266,7 @@ async def _render_task_cost(
 ) -> None:
     policy = container.config.cost.policy
     daily_usd_spent = await container.storage.get_daily_usd_spent()
-    month_label = utcnow_iso()[:7]
+    month_label = current_billing_month(container.config.cost.billing_timezone)
     monthly_usd_spent = await container.storage.get_monthly_usd_spent(month_label)
     if task is None:
         console.print(
@@ -1807,7 +1807,7 @@ async def _apply_budget_top_up(
     "--month",
     "month_prefix",
     default=None,
-    help="Optional YYYY-MM month prefix to reset (defaults to current UTC month).",
+    help="Optional YYYY-MM month prefix to reset (defaults to current billing month in configured billing_timezone).",
 )
 @click.pass_context
 def budget_reset_cmd(ctx: click.Context, month_prefix: str | None) -> None:

@@ -4088,6 +4088,7 @@ class SessionRunnerService:
             model_profile=model_profile,
             usage=turn.usage,
             subagent_run_id=run_id,
+            service_tier=getattr(turn, "service_tier", None),
         )
         if event_callback is not None:
             event_callback(

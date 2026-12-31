@@ -348,9 +348,9 @@ class WorkUnitPipelineEngine:
         last_failure_output: str,
         review_feedback: str = "",
     ) -> str:
+        # Place static stage and skill instructions before per-WorkUnit identifiers
+        # so parallel WorkUnits share a maximal cacheable prompt prefix.
         sections: list[str] = [
-            f"Task: {task.title}",
-            f"Work Unit: {work_unit.title} (domain={work_unit.domain}, target={work_unit.target or 'N/A'})",
             f"Pipeline Stage: {stage.name}",
         ]
         if stage.instruction_hint:
@@ -366,6 +366,10 @@ class WorkUnitPipelineEngine:
             )
             if rendered:
                 sections.append(f"Active Skill Instructions:\n{rendered}")
+        sections.append(f"Task: {task.title}")
+        sections.append(
+            f"Work Unit: {work_unit.title} (domain={work_unit.domain}, target={work_unit.target or 'N/A'})"
+        )
         base_prompt = work_unit.prompt or task.prompt
         if base_prompt:
             sections.append(f"Objective:\n{base_prompt}")
@@ -871,7 +875,9 @@ class WorkUnitPipelineEngine:
                 after_mtime = await self._get_latest_mtime(
                     task.id, domain=work_unit.domain, target=work_unit.target
                 )
-                files_modified = turn.files_modified or (after_mtime > before_mtime)
+                files_modified = (not effective_read_only and turn.files_modified) or (
+                    after_mtime > before_mtime
+                )
                 if files_modified:
                     work_unit.last_file_modified_at = max(
                         work_unit.last_file_modified_at, after_mtime or time.time()
@@ -903,6 +909,7 @@ class WorkUnitPipelineEngine:
                     model_profile=model_profile,
                     usage=turn.usage,
                     subagent_run_id=run_id,
+                    service_tier=getattr(turn, "service_tier", None),
                 )
                 if event_callback is not None:
                     event_callback(

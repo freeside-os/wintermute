@@ -7,7 +7,7 @@
   <div class="wm-page-head">
     <div>
       <h1>Budget</h1>
-      <p>Spend governance, session top-ups, and model pricing</p>
+      <p>Spend governance, session top-ups, and model pricing · <span class="wm-mono">{{ billing_timezone }} ({{ billing_tz_short }})</span></p>
     </div>
     <div class="wm-page-actions">
       <form method="POST" action="/api/admin/pricing/refresh" hx-post="/api/admin/pricing/refresh">
@@ -20,7 +20,7 @@
 
   <section class="wm-grid-3" aria-label="Spend overview" style="margin-block-end: 1rem;">
     <div class="wm-card wm-stat" style="margin: 0;">
-      <span class="wm-stat-label">Today · {{ day_label }}</span>
+      <span class="wm-stat-label">Today · {{ day_label }} ({{ billing_tz_short }})</span>
       <span class="wm-stat-value">{{ daily_usd_spent | usd2 }} <small>of {{ max_daily_usd | usd2 }}</small></span>
       {{ ui.meter(daily_usd_spent, max_daily_usd) }}
     </div>
@@ -40,6 +40,113 @@
       <span class="wm-stat-label">Default session limit</span>
       <span class="wm-stat-value">{{ max_task_usd | usd2 }}</span>
       <span class="wm-faint wm-small">Per session, before top-ups</span>
+    </div>
+  </section>
+
+  <section class="wm-card wm-daily-cost-card" aria-label="Daily cost for {{ daily_chart.month_name }}"
+           x-data="{ active: null }">
+    <div class="wm-daily-cost-head">
+      <div>
+        <h2 class="wm-daily-cost-title">Your Total Cost</h2>
+        <p class="wm-daily-cost-range">{{ daily_chart.range_label }}</p>
+      </div>
+      {% if available_months | length > 1 %}
+      <form method="GET" action="/admin/budget" class="wm-inline-form">
+        <label for="budget-month-select" class="visually-hidden">Select billing month</label>
+        <select id="budget-month-select" name="month" class="wm-select-sm" onchange="this.form.submit()">
+          {% for m in available_months %}
+          <option value="{{ m }}" {% if m == selected_month %}selected{% endif %}>{{ m }}</option>
+          {% endfor %}
+        </select>
+      </form>
+      {% endif %}
+    </div>
+
+    <div class="wm-cost-equation" aria-label="Monthly cost breakdown">
+      <div class="wm-cost-eq-item">
+        <span class="wm-cost-eq-label">Cost</span>
+        <span class="wm-cost-eq-value wm-mono">{{ selected_month_gross_usd | usd2 }}</span>
+      </div>
+      <span class="wm-cost-eq-op" aria-hidden="true">&minus;</span>
+      <div class="wm-cost-eq-item">
+        <span class="wm-cost-eq-label">Cache savings</span>
+        <span class="wm-cost-eq-value wm-mono">{{ selected_month_cache_savings_usd | usd2 }}</span>
+      </div>
+      <span class="wm-cost-eq-op" aria-hidden="true">=</span>
+      <div class="wm-cost-eq-item">
+        <span class="wm-cost-eq-label">Total cost</span>
+        <span class="wm-cost-eq-value wm-mono">{{ selected_month_usd | usd2 }}</span>
+      </div>
+    </div>
+
+    <div class="wm-daily-chart-wrap" @mouseleave="active = null">
+      <div class="wm-daily-plot">
+        <div class="wm-daily-gridline" style="inset-block-end: 100%;"></div>
+        <div class="wm-daily-gridline" style="inset-block-end: 50%;"></div>
+        {% if daily_chart.limit_line_pct is not none %}
+        <div class="wm-daily-limit-line" style="inset-block-end: {{ daily_chart.limit_line_pct }}%;"
+             title="Daily ceiling: {{ max_daily_usd | usd2 }}"></div>
+        {% endif %}
+
+        <div class="wm-daily-bars" role="list" aria-label="Daily spend bars for {{ daily_chart.month_name }}">
+          {% for d in daily_chart.days %}
+          <div class="wm-daily-col{% if d.is_today %} is-today{% endif %}{% if d.is_future %} is-future{% endif %}{% if d.over_limit %} is-over-limit{% endif %}"
+               role="listitem"
+               tabindex="0"
+               aria-label="{{ d.label }}: {{ d.usd | usd2 }} ({{ d.total_tokens | tokens_short }} tokens)"
+               :class="{ 'is-active': active && active.day === '{{ d.day }}' }"
+               @mouseenter="active = { day: '{{ d.day }}', label: '{{ d.label }}', usd: '{{ d.usd | usd2 }}', tokens: '{{ d.total_tokens | tokens_short }}', hasTokens: {{ 'true' if d.total_tokens > 0 else 'false' }}, cachedPct: {{ d.cached_pct }}, idx: {{ loop.index0 }}, total: {{ daily_chart.days_in_month }} }"
+               @focus="active = { day: '{{ d.day }}', label: '{{ d.label }}', usd: '{{ d.usd | usd2 }}', tokens: '{{ d.total_tokens | tokens_short }}', hasTokens: {{ 'true' if d.total_tokens > 0 else 'false' }}, cachedPct: {{ d.cached_pct }}, idx: {{ loop.index0 }}, total: {{ daily_chart.days_in_month }} }"
+               @blur="active = null">
+            <span class="wm-daily-bar{% if d.usd == 0 %} is-zero{% endif %}"
+                  style="block-size: {{ d.height_pct }}%;"></span>
+          </div>
+          {% endfor %}
+        </div>
+
+        <div class="wm-daily-tooltip"
+             x-cloak
+             x-show="active !== null"
+             :class="{ 'align-right': active && active.idx > (active.total * 0.62) }"
+             :style="active ? ('--col-pct: ' + ((active.idx + 0.5) / active.total * 100).toFixed(2) + '%') : ''">
+          <div class="wm-daily-tooltip-date" x-text="active ? active.label : ''"></div>
+          <div class="wm-daily-tooltip-row">
+            <span class="wm-daily-legend-dot" aria-hidden="true"></span>
+            <span class="wm-muted">Total cost</span>
+            <strong class="wm-mono" x-text="active ? active.usd : ''"></strong>
+          </div>
+          <div class="wm-daily-tooltip-meta wm-mono" x-show="active && active.hasTokens"
+               x-text="active ? (active.tokens + ' tokens · ' + active.cachedPct + '% cached') : ''"></div>
+        </div>
+      </div>
+
+      <div class="wm-daily-yaxis" aria-hidden="true">
+        <span class="wm-mono" style="inset-block-end: 100%;">{{ daily_chart.y_max | usd0 }}</span>
+        <span class="wm-mono" style="inset-block-end: 50%;">{{ daily_chart.y_mid | usd0 }}</span>
+        <span class="wm-daily-yaxis-title">Total cost</span>
+      </div>
+
+      <div class="wm-daily-xaxis" aria-hidden="true">
+        {% for d in daily_chart.days %}
+        <span class="wm-daily-xtick">{% if d.axis_label %}{{ d.axis_label }}{% endif %}</span>
+        {% endfor %}
+      </div>
+    </div>
+
+    <div class="wm-daily-legend">
+      <span class="wm-daily-legend-item">
+        <span class="wm-daily-legend-dot" aria-hidden="true"></span>
+        <span>Total cost</span>
+      </span>
+      {% if daily_chart.limit_line_pct is not none %}
+      <span class="wm-daily-legend-item wm-faint">
+        <span class="wm-daily-limit-swatch" aria-hidden="true"></span>
+        <span>Daily limit ({{ max_daily_usd | usd2 }})</span>
+      </span>
+      {% endif %}
+      <span class="wm-faint wm-small" style="margin-inline-start: auto;">
+        {{ daily_chart.active_days }} active day{{ "s" if daily_chart.active_days != 1 }} · {{ selected_month_tokens | tokens_short }} tokens
+      </span>
     </div>
   </section>
 

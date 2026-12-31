@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import calendar
+import math
 import os
 import re
 import time
@@ -21,8 +23,15 @@ from app.adapters.inbound.web.http import (
 )
 from app.adapters.inbound.web.rendering import is_htmx, render_template
 from app.adapters.inbound.web.security import safe_resolve_under, validate_safe_id
+from app.adapters.outbound.antigravity_harness import inspect_rtk_status
 from app.bootstrap.container import AppContainer
-from app.domain.models import AgentRole, TaskStatus, utcnow_iso
+from app.domain.cost import (
+    TokenUsage,
+    billing_tz_short_label,
+    current_billing_day,
+    current_billing_month,
+)
+from app.domain.models import AgentRole, TaskStatus
 
 
 def _pricing_to_dict(p: Any) -> dict[str, Any]:
@@ -80,11 +89,181 @@ async def _query_knowledge_entries(
     return entries, q, domain, target, outcome
 
 
-async def _load_budget_context(container: AppContainer) -> dict[str, Any]:
-    month_label = utcnow_iso()[:7]
-    day_label = utcnow_iso()[:10]
+_MONTH_PARAM_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+_NICE_CEILINGS: tuple[float, ...] = (
+    1.0,
+    2.0,
+    5.0,
+    10.0,
+    20.0,
+    25.0,
+    50.0,
+    100.0,
+    150.0,
+    200.0,
+    250.0,
+    500.0,
+    1000.0,
+)
+
+
+def _nice_chart_ceiling(max_val: float, daily_limit: float) -> float:
+    target = max_val * 1.08 if max_val > 0 else max(10.0, daily_limit)
+    for step in _NICE_CEILINGS:
+        if step >= target:
+            return step
+    return float(math.ceil(target / 500.0) * 500.0)
+
+
+def _estimate_cache_savings_usd(
+    month_usage: TokenUsage,
+    pricing_rows: list[Any],
+    configured_model_ids: list[str],
+    by_model: list[dict[str, Any]],
+) -> float:
+    """Estimate USD saved via cached prompt tokens for the selected month."""
+    if month_usage.cached_tokens <= 0:
+        return 0.0
+    pricing_by_id = {p.model_id: p for p in pricing_rows}
+    weighted_discount_num = 0.0
+    weighted_tokens = 0
+    for row in by_model:
+        mid = str(row.get("model_id") or "")
+        toks = int(row.get("total_tokens") or 0)
+        p = pricing_by_id.get(mid) or pricing_by_id.get(f"google/{mid}")
+        if p is not None and toks > 0:
+            disc = max(0.0, float(p.input_cost_per_1m) - float(p.cached_input_cost_per_1m))
+            weighted_discount_num += disc * toks
+            weighted_tokens += toks
+    if weighted_tokens > 0:
+        avg_discount_per_1m = weighted_discount_num / weighted_tokens
+    else:
+        discounts = [
+            max(0.0, float(p.input_cost_per_1m) - float(p.cached_input_cost_per_1m))
+            for mid in configured_model_ids
+            if (p := (pricing_by_id.get(mid) or pricing_by_id.get(f"google/{mid}"))) is not None
+        ]
+        avg_discount_per_1m = (sum(discounts) / len(discounts)) if discounts else 0.0
+    return round((month_usage.cached_tokens / 1_000_000.0) * avg_discount_per_1m, 4)
+
+
+def _build_daily_cost_chart(
+    *,
+    selected_month: str,
+    current_month: str,
+    current_day: str,
+    tz_short: str,
+    daily_rows: list[tuple[str, float, TokenUsage]],
+    max_daily_usd: float,
+) -> dict[str, Any]:
+    """Expand sparse daily_spend rows into a full calendar-month chart model."""
+    year_s, month_s = selected_month.split("-", 1)
+    year, month = int(year_s), int(month_s)
+    _, days_in_month = calendar.monthrange(year, month)
+    month_name = calendar.month_name[month]
+    month_abbr = calendar.month_abbr[month]
+
+    by_day = {d: (usd, usage) for d, usd, usage in daily_rows}
+    max_day_usd = max((usd for _, usd, _ in daily_rows), default=0.0)
+    y_max = _nice_chart_ceiling(max_day_usd, max_daily_usd)
+    y_mid = round(y_max / 2.0, 2)
+
+    if selected_month == current_month and current_day.startswith(selected_month):
+        end_day = min(days_in_month, max(1, int(current_day[8:10])))
+    elif selected_month > current_month:
+        end_day = 1
+    else:
+        end_day = days_in_month
+    range_label = f"{month_name} 1 - {end_day}, {year}"
+
+    tick_day_nums = {1, 10, 17, 24}
+    days: list[dict[str, Any]] = []
+    active_days = 0
+    peak_day_label = ""
+    for d in range(1, days_in_month + 1):
+        day_iso = f"{year:04d}-{month:02d}-{d:02d}"
+        usd, usage = by_day.get(day_iso, (0.0, TokenUsage()))
+        if usd > 0:
+            active_days += 1
+            if usd == max_day_usd and not peak_day_label:
+                peak_day_label = f"{month_abbr} {d}"
+        height_pct = (
+            round(min(100.0, max(1.5, (usd / y_max) * 100.0)), 2)
+            if y_max > 0 and usd > 0
+            else 0.0
+        )
+        cached_pct = (
+            round((usage.cached_tokens / usage.prompt_tokens) * 100)
+            if usage.prompt_tokens > 0
+            else 0
+        )
+        axis_label = ""
+        if d == 1:
+            axis_label = tz_short
+        elif d in tick_day_nums:
+            axis_label = f"{month_abbr} {d}, {year}"
+        days.append(
+            {
+                "day": day_iso,
+                "day_num": d,
+                "label": f"{month_abbr} {d}, {year}",
+                "short_label": f"{month_abbr} {d}",
+                "axis_label": axis_label,
+                "usd": round(usd, 4),
+                "height_pct": height_pct,
+                "prompt_tokens": usage.prompt_tokens,
+                "cached_tokens": usage.cached_tokens,
+                "output_tokens": usage.candidate_tokens + usage.thoughts_tokens,
+                "total_tokens": usage.total_tokens,
+                "cached_pct": cached_pct,
+                "is_today": day_iso == current_day,
+                "is_future": day_iso > current_day,
+                "over_limit": max_daily_usd > 0 and usd >= max_daily_usd,
+            }
+        )
+
+    limit_line_pct = (
+        round((max_daily_usd / y_max) * 100.0, 2)
+        if y_max > 0 and 0 < max_daily_usd <= y_max
+        else None
+    )
+    return {
+        "month": selected_month,
+        "month_name": f"{month_name} {year}",
+        "range_label": range_label,
+        "days_in_month": days_in_month,
+        "y_max": y_max,
+        "y_mid": y_mid,
+        "limit_line_pct": limit_line_pct,
+        "active_days": active_days,
+        "max_day_usd": round(max_day_usd, 4),
+        "peak_day_label": peak_day_label,
+        "days": days,
+    }
+
+
+async def _load_budget_context(
+    container: AppContainer, *, requested_month: str | None = None
+) -> dict[str, Any]:
+    billing_tz = container.config.cost.billing_timezone
+    month_label = current_billing_month(billing_tz)
+    day_label = current_billing_day(billing_tz)
+    tz_short = billing_tz_short_label(billing_tz)
+    selected_month = (
+        requested_month
+        if requested_month and _MONTH_PARAM_RE.match(requested_month)
+        else month_label
+    )
+
     daily_usd = await container.storage.get_daily_usd_spent(day_label)
     monthly_usd = await container.storage.get_monthly_usd_spent(month_label)
+    selected_month_usd = (
+        monthly_usd
+        if selected_month == month_label
+        else await container.storage.get_monthly_usd_spent(selected_month)
+    )
+    selected_month_usage = await container.storage.get_monthly_token_usage(selected_month)
+    daily_rows = await container.storage.list_daily_spend(selected_month)
     monthly_history = await container.storage.list_monthly_spend(limit=12)
     breakdowns = await container.storage.get_cost_breakdowns()
     recent_ledger = await container.storage.list_cost_ledger(limit=50)
@@ -92,6 +271,28 @@ async def _load_budget_context(container: AppContainer) -> dict[str, Any]:
     tasks = await container.storage.list_tasks(limit=30)
     stats = await container.storage.get_session_stats([t.id for t in tasks])
     policy = container.config.cost.policy
+    configured_model_ids = sorted({p.model for p in container.config.models.values()})
+
+    cache_savings_usd = _estimate_cache_savings_usd(
+        selected_month_usage,
+        pricing_rows,
+        configured_model_ids,
+        breakdowns.get("by_model", []),
+    )
+    gross_usd = round(selected_month_usd + cache_savings_usd, 4)
+    daily_chart = _build_daily_cost_chart(
+        selected_month=selected_month,
+        current_month=month_label,
+        current_day=day_label,
+        tz_short=tz_short,
+        daily_rows=daily_rows,
+        max_daily_usd=policy.max_daily_usd,
+    )
+    available_months = sorted(
+        {month_label, selected_month, *(m for m, _, _ in monthly_history)},
+        reverse=True,
+    )
+
     session_budgets = []
     for t in tasks:
         _, _, spent = stats.get(t.id, (0, 0, 0.0))
@@ -111,7 +312,16 @@ async def _load_budget_context(container: AppContainer) -> dict[str, Any]:
     return {
         "month_label": month_label,
         "day_label": day_label,
-        "configured_model_ids": sorted({p.model for p in container.config.models.values()}),
+        "billing_timezone": billing_tz,
+        "billing_tz_short": tz_short,
+        "selected_month": selected_month,
+        "available_months": available_months,
+        "selected_month_usd": selected_month_usd,
+        "selected_month_cache_savings_usd": cache_savings_usd,
+        "selected_month_gross_usd": gross_usd,
+        "selected_month_tokens": selected_month_usage.total_tokens,
+        "daily_chart": daily_chart,
+        "configured_model_ids": configured_model_ids,
         "daily_usd_spent": daily_usd,
         "max_daily_usd": policy.max_daily_usd,
         "max_task_usd": policy.max_task_usd,
@@ -430,6 +640,11 @@ def _load_platform_context(
         ),
     }
 
+    rtk = inspect_rtk_status(
+        use_rtk=cfg.workspace.use_rtk,
+        stats=container.harness.get_rtk_stats() if container.harness is not None else None,
+    )
+
     return {
         "models": models,
         "agents": agents,
@@ -439,6 +654,7 @@ def _load_platform_context(
         "skills": skills,
         "tools": tools,
         "package_watch": package_watch,
+        "rtk": rtk,
         "selected_role": role_enum.value,
         "selected_domain": dom or "",
         "roles": [r.value for r in AgentRole],
@@ -453,12 +669,14 @@ def register_admin_routes(
 ) -> None:
     @app.router.get("/admin/budget")
     async def admin_budget_page(request: Request) -> Response:
-        ctx = await _load_budget_context(container)
+        req_month = query_param(request, "month", "").strip() or None
+        ctx = await _load_budget_context(container, requested_month=req_month)
         return render_template(jinja_env, request, "admin/budget.html", ctx)
 
     @app.router.get("/api/admin/budget")
-    async def api_admin_budget(_request: Request) -> Response:
-        return json_response(await _load_budget_context(container))
+    async def api_admin_budget(request: Request) -> Response:
+        req_month = query_param(request, "month", "").strip() or None
+        return json_response(await _load_budget_context(container, requested_month=req_month))
 
     @app.router.post("/api/sessions/{task_id}/budget")
     async def api_grant_session_budget(request: Request, task_id: str) -> Response:

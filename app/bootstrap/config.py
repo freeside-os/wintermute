@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from app.domain.cost import BudgetPolicy
+from app.domain.cost import DEFAULT_BILLING_TIMEZONE, BudgetPolicy
 from app.domain.models import PipelineTemplate, StageKind, StageSpec
 
 
@@ -97,6 +97,23 @@ class ModelProfile:
     model_path: str | None = None
     lightweight: bool = False
     service_tier: str | None = None
+    max_output_tokens: int | None = None
+    input_cost_per_1m: float | None = None
+    cached_input_cost_per_1m: float | None = None
+    output_cost_per_1m: float | None = None
+    thinking_cost_per_1m: float | None = None
+
+    @property
+    def has_pricing_override(self) -> bool:
+        return any(
+            v is not None
+            for v in (
+                self.input_cost_per_1m,
+                self.cached_input_cost_per_1m,
+                self.output_cost_per_1m,
+                self.thinking_cost_per_1m,
+            )
+        )
 
     @property
     def is_local(self) -> bool:
@@ -192,6 +209,8 @@ class AgentRoleConfig:
     max_model_calls: int = 30
     max_tool_calls: int = 60
     max_total_tokens: int = 300_000
+    max_input_tokens: int | None = None
+    max_output_tokens: int | None = None
     read_only: bool = False
     thinking_level: str | None = None
     compaction_token_threshold: int | None = None
@@ -238,6 +257,7 @@ class WorkspaceConfig:
     sub_repos: tuple[str, ...]
     agents_dirs: tuple[Path, ...] = ()
     app_data_dir: Path = Path(".wintermute/appdata")
+    use_rtk: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,6 +300,7 @@ class CostConfig:
     policy: BudgetPolicy
     pricing_feeds: tuple[str, ...]
     pricing_cache_ttl_hours: int
+    billing_timezone: str = DEFAULT_BILLING_TIMEZONE
 
 
 @dataclass(frozen=True, slots=True)
@@ -848,6 +869,7 @@ def load_config(
         skills_dirs=resolved_skills_dirs,
         sub_repos=tuple(ws_raw.get("sub_repos", ["bootstrap", "packages", "straylight", "docs", "wintermute", "installer", "fstools"])),
         app_data_dir=_resolve_rel(root, ws_raw.get("app_data_dir", ".wintermute/appdata")),
+        use_rtk=bool(ws_raw.get("use_rtk", True)),
     )
 
     pipe_raw = data.get("pipeline", {})
@@ -878,6 +900,11 @@ def load_config(
     )
 
     cost_raw = data.get("cost", {})
+    raw_billing_tz = (
+        os.environ.get("WINTERMUTE_BILLING_TIMEZONE")
+        or cost_raw.get("billing_timezone")
+        or DEFAULT_BILLING_TIMEZONE
+    )
     cost = CostConfig(
         policy=BudgetPolicy(
             max_task_usd=float(os.environ.get("WINTERMUTE_MAX_TASK_USD", cost_raw.get("max_task_usd", 5.0))),
@@ -886,10 +913,24 @@ def load_config(
         ),
         pricing_feeds=tuple(cost_raw.get("pricing_feeds", [])),
         pricing_cache_ttl_hours=int(cost_raw.get("pricing_cache_ttl_hours", 24)),
+        billing_timezone=str(raw_billing_tz).strip() or DEFAULT_BILLING_TIMEZONE,
     )
 
     models: dict[str, ModelProfile] = {}
     for alias, m_dict in data.get("models", {}).items():
+        if not isinstance(m_dict, dict):
+            continue
+        p_sub = m_dict.get("pricing") if isinstance(m_dict.get("pricing"), dict) else {}
+
+        def _opt_float(key: str, alt_key: str = "", _m: dict[str, Any] = m_dict, _p: dict[str, Any] = p_sub) -> float | None:
+            raw_v = _m.get(key)
+            if raw_v is None and alt_key:
+                raw_v = _p.get(alt_key)
+            if raw_v is None:
+                raw_v = _p.get(key)
+            return float(raw_v) if raw_v is not None else None
+
+        raw_max_out = m_dict.get("max_output_tokens")
         models[alias] = ModelProfile(
             alias=alias,
             provider=str(m_dict.get("provider", "gemini")),
@@ -906,6 +947,11 @@ def load_config(
                 if m_dict.get("service_tier") is not None
                 else None
             ),
+            max_output_tokens=int(raw_max_out) if raw_max_out is not None else None,
+            input_cost_per_1m=_opt_float("input_cost_per_1m", "input"),
+            cached_input_cost_per_1m=_opt_float("cached_input_cost_per_1m", "cache_read"),
+            output_cost_per_1m=_opt_float("output_cost_per_1m", "output"),
+            thinking_cost_per_1m=_opt_float("thinking_cost_per_1m", "thinking"),
         )
 
     agents: dict[str, AgentRoleConfig] = {}
@@ -935,6 +981,16 @@ def load_config(
             max_model_calls=int(a_dict.get("max_model_calls", 30)),
             max_tool_calls=int(a_dict.get("max_tool_calls", 60)),
             max_total_tokens=int(a_dict.get("max_total_tokens", 300_000)),
+            max_input_tokens=(
+                int(a_dict["max_input_tokens"])
+                if a_dict.get("max_input_tokens") is not None
+                else None
+            ),
+            max_output_tokens=(
+                int(a_dict["max_output_tokens"])
+                if a_dict.get("max_output_tokens") is not None
+                else None
+            ),
             read_only=bool(fm.get("read_only", a_dict.get("read_only", False))),
             thinking_level=str(raw_thinking).strip() if raw_thinking is not None else None,
             compaction_token_threshold=(

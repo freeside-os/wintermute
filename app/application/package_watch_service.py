@@ -652,7 +652,6 @@ class PackageWatchService:
             cves_list_by_pkg.setdefault(c.package_name, []).append(c)
         for pkg_cves in cves_list_by_pkg.values():
             pkg_cves.sort(key=lambda c: (_cve_sev_order.get(c.severity.upper(), 9), c.cve_id))
-        cves_by_pkg = {k: len(v) for k, v in cves_list_by_pkg.items()}
         recent_cve_runs = await self.storage.list_cve_scan_runs(limit=5)
         latest_cve_run = recent_cve_runs[0] if recent_cve_runs else None
 

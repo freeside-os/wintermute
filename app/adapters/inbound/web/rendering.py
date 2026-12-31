@@ -84,6 +84,16 @@ def _fmt_usd2(value: Any) -> str:
         return "$0.00"
 
 
+def _fmt_usd0(value: Any) -> str:
+    try:
+        v = float(value)
+        if abs(v - round(v)) < 1e-6:
+            return f"${round(v):,}"
+        return f"${v:,.2f}"
+    except (TypeError, ValueError):
+        return "$0"
+
+
 def _fmt_bytes(value: Any) -> str:
     try:
         n = float(value or 0)
@@ -219,6 +229,7 @@ def build_jinja_env() -> Environment:
     env.filters["compact"] = _compact_text
     env.filters["tone"] = _status_tone
     env.filters["usd2"] = _fmt_usd2
+    env.filters["usd0"] = _fmt_usd0
     env.filters["bytes_fmt"] = _fmt_bytes
     env.filters["tokens_short"] = _fmt_tokens_short
     env.filters["ago"] = _fmt_ago
